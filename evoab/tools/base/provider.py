@@ -60,6 +60,7 @@ class BaseTools(ToolProvider):
     def invoke(self, handler, **arguments) -> ToolOutput:
         episode = self.episode
         start = episode.state
+        pending_on_entry = episode.env.uncertain
         result = episode.invoke(handler, **arguments)
         if not result.error:
             return result
@@ -68,7 +69,7 @@ class BaseTools(ToolProvider):
         steps = episode.state.native_steps - start.native_steps
         reason = "partial_execution" if partial else "command_rejected"
         if uncertain:
-            reason = "execution_unknown"
+            reason = "pending_receipt" if pending_on_entry else "execution_unknown"
         stopped = None
         feedback = {"reached": False, "stop_reason": result.extra.pop("stop_reason", reason), "confirmed_steps": steps}
         try:
@@ -82,8 +83,10 @@ class BaseTools(ToolProvider):
                 stopped = measured.stationary
         feedback["stop_confirmed"] = stopped
         executed = "some" if steps or partial else "none"
-        result.extra.update(no_execution=executed == "none" and not uncertain, feedback=round_physical(feedback))
-        result.action = ActionOutcome(complete=False, executed="unknown" if uncertain else executed, stopped=stopped)
+        if uncertain and not pending_on_entry:
+            executed = "unknown"
+        result.extra.update(no_execution=executed == "none", feedback=round_physical(feedback))
+        result.action = ActionOutcome(complete=False, executed=executed, stopped=stopped)
         return result
 
     def move_base(self, dx_m: float, dy_m: float, dyaw_rad: float) -> ToolOutput:
@@ -135,20 +138,8 @@ class BaseTools(ToolProvider):
                 command = BaseVelocityCommand(vx_mps=ex * gain, vy_mps=ey * gain,
                     wz_radps=max(-limits.max_angular_radps, min(limits.max_angular_radps, 2.5 * angle_error)))
             before = episode.state
-            last_reply = episode.env.step(StepRequest(command=command, expected_state_version=before.state_version))
-            if last_reply.execution_status == "unknown" or last_reply.feedback.get("execution_outcome") == "unknown":
-                return ToolOutput(success=False, error="Chassis execution is unconfirmed", extra={"execution_uncertain": True})
-            after = last_reply.state_after
-            if last_reply.feedback.get("accepted") and (
-                after.native_steps != before.native_steps + 1 or after.state_version <= before.state_version
-            ):
-                return ToolOutput(success=False, error="Chassis velocity step returned a stale measurement",
-                                  extra={"execution_uncertain": True, "stop_reason": "stale_odometry"})
-            try:
-                odometry(after)
-            except ValueError:
-                return ToolOutput(success=False, error="Chassis velocity step returned no valid odometry",
-                                  extra={"execution_uncertain": True, "stop_reason": "odometry_unavailable"})
+            last_reply = episode.env.step(StepRequest(command=command, expected_state_version=before.state_version),
+                                          expected_native_steps=before.native_steps)
             episode.accept_primitive(last_reply)
             partial = last_reply.execution_status == "partial" or last_reply.feedback.get("execution_outcome") == "partial"
             if partial:

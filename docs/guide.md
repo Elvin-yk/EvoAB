@@ -190,6 +190,9 @@ print(result.extra["feedback"])
 
 Check `reached`, `measured_displacement` and `stop_confirmed` before reaching
 from the updated scene image. `get_robot_status` also returns local odometry.
+If a chassis step returns stale or missing odometry, or its execution is
+unknown, the session blocks further writes until it reconciles the original
+request. The feedback identifies the last confirmed displacement.
 The simulation models planar chassis velocity with force-limited actuators.
 Odometry starts at zero and integrates measured motion through contacts.
 Arm poses and IK use the moving `base_link` frame.
