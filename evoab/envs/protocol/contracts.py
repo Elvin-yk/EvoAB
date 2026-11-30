@@ -336,6 +336,10 @@ class ActionReply(Contract):
     artifact_error: str | None = None
     execution_status: Literal["completed", "partial", "rejected", "unknown"] = "completed"
 
+    @property
+    def partially_executed(self) -> bool:
+        return self.execution_status == "partial" or self.feedback.get("execution_outcome") == "partial"
+
 
 class ProtocolError(Contract):
     code: str

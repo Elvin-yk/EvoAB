@@ -124,7 +124,7 @@ class BaseTools(ToolProvider):
                 best_error, stagnant_steps = error, 0
             else:
                 stagnant_steps += 1
-            if stagnant_steps >= 8 and not at_goal:
+            if stagnant_steps >= 8 and not at_goal and brake_reason is None:
                 brake_reason = "stalled"
             if budget - steps <= limits.braking_steps and brake_reason is None:
                 brake_reason = "step_budget_exhausted"
@@ -141,7 +141,7 @@ class BaseTools(ToolProvider):
             last_reply = episode.env.step(StepRequest(command=command, expected_state_version=before.state_version),
                                           expected_native_steps=before.native_steps)
             episode.accept_primitive(last_reply)
-            partial = last_reply.execution_status == "partial" or last_reply.feedback.get("execution_outcome") == "partial"
+            partial = last_reply.partially_executed
             if partial:
                 reason = last_reply.feedback.get("stop_reason", "partial_execution")
                 break
@@ -153,6 +153,8 @@ class BaseTools(ToolProvider):
         steps = episode.state.native_steps - start.native_steps
         facts = last_reply.feedback if last_reply is not None else {}
         stopped = measured.stationary and facts.get("stop_confirmed") is not False
+        if partial and stopped and facts.get("stop_confirmed") is None:
+            stopped = None
         feedback = round_physical({"reached": reason == "reached", "stop_reason": reason, "steps_executed": steps,
             "stop_confirmed": stopped,
             "measured_displacement": displacement_fields(displacement(origin, measured)),

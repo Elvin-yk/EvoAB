@@ -68,7 +68,9 @@ class _PendingRequest:
                        or self.native_steps is not None and before.native_steps != self.native_steps)
         steps = after.native_steps - before.native_steps
         version_delta = after.state_version - before.state_version
-        invalid_step = reply.feedback.get("accepted") and (steps != 1 or version_delta <= 0)
+        # An interrupted control period can have a fresh measured state before a whole tick is counted.
+        invalid_ticks = steps > 1 or (steps == 0 and not reply.partially_executed)
+        invalid_step = reply.feedback.get("accepted") and (invalid_ticks or version_delta <= 0)
         if wrong_start or invalid_step or steps < 0 or version_delta < 0:
             raise ExecutionUncertain("Chassis velocity step returned a stale measurement", reason="stale_odometry")
         try:
