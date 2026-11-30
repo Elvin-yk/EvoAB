@@ -1,7 +1,8 @@
-"""Serve a fixed-base Galaxea R1 Lite stacking episode in MuJoCo."""
+"""Serve a fixed-base or mobile Galaxea R1 Lite stacking episode in MuJoCo."""
 
 from __future__ import annotations
 
+import math
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ import mujoco
 import numpy as np
 
 from evoab.envs.protocol.contracts import (
-    ActionCommand, ArmState, EnvironmentState, HoldTarget, JointCommand, Pose, PoseCommand,
+    BASE_VELOCITY, ActionCommand, ArmState, BaseVelocityCommand, EnvironmentState, HoldTarget, JointCommand, Pose, PoseCommand,
     PosePathCheckRequest, PosePathFailure, RequestRejected, StateMeasurement, StepReceipt,
 )
 from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
@@ -21,11 +22,14 @@ from evoab.embody.r1_lite.interface import (
     select_cameras, validate_path_start, validate_pose_commands, within_pose_step,
 )
 from evoab.embody.r1_lite.kinematics import KinematicArm, PosePathIK
+from evoab.embody.r1_lite.planar_base import LIMITS, PlanarBase, add_chassis
 from evoab.envs.simulation import serve_episode, server_parser, source_root
 
 GALAXEA_REVISION = "abe7f5161eeaa150e6eaffdf443af5df7f23f356"
 TASK = "stack_blocks"
+MOBILE_TASK = "mobile_stack_blocks"
 INSTRUCTION = "Stack the red block on top of the blue block and release it."
+TASK_INSTRUCTIONS = {TASK: INSTRUCTION, MOBILE_TASK: "Approach the table, stack the red block on top of the blue block, and release it."}
 CAMERA_WIDTH, CAMERA_HEIGHT = 1280, 720
 SUBSTEPS = 50
 TABLE_HEIGHT = 0.79
@@ -41,7 +45,7 @@ def finger_joints(side: str) -> list[str]:
     return [f"{side}_gripper_finger_joint{i}" for i in (1, 2)]
 
 
-def build_model(asset_dir: Path, seed: int) -> mujoco.MjModel:
+def build_model(asset_dir: Path, seed: int, *, mobile: bool = False) -> mujoco.MjModel:
     robot = ET.parse(asset_dir / "robot.urdf").getroot()
     effort_limits = {}
     for joint in robot.findall("joint"):
@@ -80,6 +84,12 @@ def build_model(asset_dir: Path, seed: int) -> mujoco.MjModel:
     # The URDF camera link uses optical axes. MuJoCo cameras look along -Z with +Y up.
     ET.SubElement(bodies["camera_head_left_link"], "camera", name="scene", quat="0 1 0 0", fovy="116")
     actuators = ET.SubElement(scene, "actuator")
+    if mobile:
+        add_chassis(bodies["base_link"], actuators)
+        for x in (0.43, 0.83):
+            for y in (-0.26, 0.26):
+                ET.SubElement(world, "geom", type="box", size="0.03 0.03 0.42", pos=f"{x} {y} 0.32",
+                              rgba="0.45 0.38 0.28 1")
     for side in ARMS:
         ET.SubElement(bodies[f"{side}_D405_link"], "camera", name=f"{side}_wrist", quat="0 1 0 0", fovy="58")
         fingers = finger_joints(side)
@@ -121,11 +131,17 @@ class Arm(KinematicArm):
 
 
 class R1Lite:
-    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int):
-        self.model = build_model(asset_dir, seed)
+    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, task: str = TASK):
+        self.task = task
+        self.instruction = TASK_INSTRUCTIONS[task]
+        self.model = build_model(asset_dir, seed, mobile=task == MOBILE_TASK)
         self.model.vis.global_.offwidth = CAMERA_WIDTH
         self.model.vis.global_.offheight = CAMERA_HEIGHT
         self.data = mujoco.MjData(self.model)
+        self.base = PlanarBase(self.model, self.data) if task == MOBILE_TASK else None
+        if self.base is not None:
+            # Move the start behind the arm workspace while keeping qpos0 in the IK frame.
+            self.data.joint("chassis_x").qpos[0] = -0.55
         self.arms = {side: Arm.from_model(self.model, side) for side in ARMS}
         self.ik = PosePathIK(self.model, self.arms)
         self.episode_id = episode_id
@@ -145,24 +161,30 @@ class R1Lite:
             max_step_m=MAX_STEP_M, max_step_rad=MAX_STEP_RAD, physical_hardware=False, cameras=RGB_CAMERAS,
         )
         self.description.metadata.update(robot=MUJOCO.robot, backend=MUJOCO.backend, observation_source="mujoco")
+        if self.base is not None:
+            self.description.metadata[BASE_VELOCITY] = LIMITS.model_dump()
 
     def episode_identity(self):
-        return INSTRUCTION, {"robot": MUJOCO.robot, "backend": MUJOCO.backend, "task_id": TASK, "seed": self.seed,
+        return self.instruction, {"robot": MUJOCO.robot, "backend": MUJOCO.backend, "task_id": self.task, "seed": self.seed,
                              "native_revision": GALAXEA_REVISION, "simulator_version": mujoco.__version__}
 
     def read_state(self) -> EnvironmentState:
         arms = {}
+        root = self.data.body("base_link")
+        from_world = root.xmat.reshape(3, 3).T
         for side, arm in self.arms.items():
             quaternion = np.empty(4)
-            mujoco.mju_mat2Quat(quaternion, self.data.site_xmat[arm.site])
+            rotation = from_world @ self.data.site_xmat[arm.site].reshape(3, 3)
+            mujoco.mju_mat2Quat(quaternion, rotation.ravel())
             arms[side] = ArmState(
-                control_pose=Pose(position=self.data.site_xpos[arm.site], quaternion=quaternion),
+                control_pose=Pose(position=from_world @ (self.data.site_xpos[arm.site] - root.xpos), quaternion=quaternion),
                 joints=self.data.qpos[arm.qpos].tolist(),
                 gripper=float(np.clip(np.mean(self.data.qpos[arm.finger_qpos] / FINGER_TRAVEL), 0, 1)),
                 gripper_command=float(np.clip(np.mean(self.data.ctrl[arm.finger_drives] / FINGER_TRAVEL), 0, 1)),
                 metadata={"gripper_opening_measured": True},
             )
-        return EnvironmentState(arms=arms, state_version=self.steps, native_steps=self.steps, ended=self.ended)
+        metadata = {} if self.base is None else {"base_odometry": self.base.odometry().model_dump()}
+        return EnvironmentState(arms=arms, state_version=self.steps, native_steps=self.steps, ended=self.ended, metadata=metadata)
 
     def measure_state(self) -> StateMeasurement:
         state = self.read_state()
@@ -174,6 +196,8 @@ class R1Lite:
     def step_pose(self, command: PoseCommand) -> StepReceipt:
         if self.ended:
             raise RequestRejected("Episode has ended")
+        if self.base is not None and not self.base.odometry().stationary:
+            raise RequestRejected("Stop the mobile base before moving an arm")
         self.validate_commands([command], "pose")
         state = self.read_state()
         seed = self.ik.seed_from_joints({side: arm.joints for side, arm in state.arms.items()})
@@ -196,15 +220,36 @@ class R1Lite:
             arm = self.arms[side]
             self.data.ctrl[arm.drives] = joints
             self.data.ctrl[arm.finger_drives] = opening * FINGER_TRAVEL
+        self._advance()
+        return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
+
+    def step_base_velocity(self, command: BaseVelocityCommand) -> StepReceipt:
+        if self.base is None or self.ended:
+            raise RequestRejected("This episode is not available for mobile base commands")
+        speed = math.hypot(command.vx_mps, command.vy_mps)
+        if speed > LIMITS.max_linear_mps + 1e-9 or abs(command.wz_radps) > LIMITS.max_angular_radps:
+            raise RequestRejected("Requested chassis velocity exceeds the advertised limits")
+        if (speed or command.wz_radps) and self.max_steps - self.steps <= LIMITS.braking_steps:
+            raise RequestRejected("Remaining chassis steps are reserved for braking")
+        self._advance(command)
+        return StepReceipt(accepted=True, state=self.read_state(), stop_confirmed=self.base.odometry().stationary,
+                           diagnostics={"executed_steps": 1})
+
+    def _advance(self, command: BaseVelocityCommand | None = None) -> None:
         for _ in range(SUBSTEPS):
+            if self.base is not None and command is not None:
+                self.base.drive(command)
             for arm in self.arms.values():
                 self.data.qfrc_applied[arm.dofs] = self.data.qfrc_bias[arm.dofs]
             mujoco.mj_step(self.model, self.data)
+            if self.base is not None:
+                self.base.sample()
+        if self.base is not None:
+            self.data.ctrl[self.base.drives] = 0
         mujoco.mj_forward(self.model, self.data)
         self.steps += 1
         self.stack_steps = self.stack_steps + 1 if self._is_stack() else 0
         self.ended = self.steps >= self.max_steps
-        return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
 
     step_pose_with_hold = step_pose
 
@@ -253,7 +298,7 @@ class R1Lite:
             self.ended = True
             self.outcome = {"task_success": self.stack_steps >= 10, "stack_steps": self.stack_steps,
                             "native_steps": self.steps, "reason": reason,
-                            "task_id": TASK, "seed": self.seed}
+                            "task_id": self.task, "seed": self.seed}
         return dict(self.outcome)
 
     def close(self):
@@ -277,12 +322,12 @@ def main():
     parser.add_argument("--max-steps", type=int, default=1200)
     parser.add_argument("--pose-path-ik", action="store_true", help="Enable the same read-only path IK check as hardware with configured kinematics")
     args = parser.parse_args()
-    if args.task != TASK or args.seed < 0 or args.max_steps < 1 or args.depth:
-        parser.error(f"Use task {TASK}, a nonnegative seed, a positive step limit and RGB observations")
+    if args.task not in TASK_INSTRUCTIONS or args.seed < 0 or args.max_steps < 1 or args.depth:
+        parser.error(f"Use task {' or '.join(TASK_INSTRUCTIONS)}, a nonnegative seed, a positive step limit and RGB observations")
     root = source_root(args.native_root, GALAXEA_REVISION)
     assets = root / "galaxea_sim" / "assets" / "r1_lite"
     backend = R1LiteWithPoseCheck if args.pose_path_ik else R1Lite
-    serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps), args, MUJOCO.integration)
+    serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps, task=args.task), args, MUJOCO.integration)
 
 
 if __name__ == "__main__":

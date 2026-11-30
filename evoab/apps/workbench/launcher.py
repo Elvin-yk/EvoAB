@@ -315,16 +315,17 @@ def resolve_run_recipe(request: LaunchRequest, method: dict) -> Recipe:
 
 def _narrow_entry_tools(recipe: Recipe, compiled, chosen: set[str]) -> Recipe:
     """The picker's choice written into the recipe: capabilities keep only the chosen tools."""
+    from evoab.recipe.components import HARNESS_CAPABILITIES
     from evoab.tools.selection import TOOL_GROUPS
 
     entry = compiled.entry
     available = {item.name: item.selection.tools or item.module.tools for item in entry.modules}
     capabilities = []
     for capability in entry.role.capabilities:
-        if capability.id not in available:  # harness capabilities (delegate) are not narrowed
+        if capability.id in HARNESS_CAPABILITIES:
             capabilities.append(capability)
             continue
-        kept = [name for name in available[capability.id] if name in chosen]
+        kept = [name for name in available.get(capability.id, ()) if name in chosen]
         if kept:
             capabilities.append(capability.model_copy(update={"tools": kept}))
     jobs = [name for name in TOOL_GROUPS["@jobs"] if name in chosen] \

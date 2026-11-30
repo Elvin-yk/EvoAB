@@ -1,10 +1,11 @@
 """Versioned episode protocol and the simulator-independent native boundary.
 
-Positions use world metres. Quaternions use wxyz. Every public arm pose is the
+Positions use metres in the declared control frame. Quaternions use wxyz. Every public arm pose is the
 registered grasp site; native controller conversion belongs to the integration.
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Annotated, Any, Literal
 
@@ -14,6 +15,7 @@ FiniteFloat = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 Vector3 = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
 Quaternion = tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
 LIVE_ROBOT_STATE = "live_robot_state"
+BASE_VELOCITY = "base_velocity"
 HOLD_CURRENT_POSE = "hold_current_pose"
 POSE_PATH_IK = "pose_path_ik"
 INSTRUCTION_AWARE_FINISH = "instruction_aware_finish"
@@ -131,6 +133,26 @@ class EnvironmentState(Contract):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class BaseMotionLimits(Contract):
+    """Limits published under base_velocity for one-period body velocity commands."""
+
+    max_linear_mps: FiniteFloat = Field(gt=0)
+    max_angular_radps: FiniteFloat = Field(gt=0)
+    braking_steps: int = Field(ge=1)
+
+
+class BaseOdometry(Contract):
+    """Episode-local planar odometry and measured forward, left and yaw velocities."""
+
+    pose: Vector3
+    body_velocity: Vector3
+
+    @property
+    def stationary(self) -> bool:
+        vx, vy, wz = self.body_velocity
+        return math.hypot(vx, vy) <= 0.01 and abs(wz) <= 0.025
+
+
 class StateMeasurement(Contract):
     """Robot state sampled by the adapter without capturing images."""
 
@@ -173,6 +195,15 @@ class NativeCommand(Contract):
     values: list[FiniteFloat] = Field(min_length=1)
 
 
+class BaseVelocityCommand(Contract):
+    """Body-frame velocity for exactly one native control period."""
+
+    kind: Literal["base_velocity"] = "base_velocity"
+    vx_mps: FiniteFloat = 0
+    vy_mps: FiniteFloat = 0
+    wz_radps: FiniteFloat = 0
+
+
 class PathCommand(Contract):
     """One whole path for every arm, preflighted by the environment and run without intermediate stops.
 
@@ -190,7 +221,8 @@ class PathCommand(Contract):
     min_duration_s: FiniteFloat = Field(default=0., ge=0)
 
 
-ActionCommand = Annotated[PoseCommand | JointCommand | NativeCommand | PathCommand, Field(discriminator="kind")]
+ActionCommand = Annotated[PoseCommand | JointCommand | NativeCommand | PathCommand | BaseVelocityCommand,
+                          Field(discriminator="kind")]
 
 
 class StepReceipt(Contract):

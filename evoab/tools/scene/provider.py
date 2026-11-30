@@ -3,7 +3,7 @@ from dataclasses import replace
 
 from evoab.agent.context.prompt import PromptContribution
 from evoab.runtime.scheduler import ToolExecutionPolicy
-from evoab.envs.protocol.contracts import LIVE_ROBOT_STATE, CaptureRequest, EnvironmentDescription
+from evoab.envs.protocol.contracts import BASE_VELOCITY, LIVE_ROBOT_STATE, CaptureRequest, EnvironmentDescription
 from evoab.tools.presentation import round_physical, state_for_model
 from evoab.tools.scene.perception import locate, snapshot_images, snapshot_metadata
 from evoab.tools.toolkit import ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
@@ -131,12 +131,15 @@ class SceneTools(ToolProvider):
         specs = [spec for spec in specs if spec.name in self.names]
         if ("get_robot_status" in self.names
                 and LIVE_ROBOT_STATE in getattr(self.episode.description, "capabilities", ())):
+            base_note = (" base_odometry.pose is episode-local [x_m, y_m, yaw_rad]. "
+                         "base_odometry.body_velocity is measured [forward_mps, left_mps, yaw_rate_radps]."
+                         if BASE_VELOCITY in self.episode.description.capabilities else "")
             specs.append(ToolSpec(
                 "get_robot_status",
                 "Measure the robot's current state without taking images or executing actions. "
                 "Returns named joint angles in radians, end-effector poses in each arm's control frame "
                 "(position in metres, quaternion wxyz), normalized gripper openings (0 closed, 1 open), "
-                "and the measurement time in seconds.",
+                "and the measurement time in seconds." + base_note,
                 schema({}), True,
             ))
         if not any(spec.name == "locate" for spec in specs):
@@ -212,6 +215,8 @@ class SceneTools(ToolProvider):
         return ToolOutput(extra={
             "measured_at": measurement.measured_at,
             "arms": round_physical(arms),
+            **({"base_odometry": round_physical(measurement.state.metadata["base_odometry"])}
+               if "base_odometry" in measurement.state.metadata else {}),
         })
 
     def locate(self, **arguments):

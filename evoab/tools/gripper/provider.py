@@ -16,7 +16,7 @@ from evoab.tools.presentation import round_physical, state_for_model
 from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
 
 POSE6 = {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
-         "description": "Absolute world grasp-site [x,y,z,roll,pitch,yaw]; metres and fixed-axis XYZ radians, R=Rz(yaw)@Ry(pitch)@Rx(roll)."}
+         "description": "Absolute grasp-site [x,y,z,roll,pitch,yaw] in the arm's declared control frame; metres and fixed-axis XYZ radians, R=Rz(yaw)@Ry(pitch)@Rx(roll)."}
 OPENING = {"type": "number", "minimum": 0, "maximum": 1, "description": "Normalized opening: 0=closed, 1=open."}
 NAMES = ("move",)
 CHECK_MOVE_FEASIBILITY = "check_move_feasibility"

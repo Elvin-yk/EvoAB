@@ -161,7 +161,7 @@ Its task outcome is unverified unless a matching evaluation is available.
 
 The [R1 Lite MuJoCo adapter](../evoab/embody/r1_lite/mujoco_sim.py) serves a
 prepared episode for the robot’s `mujoco` backend. It uses Galaxea's R1 Lite
-URDF and meshes and fixes the base and torso. The simulator publishes three RGB
+URDF and meshes. The torso is fixed. The simulator publishes three RGB
 views: `scene` from the left head camera and `left_wrist` and `right_wrist` from
 the D405 mounts. The cameras use the nominal head and wrist fields of view
 ([Galaxea hardware specifications](https://docs.galaxea-ai.com/Guide/R1Lite/R1Lite_Hardware_Introduction/)).
@@ -172,9 +172,27 @@ It models the end-effector at each gripper link. Real pose coordinates come
 from the SDK in the frame verified for that installation. Both accept native
 pose, hold and gripper commands. Neither publishes depth, camera calibration
 or object poses. The episode runs until explicit finish or its step limit.
-At finish, the `stack_blocks` evaluator checks whether the released red block
+At finish, both stacking tasks check whether the released red block
 has rested on the blue block for the last ten control steps. A different robot
 instruction keeps that score in `scene_outcome` and leaves `task_success` unverified.
+
+Choose `--task stack_blocks` for the fixed base or `--task mobile_stack_blocks`
+when preparing an episode that starts 0.55 m farther from the table. Use the
+same task ID in the run command. The `tools` and `code` recipes expose
+`move_base(dx_m, dy_m, dyaw_rad)` in the mobile episode. Translations are
+forward and left from the chassis pose at the start of the call, with positive
+yaw counterclockwise. This harness call moves the base 10 cm to its left.
+
+```python
+result = session.tools.call("move_base", {"dx_m": 0, "dy_m": 0.10, "dyaw_rad": 0})
+print(result.extra["feedback"])
+```
+
+Check `reached`, `measured_displacement` and `stop_confirmed` before reaching
+from the updated scene image. `get_robot_status` also returns local odometry.
+The simulation models planar chassis velocity with force-limited actuators.
+Odometry starts at zero and integrates measured motion through contacts.
+Arm poses and IK use the moving `base_link` frame.
 
 Both backends support the same optional read-only `check_move_feasibility`.
 Enable it in MuJoCo with `--pose-path-ik` when testing a hardware setup with

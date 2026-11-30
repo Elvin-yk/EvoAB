@@ -23,7 +23,7 @@ def build_simulation_spec(name, *, binding_factory=None):
         episode = context.episode
         result = Prompt(user=context.task or (episode.instruction if episode else ""), system=(
             "Use the registered robot tools. Do not inspect simulator source, processes, "
-            "files or hidden state. Positions are world metres and internal quaternions "
+            "files or hidden state. Arm positions are metres in the declared control frame and internal quaternions "
             "are wxyz at the registered grasp site. Follow each tool's argument schema. "
             "Observe the effects of actions; submitting finish does not determine task success."
         ))

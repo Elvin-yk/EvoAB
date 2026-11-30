@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Prepare `mobile_stack_blocks` on the R1 Lite MuJoCo backend to enable the
+  optional `base` capability in harness sessions. `move_base` uses local
+  odometry and returns a measured displacement and stop confirmation.
+  Existing fixed-base runs continue to use `stack_blocks`.
+
 - Select R1 Lite with `--robot r1_lite --backend mujoco` or `--backend hardware`
   and a prepared episode URL. These replace `--benchmark r1_lite_mujoco` and
   `--benchmark r1_lite` in scripts and SDK configuration. Restart the simulator

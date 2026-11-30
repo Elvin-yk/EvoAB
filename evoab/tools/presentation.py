@@ -24,7 +24,7 @@ def state_for_model(state):
                     "gripper_applied_target_opening_m", "T_world_from_root"):
             if key in arm["metadata"]:
                 arm["metadata"][key] = round_physical(arm["metadata"][key])
-    for key in ("policy_state", "eef_pos", "eef_quat_xyzw", "gripper_qpos", "actor_observation_state"):
+    for key in ("policy_state", "eef_pos", "eef_quat_xyzw", "gripper_qpos", "actor_observation_state", "base_odometry"):
         if key in result["metadata"]:
             result["metadata"][key] = round_physical(result["metadata"][key])
     for camera in result["metadata"].get("camera_provenance", {}).values():

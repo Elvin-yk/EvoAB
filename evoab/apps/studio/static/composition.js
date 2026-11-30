@@ -104,11 +104,11 @@ function teamPresets(role, groups) {
   const available = Object.values(groups).flat();
   const ordinary = (names) => names.filter((name) => name !== DIRECT_TOOL);
   const presets = role === "planner" ? {
-    "常用工具": available.filter((name) => !groups.gripper?.includes(name) && !groups.action_policy?.includes(name)),
+    "常用工具": available.filter((name) => !groups.gripper?.includes(name) && !groups.base?.includes(name) && !groups.action_policy?.includes(name)),
     "观察与规划": [...(groups.skills || []), ...(groups.scene || []), "finish"],
   } : {
-    "常用工具": ordinary([...(groups.scene || []), ...(groups.gripper || []), ...groups.jobs]),
-    "基础执行": ["capture_scene", "move"],
+    "常用工具": ordinary([...(groups.scene || []), ...(groups.gripper || []), ...(groups.base || []), ...groups.jobs]),
+    "基础执行": ["capture_scene", "move", "move_base"],
     "Direct 执行": ["capture_scene", DIRECT_TOOL],
   };
   return Object.fromEntries(Object.entries(presets)
@@ -165,7 +165,7 @@ function roleCard(card, index, groups, team, updateGraph) {
     card.tools = teamPresets(card.role, groups)["常用工具"];
     route();
   } }, Object.entries(TEAM_ROLE).map(([value, label]) => h("option", { value, selected: value === card.role }, label)));
-  const toolGroup = (key, names) => h("fieldset", {disabled: card.role === "planner" && key === "gripper"}, h("legend", {}, TOOL_GROUP_LABELS[key] || key),
+  const toolGroup = (key, names) => h("fieldset", {disabled: card.role === "planner" && ["gripper", "base"].includes(key)}, h("legend", {}, TOOL_GROUP_LABELS[key] || key),
     key === "gripper" && card.role === "planner" ? h("small", { class: "muted" }, "机械臂由 Actor 执行") : null,
     key === "action_policy" ? h("small", { class: "muted" }, names.length ? "通过 actor_act 把子目标交给 Direct，Direct 根据画面生成动作。" : "当前评测集暂无可用的动作策略。") : null,
     key === "jobs" ? h("small", { class: "muted" }, "勾选查询结果或等待工具后，动作可在后台执行。") : null,
@@ -313,7 +313,7 @@ async function stepMethod(body) {
     }
     const unavailable = new Set(w.bench.info?.unavailable_tools || []);
     const groups = Object.fromEntries(Object.entries(teamCatalogs.get(integration)).map(([id, tools]) =>
-      [id, tools.filter((name) => !unavailable.has(name))]));
+      [id, tools.filter((name) => !unavailable.has(name))]).filter(([id, names]) => id !== "base" || names.length));
     if (!w.team) w.team = [newAgentCard("planner", groups)];
     const method = selectedMethod();
     if (!method) throw new Error("当前环境没有可用的方法");

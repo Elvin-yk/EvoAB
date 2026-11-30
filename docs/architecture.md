@@ -106,6 +106,7 @@ checked against:
   | Module | Tools | Options |
   |---|---|---|
   | `gripper` | `move`, `check_move_feasibility` where supported | Pose goals, grasp, release, hold, and kinematic checks |
+  | `base` | `move_base` | Relative planar chassis motion with measured odometry |
   | `scene` | `view_env_state`, `capture_scene`, `locate` | `segmentation` (SAM3) |
   | `skills` | `list_skills`, `read_skill`, optional `write_skill` | `write` |
   | `episode` | `finish` | |
@@ -154,6 +155,11 @@ check stopping conditions; the service exposes one primitive step per request.
   immediately before publishing the command.
 - **Receipts** settle every command. A lost acknowledgement is reconciled, never
   replayed. Model-request retries never authorize physical retries.
+- **Mobile bases** advertise `base_velocity` and its speed limits and braking
+  reserve in the environment description metadata. Each velocity command lasts
+  one control period. State metadata carries `base_odometry` with episode-local
+  `pose` and measured `body_velocity`. The tool tracks a relative goal, reserves
+  steps for braking and reports measured arrival and stationary state.
 - **Metadata** in the environment description adjusts shared tools without new
   schemas: `finish_statuses` (default `["success"]`; also `failure`, `give_up`),
   `motion_profiles`, `physical_hardware`, `motion_execution` (`stepwise` or

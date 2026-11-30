@@ -2,8 +2,9 @@
 from pydantic import BaseModel, ConfigDict
 
 from evoab.envs.composition import ModuleSelection, ToolModule
-from evoab.envs.protocol.contracts import LIVE_ROBOT_STATE, EpisodeInfo
+from evoab.envs.protocol.contracts import BASE_VELOCITY, LIVE_ROBOT_STATE, EpisodeInfo
 from evoab.tools import episode, skills
+from evoab.tools.base import provider as base
 from evoab.tools.episode import EpisodeTools
 from evoab.tools.gripper.provider import CHECK_MOVE_FEASIBILITY, supports_move_check
 from evoab.tools.scene import provider as scene
@@ -29,6 +30,7 @@ def unavailable_sensor_and_motion_tools(info: EpisodeInfo) -> list[str]:
     """Optional prepared-episode tools unavailable with the default perception configuration."""
     specs = scene.camera_tool_specs(info.environment, segmentation_enabled=False)
     optional = {"get_robot_status": LIVE_ROBOT_STATE in info.capabilities,
+                base.NAME: BASE_VELOCITY in info.capabilities,
                 "locate": any(spec.name == "locate" for spec in specs),
                 CHECK_MOVE_FEASIBILITY: supports_move_check(info.capabilities)}
     return [name for name, available in optional.items() if not available]
@@ -54,6 +56,8 @@ SCENE_MODULE = ToolModule("scene", configure_scene, scene.tool_policies(), tools
     label="Scene perception", description="Measured state, calibrated multi-view capture and 2D segmentation.")
 EPISODE_MODULE = ToolModule("episode", lambda session, selection: EpisodeTools(session.episode),
     episode.tool_policies(), tools=episode.NAMES, label="Episode", description="Submit a completion claim; the environment decides success.")
+BASE_MODULE = ToolModule("base", lambda session, selection: base.BaseTools(session.episode),
+    {base.NAME: base.POLICY}, tools=(base.NAME,), label="Mobile base", description="Relative planar chassis motion with odometry feedback.")
 
 
 class UserToolsOptions(BaseModel):

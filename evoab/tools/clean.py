@@ -11,7 +11,7 @@ RESULT_NOTES = (PromptContribution(system=(
     "Tool schemas define parameters, defaults, limits and returned evidence. "
     "Read each arm's control_frame and grasp_site_description in the environment description. "
     "steps_executed counts accepted control commands; executed_native_steps counts environment steps. "
-    "state.arms[name].pose is measured world [x,y,z,roll,pitch,yaw], metres and fixed-axis XYZ radians. "
+    "state.arms[name].pose is measured [x,y,z,roll,pitch,yaw] in the arm's control frame, metres and fixed-axis XYZ radians. "
     "state.native_steps and state.ended describe episode progress. "
     "gripper is measured normalized opening; gripper_command is the retained drive intent. "
     "Metric gripper_opening_m and gripper_target_opening_m are measured gap and retained target. "

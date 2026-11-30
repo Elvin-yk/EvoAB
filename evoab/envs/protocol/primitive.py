@@ -10,6 +10,7 @@ from collections.abc import Callable
 from evoab.envs.protocol.contracts import (
     ActionCommand,
     ArmCommand,
+    BaseVelocityCommand,
     EnvironmentState,
     HoldTarget,
     JointCommand,
@@ -38,13 +39,18 @@ class PrimitiveExecutor:
         self.on_step = on_step
 
     def step(self, command: ActionCommand) -> dict:
-        """Execute exactly one pose, joint, native or whole-path command."""
+        """Execute one command and return its measured state and recovery facts."""
         if isinstance(command, PoseCommand):
             receipt = self._step_pose(command)
         elif isinstance(command, JointCommand):
             receipt = self.backend.step_joints(command)
         elif isinstance(command, NativeCommand):
             receipt = self.backend.step_native(command)
+        elif isinstance(command, BaseVelocityCommand):
+            step_base = getattr(self.backend, "step_base_velocity", None)
+            if step_base is None:
+                raise RequestRejected("This environment has no mobile base")
+            receipt = step_base(command)
         elif isinstance(command, PathCommand):
             step_path = getattr(self.backend, "step_path", None)
             if step_path is None:

@@ -34,6 +34,7 @@ def team_roles(integration: str, cards: list[dict]) -> dict:
     agents = [AgentCard.model_validate(card) for card in cards]
     groups = team_catalog(integration)
     allowed = {name for tools in groups.values() for name in tools}
+    motion_tools = {*groups.get("gripper", ()), *groups.get("base", ())}
     names = ["main", *(f"{card.role}_{index}" for index, card in enumerate(agents[1:], 2))]
     roles = {}
     delegation = TopologicalSorter()
@@ -41,7 +42,7 @@ def team_roles(integration: str, cards: list[dict]) -> dict:
         selected = set(card.tools)
         if unknown := selected - allowed:
             raise ValueError(f"Unavailable tools: {sorted(unknown)}")
-        if card.role == "planner" and (motion := selected.intersection(groups.get("gripper", ()))):
+        if card.role == "planner" and (motion := selected.intersection(motion_tools)):
             raise ValueError(f"Planner cannot use execution tools: {sorted(motion)}")
         capabilities = []
         for group, tools in groups.items():
