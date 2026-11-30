@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Studio and `evoab runs trace` show recorded tool executions independently of
+  model rounds, including existing Python SDK sessions. In trace JSON, a call
+  with no linked model round has `round: null`.
+
 - Prepare `mobile_stack_blocks` on the R1 Lite MuJoCo backend to enable the
   optional `base` capability in harness sessions. `move_base` uses local
   odometry and returns a measured displacement and stop confirmation.

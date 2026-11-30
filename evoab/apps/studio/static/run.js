@@ -155,7 +155,7 @@ async function loadTrace() {
 const endTime = () => {
   const tr = RV.trace;
   const last = Math.max(tr.t_end || 0, ...tr.rounds.map((r) => r.finished_at || r.started_at || 0),
-    ...tr.calls.map((c) => c.finished_at || 0), ...tr.frames.map((f) => f.t));
+    ...tr.calls.map((c) => c.finished_at ?? c.started_at ?? c.issued_at ?? 0), ...tr.frames.map((f) => f.t));
   return last || tr.t0;
 };
 
@@ -163,14 +163,10 @@ const endTime = () => {
 function buildMoments(tr) {
   const list = [];
   for (const s of tr.stages) if (s.at) list.push({ id: `stage:${s.id}`, t: s.at });
-  for (const r of tr.rounds) {
-    list.push({ id: `round:${r.index}`, t: r.started_at });
-    for (const id of r.calls) {
-      const c = tr.calls.find((x) => x.call_id === id);
-      if (!c) continue;
-      list.push({ id: `call:${c.call_id}`, t: c.started_at || c.issued_at || r.finished_at, round: r.index });
-      for (const n of c.nested) list.push({ id: `nested:${n.transport_id}`, t: n.started_at || n.queued_at, round: r.index });
-    }
+  for (const r of tr.rounds) list.push({ id: `round:${r.index}`, t: r.started_at });
+  for (const c of tr.calls) {
+    list.push({ id: `call:${c.call_id}`, t: c.started_at ?? c.issued_at ?? tr.rounds[c.round]?.finished_at, round: c.round });
+    for (const n of c.nested) list.push({ id: `nested:${n.transport_id}`, t: n.started_at || n.queued_at, round: c.round });
   }
   if (tr.ending) list.push({ id: "ending", t: endTime() });
   return list.filter((m) => m.t != null).sort((a, b) => a.t - b.t);
@@ -207,7 +203,8 @@ function renderHead() {
     ["机器人动作", !direct && robotCalls != null ? String(robotCalls) : null],
   ];
   const method = methodLabel(run.method);
-  const context = [direct || !replayAgent() ? method : [method.split(" · ")[0], agentName()].filter(Boolean).join(" · "), model.model || tr?.model || run.model].filter(Boolean).join(" · ");
+  const context = [direct ? method : method.split(" · ")[0], !direct && replayAgent() && agentName(),
+    model.model || tr?.model || run.model].filter(Boolean).join(" · ");
   const facts = [
     ["用时", fmtDuration(run.elapsed_s)], ["环境步数", `${steps ?? "—"}${tr?.max_steps ? ` / ${tr.max_steps}` : ""}`],
     [direct ? "推理次数" : "模型轮次", fmtInt(tr ? (direct ? tr.totals.calls : tr.rounds.length) : u.requests)],
@@ -218,7 +215,10 @@ function renderHead() {
       h("span", { class: "mono muted" }, runTitle(run)), pill(run.status),
       isLive(run) && run.launch_id ? h("button", { class: "btn small danger", onclick: (e) => stopRun(run, e.currentTarget) }, "停止") : null),
     h("h1", {}, run.instruction || tr?.instruction || runTask(run)),
-    h("div", { class: "run-facts" }, h("b", {}, context), facts.map(([k, v]) => h("span", {}, k, " ", h("strong", {}, v)))),
+    h("div", { class: "run-facts" }, h("b", {}, context), facts.map(([k, v]) => h("span", {}, k, " ", h("strong", {}, v))),
+      !direct && robotCalls > 0 ? h("button", { class: "btn small", onclick: () =>
+        $("rvFlow")?.querySelector(".call.robot .step-head, .call.script .step-head")?.scrollIntoView({ block: "center" })
+      }, `机器人工具 ${robotCalls} 次`) : null),
     h("div", { class: "run-disclosures" }, h("details", { id: "rvConfig", open: $("rvConfig")?.open }, h("summary", {}, "运行配置与用量"),
       h("dl", { class: "run-meta" }, metadata.filter(([, v]) => v != null && v !== false && v !== "").map(([k, v]) =>
         h("div", {}, h("dt", {}, k), h("dd", {}, v))))),
@@ -279,7 +279,7 @@ function renderBody(first) {
 
 function span() {
   const tr = RV.trace;
-  const t0 = tr.t0;
+  const t0 = tr.t0 ?? endTime() ?? 0;
   return { t0, t1: Math.max(endTime(), t0 + 1) };
 }
 const pct = (t) => { const { t0, t1 } = span(); return `${Math.max(0, Math.min(100, (100 * (t - t0)) / (t1 - t0)))}%`; };
@@ -413,7 +413,7 @@ function drawInspector(t, frame, now) {
   else if (running && nativeReplay()) what = `原生 Agent 第 ${round.index + 1} 轮进行中`;
   else if (running) what = `等待模型输出（第 ${round.index + 1} 轮，已用 ${secs(t - round.started_at)}）`;
   else if (round) what = `第 ${round.index + 1} 轮已返回，${agentName()} 正在执行工具或准备下一轮`;
-  else what = "Agent 尚未开始：固定代码正在准备环境与提示词";
+  else what = replayAgent() ? "Agent 尚未开始：固定代码正在准备环境与提示词" : "工具会话";
   put($("rvNow"),
     h("div", { class: "now-row" }, h("span", { class: "muted small" }, "此刻"), h("b", {}, what)),
     h("div", { class: "now-row small muted" }, `画面：${frame ? `${clock(frame.t)}，第 ${frame.steps ?? "—"} 步` : "—"}`,
@@ -440,7 +440,7 @@ function highlight(scroll) {
 function select(id, pin) {
   const moment = RV.moments.find((m) => m.id === id);
   if (!moment) return;
-  showTimeline();
+  if (RV.trace.frames.length) showTimeline();
   if (pin) { RV.follow = false; stopPlay(); updateFollow(); }
   RV.selected = null;
   RV.open.add(id);
@@ -514,7 +514,7 @@ function section(label, ...content) {
 
 function textBlock(text, truncated, cls = "") {
   if (!text) return null;
-  return h("pre", { class: `txt ${cls}` }, text + (truncated ? "\n…（已截断，完整内容见“完整输入/输出”）" : ""));
+  return h("pre", { class: `txt ${cls}` }, text + (truncated ? "\n…（内容已截断）" : ""));
 }
 
 function thumbs(paths) {
@@ -551,7 +551,7 @@ function drawFlow() {
   const flow = $("rvFlow");
   const keep = flow.scrollTop;
   const nodes = [];
-  nodes.push(h("div", { class: "flow-group" }, "准备阶段（固定代码，不涉及模型）"));
+  if (tr.stages.length) nodes.push(h("div", { class: "flow-group" }, "准备阶段（固定代码，不涉及模型）"));
   for (const s of tr.stages) {
     const id = `stage:${s.id}`;
     nodes.push(step(id, "stage",
@@ -563,13 +563,20 @@ function drawFlow() {
       s.file ? section("文件", h("button", { class: "chip-btn", onclick: () => openFile(s.file) }, s.file)) : null,
       s.detail ? section("详情", h("pre", { class: "txt" }, pretty(s.detail))) : null));
   }
-  nodes.push(h("div", { class: "flow-group" }, `Agent 循环：${tr.rounds.length} 轮模型调用`));
   const calls = new Map(tr.calls.map((c) => [c.call_id, c]));
-  for (const r of tr.rounds) {
-    nodes.push(roundStep(r, calls));
-    for (const id of r.calls) {
-      const c = calls.get(id);
-      if (c) nodes.push(callStep(c, r));
+  const standalone = tr.calls.filter((c) => c.round == null);
+  if (tr.rounds.length || standalone.length) {
+    nodes.push(h("div", { class: "flow-group" }, tr.rounds.length ? `Agent 循环：${tr.rounds.length} 轮模型调用` : `工具调用（${standalone.length} 次）`));
+  }
+  const entries = [...tr.rounds, ...standalone].sort((a, b) => (a.issued_at ?? a.started_at) - (b.issued_at ?? b.started_at));
+  for (const entry of entries) {
+    if (entry.call_id != null) nodes.push(callStep(entry));
+    else {
+      nodes.push(roundStep(entry, calls));
+      for (const id of entry.calls) {
+        const c = calls.get(id);
+        if (c) nodes.push(callStep(c));
+      }
     }
   }
   if (tr.ending) {
@@ -644,22 +651,23 @@ function services(x) {
   return h("div", { class: "small muted" }, "环境服务请求：", entries.map(([k, v]) => `${k} × ${v.count}（${secs(v.seconds)}）`).join("；"));
 }
 
-function callStep(c, r) {
+function callStep(c) {
   const id = `call:${c.call_id}`;
   const res = c.result;
   return step(id, `call ${c.executor}`,
     [h("span", { class: "t mono" }, clock(c.started_at || c.issued_at)), h("b", { class: "mono" }, c.name), originTag(c.executor),
       c.success === false ? h("span", { class: "pill bad" }, "失败") : null, h("span", { class: "spacer" }),
       h("span", { class: "faint small" }, secs(c.duration_s))],
-    section("谁发起", h("div", { class: "small" }, `第 ${r.index + 1} 轮模型输出了这次调用；${c.executor === "robot" ? `${agentName()} 将调用交给 EvoAB 工具执行器。` : c.executor === "script" ? "Codex 在沙箱里运行模型写的脚本，脚本再调用 EvoAB 机器人工具（见下方）。" : "由当前 Agent 的内置工具执行。"}`)),
+    section("来源", h("div", { class: "small" }, c.round == null ? "会话执行记录" :
+      `第 ${c.round + 1} 轮模型输出了这次调用；${c.executor === "robot" ? `${agentName()} 将调用交给 EvoAB 工具执行器。` : c.executor === "script" ? "Codex 在沙箱里运行模型写的脚本，脚本再调用 EvoAB 机器人工具（见下方）。" : "由当前 Agent 的内置工具执行。"}`)),
     section(c.arguments?.script != null ? "输入（脚本）" : "输入（参数）", h("pre", { class: "txt" }, c.arguments?.script ?? pretty(c.arguments))),
     section("时间", h("div", { class: "kv-grid" },
       kv("发出", clock(c.issued_at)), c.queued_at ? kv("排队", clock(c.queued_at)) : null,
       kv("开始 → 结束", `${clock(c.started_at)} → ${clock(c.finished_at)}`), kv("用时", secs(c.duration_s)))),
     c.robot ? section("对环境的影响", robotFacts(c), services(c)) : null,
     c.nested.length ? section(`脚本里的机器人调用（${c.nested.length}）`, c.nested.map((n) => nestedView(n))) : null,
-    section(nativeReplay() ? "工具执行结果" : "输出（模型看到的结果）", res ? itemView(res) : h("div", { class: "muted small" }, "尚未返回或未被记录")),
-    section("去向", h("div", { class: "small" }, c.used_in_round != null
+    section(c.round == null || nativeReplay() ? "工具执行结果" : "输出（模型看到的结果）", res ? itemView(res) : h("div", { class: "muted small" }, "尚未返回或未被记录")),
+    c.round != null && section("去向", h("div", { class: "small" }, c.used_in_round != null
       ? [`结果被追加到对话，成为 `, h("a", { onclick: (e) => { e.stopPropagation(); select(`round:${c.used_in_round}`, true); } }, `第 ${c.used_in_round + 1} 轮`), " 的输入。"]
       : nativeReplay() ? "原生日志未记录后续请求与这次结果的关联。" : "没有后续轮次读取这个结果。")));
 }

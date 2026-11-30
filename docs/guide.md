@@ -92,6 +92,9 @@ For runs with recorded camera frames, it builds a seekable MP4 for the selected
 view on first playback. Shared snapshot archives are read from within the
 configured runs root. A directly linked run can also supply its own video files.
 Runs without recorded footage show an empty state.
+In **运行流水**, expand a tool call to inspect its arguments and receipt.
+Calls made directly through `session.tools.call()` also appear when the run
+has zero model rounds. The **机器人工具** count jumps to the tool list.
 **运行记录** also replays the agent timeline with token costs. **设置** manages models and benchmark runtimes. Every Studio action is also
 a command (`evoab runs launch|list|trace|stop`, `evoab benchmarks list|tasks`,
 add `--json`); the HTTP API is at `/openapi.json`. Studio is frozen while new

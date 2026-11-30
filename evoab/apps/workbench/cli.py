@@ -99,7 +99,13 @@ def _runs_trace(bench, args) -> None:
     for stage in trace["stages"]:
         print(f"{clock(stage.get('at'))}  [code]     {stage['title']}")
     calls = {c["call_id"]: c for c in trace["calls"]}
-    for r in trace["rounds"]:
+    standalone = [call for call in calls.values() if call["round"] is None]
+    entries = sorted([*trace["rounds"], *standalone], key=lambda e: e.get("issued_at") or e.get("started_at") or 0)
+    for r in entries:
+        if "call_id" in r:
+            status = {True: "ok", False: "failed", None: "pending"}[r["success"]]
+            print(f"{clock(r['issued_at'])}  [tool]     {r['name']} [{status}]")
+            continue
         u = r["usage"]
         print(f"{clock(r['started_at'])}  [round {r['index'] + 1:>3}] {r['trigger']['kind']:<18} "
               f"{r['duration_s'] or 0:6.1f}s  in {_tokens(u['input'])} (cached {_tokens(u['cached'])})  out {_tokens(u['output'])}")

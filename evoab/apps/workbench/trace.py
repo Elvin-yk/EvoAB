@@ -286,33 +286,51 @@ def _usage(meta: dict[str, Any]) -> dict[str, int]:
 # -- tool executions ----------------------------------------------------------
 
 
-def _robot_executions(events: list[dict[str, Any]], *, native: bool = False) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+def _robot_executions(events: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     """EvoAB tool executions by their transport id, and agent call id → transport id."""
     executions: dict[str, dict[str, Any]] = {}
     links: dict[str, str] = {}
+    transport_ids = {e["execution_id"]: e["call_id"] for e in events if e.get("execution_id") and e.get("call_id")}
     for event in events:
         kind = event.get("type")
         if kind == "AgentActivity" and event.get("transport_call_id") and event.get("item_id"):
             links[str(event["item_id"])] = str(event["transport_call_id"])
-        call_id = event.get("call_id") or (event.get("execution_id") if native else None)
-        if not call_id or kind not in ("ToolCall", "ToolExecution", "ToolResult"):
+        execution_id = event.get("execution_id")
+        transport_id = event.get("call_id") or transport_ids.get(execution_id)
+        key = transport_id or execution_id
+        if not key or kind not in ("ToolCall", "ToolExecution", "ToolResult"):
             continue
-        record = executions.setdefault(str(call_id), {"transport_id": call_id, "name": event.get("tool_name")})
+        record = executions.setdefault(str(key), {"transport_id": key, "name": event.get("tool_name"),
+                                                  "call_id": transport_id})
         if kind == "ToolCall":
             record["called_at"] = event.get("timestamp")
+            record["arguments"] = event.get("arguments")
         elif kind == "ToolExecution":
             record[f"{event.get('phase')}_at"] = event.get("timestamp")
             if "arguments" in event:
                 record["arguments"] = event["arguments"]
             record["resource"] = event.get("resource")
-            if event.get("phase") == "finished":
+            if event.get("phase") == "finished" and event.get("success") is not None:
                 record["success"] = event.get("success")
         elif kind == "ToolResult":
-            record["arguments"] = event.get("arguments") or record.get("arguments")
+            record["arguments"] = event.get("arguments") or record.get("arguments") or {}
             record["output"] = event.get("output")
             record["success"] = event.get("success", record.get("success"))
             record["result_at"] = event.get("timestamp")
     return executions, links
+
+
+def _execution_details(execution: dict, spans: list[dict]) -> dict:
+    began = execution.get("started_at")
+    finished = execution.get("finished_at") or execution.get("result_at")
+    return {
+        "transport_id": execution["transport_id"], "name": execution["name"],
+        "arguments": execution.get("arguments"), "queued_at": execution.get("queued_at"),
+        "started_at": began, "finished_at": finished,
+        "duration_s": round(finished - began, 3) if began is not None and finished is not None else None,
+        "success": execution.get("success"), "robot": _robot_summary(execution.get("output")),
+        "service_calls": _service_calls(spans, began, finished),
+    }
 
 
 def _agent_activity(events: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
@@ -408,13 +426,16 @@ def _frames(run_dir: Path) -> list[dict[str, Any]]:
 
 def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, Any]],
             frames: list[dict[str, Any]], first_request: float | None,
-            result: dict[str, Any] | None) -> list[dict[str, Any]]:
+            result: dict[str, Any] | None, agent: str | None) -> list[dict[str, Any]]:
     """Harness stages before the agent's first model request (fixed code, no model involved)."""
+    opened = next((e.get("timestamp") for e in events if e.get("type") == "SessionOpened"), None)
+    if not agent:
+        return [{"id": "session", "title": "打开工具会话", "origin": "code", "at": opened,
+                 "summary": "会话已准备好接收工具调用。"}] if opened is not None else []
     monitor = _read_json(run_dir / "monitor.json") or {}
     deployment = _read_json(run_dir / "deployment.json") or {}
     started = monitor.get("started_at")
     service_up = next((s["start"] for s in spans if s["name"] == "rpc.client" and s["target"].endswith("/info")), None)
-    opened = next((e.get("timestamp") for e in events if e.get("type") == "SessionOpened"), None)
     session = next((e.get("timestamp") for e in events if e.get("type") == "SessionStart"), None)
     initial = frames[0] if frames else None
     files = [name for name in ("effective_prompt.md", "codex_base_instructions.md", "codex_user_input.md",
@@ -530,12 +551,28 @@ def build_trace(run_dir: Path) -> dict[str, Any]:
     monitor = _read_json(run_dir / "monitor.json") or {}
 
     agent, model = _identity(run_dir, result or {}, monitor)
-    executions, links = _robot_executions(events, native=agent == "native")
+    executions, links = _robot_executions(events)
     if agent == "native":
         rounds, calls = _native_timeline(run_dir, model, executions, spans)
     else:
         rounds, calls = _exchange_timeline(run_dir, executions, links, _agent_activity(events), spans)
-    t0 = monitor.get("started_at") or (rounds[0]["started_at"] if rounds else None)
+    # The SDK can execute tools without a model request. Keep each recorded
+    # execution once, including work outside the rounds of an agent session.
+    linked = {entry.get("transport_id") for call in calls for entry in (call, *call["nested"])}
+    for eid, execution in executions.items():
+        if eid in linked:
+            continue
+        key = f"execution/{eid}"
+        output = execution.get("output")
+        detail = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False, indent=2)
+        issued = (execution.get("called_at") or execution.get("queued_at") or
+                  execution.get("started_at") or execution.get("result_at") or execution.get("finished_at"))
+        calls.append({**_execution_details(execution, spans), "call_id": key, "round": None, "executor": "robot",
+                      "issued_at": issued, "nested": [], "used_in_round": None,
+                      "result": describe_item({"type": "function_call_output", "call_id": key, "output": detail})
+                                if output is not None else None})
+    first_event = next((e["timestamp"] for e in events if e.get("timestamp") is not None), None)
+    t0 = monitor.get("started_at") or first_event or (rounds[0]["started_at"] if rounds else None)
     end_at = monitor.get("finished_at") or next((e.get("timestamp") for e in reversed(events)
                                                   if e.get("type") == "SessionClosed"), None)
     ending = _ending(run_dir, result, run.native_outcome or {}, rounds, calls, monitor.get("max_episode_steps"))
@@ -546,7 +583,7 @@ def build_trace(run_dir: Path) -> dict[str, Any]:
         "live": result is None,
         "instruction": monitor.get("instruction"),
         "max_steps": monitor.get("max_episode_steps"),
-        "stages": _stages(run_dir, events, spans, frames, rounds[0]["started_at"] if rounds else None, result),
+        "stages": _stages(run_dir, events, spans, frames, rounds[0]["started_at"] if rounds else None, result, agent),
         "rounds": rounds,
         "calls": calls,
         "frames": frames,
@@ -611,7 +648,7 @@ def _exchange_timeline(run_dir: Path, executions: dict, links: dict, activity: d
             call_id = str(item.get("call_id"))
             namespace = item.get("namespace")
             robot = (namespace == ROBOT_NAMESPACE and item.get("type") == "function_call") or call_id in links
-            execution = executions.get(links.get(call_id, ""), {}) if robot else {}
+            execution = executions.get(links.get(call_id, call_id), {}) if robot else {}
             times = activity.get(call_id, {})
             try:
                 arguments = json.loads(item.get("arguments") or "{}") if item.get("type") == "function_call" \
@@ -629,6 +666,7 @@ def _exchange_timeline(run_dir: Path, executions: dict, links: dict, activity: d
                     duration = float(match.group(1))
             call = {
                 "call_id": call_id,
+                "transport_id": execution.get("transport_id"),
                 "name": item.get("name"),
                 "namespace": namespace,
                 "executor": "robot" if robot else "agent",
@@ -681,7 +719,7 @@ def _exchange_timeline(run_dir: Path, executions: dict, links: dict, activity: d
             "calls": round_calls,
         })
 
-    direct = {links[c["call_id"]] for c in calls if c["call_id"] in links}
+    direct = {c["transport_id"] for c in calls if c["transport_id"]}
     _attach_nested(rounds, calls, executions, direct, spans)
     return rounds, calls
 
@@ -697,7 +735,7 @@ def _attach_nested(rounds: list[dict[str, Any]], calls: list[dict[str, Any]],
     """
     by_id = {c["call_id"]: c for c in calls}
     for transport, execution in executions.items():
-        if transport in linked:
+        if transport in linked or not execution.get("call_id"):
             continue
         at = execution.get("called_at") or execution.get("started_at")
         if at is None:
@@ -713,19 +751,7 @@ def _attach_nested(rounds: list[dict[str, Any]], calls: list[dict[str, Any]],
         name = execution.get("name") or ""
         candidates = [by_id[c] for c in owner["calls"] if c in by_id]
         parent = next((c for c in candidates if name and name in json.dumps(c["arguments"])), candidates[0])
-        begin, end = execution.get("started_at"), execution.get("finished_at")
-        parent["nested"].append({
-            "transport_id": transport,
-            "name": name,
-            "arguments": execution.get("arguments"),
-            "queued_at": execution.get("queued_at"),
-            "started_at": begin,
-            "finished_at": end,
-            "duration_s": round(end - begin, 3) if begin and end else None,
-            "success": execution.get("success"),
-            "robot": _robot_summary(execution.get("output")),
-            "service_calls": _service_calls(spans, begin, end),
-        })
+        parent["nested"].append(_execution_details(execution, spans))
     for call in calls:
         call["nested"].sort(key=lambda n: n.get("started_at") or 0)
         if call["nested"] and call["executor"] == "agent":
@@ -757,12 +783,14 @@ def _ending(run_dir: Path, result: dict[str, Any] | None, native: dict, rounds: 
             if exhausted is None and (facts.get("ended") or facts.get("remaining_steps") == 0):
                 exhausted = (call["round"], entry["name"], facts.get("native_steps"))
     if exhausted:
-        chain.append(f"第 {exhausted[0] + 1} 轮的 {exhausted[1]} 执行后环境回合结束"
+        prefix = f"第 {exhausted[0] + 1} 轮的 " if exhausted[0] is not None else ""
+        chain.append(f"{prefix}{exhausted[1]} 执行后环境回合结束"
                      f"（{exhausted[2]} / {budget or '—'} 步）；之后的动作不再改变环境。")
     elif budget and steps is not None and steps >= budget:
         chain.append(f"环境步数用尽：{steps} / {budget} 步。")
     if finish_call:
-        chain.append(f"模型在第 {finish_call['round'] + 1} 轮调用了 finish（{json.dumps(finish_call['arguments'], ensure_ascii=False)[:200]}）。")
+        origin = f"模型在第 {finish_call['round'] + 1} 轮" if finish_call["round"] is not None else "会话"
+        chain.append(f"{origin}调用了 finish（{json.dumps(finish_call['arguments'], ensure_ascii=False)[:200]}）。")
     elif last and not last_calls and last["complete"] and not result.get("error"):
         chain.append(f"第 {last['index'] + 1} 轮模型只回复了文字、没有调用任何工具，会话结束，未调用 finish。")
     category = result.get("failure_category")
