@@ -137,10 +137,13 @@ const S = {
   replay: null,
 };
 
-async function loadRuns() {
-  const data = await api("/api/runs");
-  S.runs = data.runs;
-  S.totals = data.totals;
+let pendingRuns;
+function loadRuns() {
+  pendingRuns ??= api("/api/runs").then((data) => {
+    S.runs = data.runs;
+    S.totals = data.totals;
+  }).finally(() => { pendingRuns = null; });
+  return pendingRuns;
 }
 async function loadBenchmarks() {
   const integrations = await api("/api/benchmarks");
@@ -1380,6 +1383,8 @@ async function refresh() {
     } catch { /* Keep the last status until the next refresh. */ }
     return;
   }
+  const reviewed = current.page === "run" && findRun(current.arg);
+  if (reviewed?.id && reviewed.id === RV.run?.id && RV.trace && !RV.trace.live && !isLive(reviewed)) return;
   try { await loadRuns(); } catch { return; }
   const page = current.page;
   if (page === "history" && pageHistory.refresh) pageHistory.refresh();
@@ -1390,7 +1395,7 @@ async function refresh() {
 }
 
 async function loadWorkspace() {
-  [S.config] = await Promise.all([api("/api/config"), loadBenchmarks(), loadRuns()]);
+  [S.config] = await Promise.all([api("/api/config"), loadBenchmarks()]);
   showBuild(S.config.build);
   watchBuild(S.config.build?.commit);
   applyDefaults();
@@ -1437,15 +1442,23 @@ function init() {
   let workspace;
   async function navigate() {
     const hash = location.hash;
-    if (hash !== "#settings/models" && !S.config) {
-      workspace ??= loadWorkspace().catch(error => { workspace = null; throw error; });
-      try {
-        await workspace;
-      } catch (error) {
-        if (location.hash === hash) put($("main"), h("div", { class: "page" },
-          h("div", { class: "notice error" }, `无法连接 Studio 服务：${error.message}`)));
-        return;
+    const [section, ...rest] = hash.slice(1).split("/");
+    const runKey = section === "launch" ? hash.slice(1) : rest.join("/");
+    const needsRuns = section === "history" ||
+      (["run", "launch"].includes(section) && !findRun(runKey)) ||
+      (section === "settings" && !["models", "benchmarks"].includes(rest[0]));
+    try {
+      const requests = [];
+      if (hash !== "#settings/models" && !S.config) {
+        workspace ??= loadWorkspace().catch(error => { workspace = null; throw error; });
+        requests.push(workspace);
       }
+      if (needsRuns) requests.push(loadRuns());
+      await Promise.all(requests);
+    } catch (error) {
+      if (location.hash === hash) put($("main"), h("div", { class: "page" },
+        h("div", { class: "notice error" }, `无法连接 Studio 服务：${error.message}`)));
+      return;
     }
     if (location.hash === hash) route();
   }

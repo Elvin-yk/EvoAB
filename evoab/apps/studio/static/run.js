@@ -10,6 +10,7 @@
 const RV = {
   run: null, trace: null, timer: null, playTimer: null,
   t: null, follow: true, playing: false, speed: 1, selected: null, open: new Set(),
+  prefetchFrame: null, upcomingImages: new Map(),
 };
 
 const replayAgent = () => RV.trace?.agent || RV.run?.agent;
@@ -120,6 +121,8 @@ function closeReplay() {
   clearInterval(RV.playTimer);
   RV.timer = RV.playTimer = null;
   RV.playing = false;
+  RV.prefetchFrame = null;
+  RV.upcomingImages.clear();
   RV.run = null;
 }
 
@@ -362,6 +365,27 @@ function frameAt(t) {
   return found;
 }
 
+function preloadUpcomingImages(frame) {
+  if (RV.prefetchFrame === frame) return;
+  RV.prefetchFrame = frame;
+  const frames = RV.trace.frames;
+  const next = frames.indexOf(frame) + 1;
+  const upcoming = new Map();
+  for (const sample of frames.slice(next, next + 3)) {
+    for (const path of Object.values(sample.cameras)) {
+      if (upcoming.has(path)) continue;
+      let image = RV.upcomingImages.get(path);
+      if (!image) {
+        image = new Image();
+        image.fetchPriority = "low";
+        image.src = fileUrl(path, 960);
+      }
+      upcoming.set(path, image);
+    }
+  }
+  RV.upcomingImages = upcoming;
+}
+
 function momentAt(t) {
   let found = null;
   for (const m of RV.moments) { if (m.t <= t + 1e-6) found = m; else break; }
@@ -392,6 +416,7 @@ function syncTime(scroll) {
       const src = fileUrl(frame.cameras[name], 960);
       if (img && img.getAttribute("src") !== src) img.src = src;
     }
+    if (RV.playing) preloadUpcomingImages(frame);
     cams.dataset.stamp = `${clock(frame.t)} · 第 ${frame.steps ?? "—"} 步`;
   }
   const now = momentAt(t);

@@ -19,6 +19,8 @@ import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import Receive, Scope, Send
 
 from evoab.apps.studio.model_settings import model_settings_router
 from evoab.apps.studio.monitor import RescanningCollection, live_progress
@@ -27,6 +29,13 @@ from evoab.apps.workbench import Workbench, WorkbenchError, default_runs_root, r
 from evoab.apps.workbench.runs import STUDIO_DIR
 
 STATIC = Path(__file__).parent / "static"
+
+
+class CompressedJSONResponse(JSONResponse):
+    """Negotiate compression for the run index and trace documents."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await GZipMiddleware(super().__call__, minimum_size=2048, compresslevel=4)(scope, receive, send)
 
 
 def _digest(name: str) -> str:
@@ -181,7 +190,7 @@ def create_app(runs_root: Path) -> FastAPI:
 
     # -- runs -----------------------------------------------------------------
 
-    @app.get("/api/runs")
+    @app.get("/api/runs", response_class=CompressedJSONResponse)
     def run_list() -> dict[str, Any]:
         items = bench.runs(live=lambda monitor_id: live_progress(collection, monitor_id))
         return {"runs": items, "totals": bench.usage(items)}
@@ -200,7 +209,7 @@ def create_app(runs_root: Path) -> FastAPI:
 
     # -- trace: step-by-step reconstruction of one run ------------------------
 
-    @app.get("/api/trace/{run_id}")
+    @app.get("/api/trace/{run_id}", response_class=CompressedJSONResponse)
     def run_trace(run_id: str) -> dict[str, Any]:
         return bench.trace(run_id)
 
