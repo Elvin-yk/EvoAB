@@ -1,7 +1,7 @@
 # Benchmarks
 
 How to prepare each environment. Managed deployments use a published,
-ready-to-pull simulator image. For R1 Lite simulation and hardware, see
+ready-to-pull simulator image. For OpenArm MuJoCo and R1 Lite robot backends, see
 [Connect a robot](guide.md#connect-a-robot). Running methods on a prepared environment is in
 the [guide](guide.md#run-from-the-command-line); adding a new environment is in
 [architecture](architecture.md#extend-evoab).

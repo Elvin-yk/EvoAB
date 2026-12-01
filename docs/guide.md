@@ -179,6 +179,54 @@ The SDK accepts `SessionConfig(robot=robot, backend=backend, env_url=url, instru
 A robot run with a different instruction from the prepared task preserves the scene verdict as evidence.
 Its task outcome is unverified unless a matching evaluation is available.
 
+### OpenArm 2.0 in MuJoCo
+
+Select `--robot openarm --backend mujoco` to run Enactic's OpenArm 2.0 on its fixed pedestal.
+The `v2/pedestal/pedestal.xml` scene includes the base plate, column, chest cover
+and camera mount of the official [OpenArm URDF](https://github.com/enactic/openarm_description/blob/8e9e367e9313b7752be4308a7ebd5a528dfa7d8a/assets/robot/openarm_v2.0/urdf/example/v2.urdf).
+The backend loads the official bimanual MJCF, its home keyframe, seven position
+drives per arm and two mirrored grippers. Both arms speak EvoAB's normal
+`move` and read-only `check_move_feasibility` tools. Wrist poses use the
+MJCF control sites in world metres. `capture_scene` returns synchronized,
+calibrated RGB from the head (`scene`) and both wrist cameras.
+
+On the remote Linux simulation host, prepare the model and launch one episode.
+Use a new output directory and run ID for each episode.
+
+```bash
+python -m pip install -e '.[agent]' mujoco==3.3.7
+git clone --branch 3.0.0 --depth 1 https://github.com/enactic/openarm_mujoco.git ../openarm_mujoco
+MUJOCO_GL=egl python -m evoab.embody.openarm.mujoco_sim \
+  --native-root ../openarm_mujoco --task reach_left --run-id openarm-left-001 \
+  --output-dir runs/openarm-left-001-env --port 18792
+```
+
+From another terminal on that host, inspect the prepared service and run your
+configured model. Use `reach_right` when preparing the right-wrist episode.
+In Studio, add the service URL to `EVOAB_STUDIO_ROBOT_URLS` and select
+`openarm / mujoco` under **连接机器人**.
+
+```bash
+evoab robots probe --robot openarm --backend mujoco --env-url http://127.0.0.1:18792
+evoab run --robot openarm --backend mujoco --env-url http://127.0.0.1:18792 \
+  --recipe tools --model MY_PRESET
+```
+
+Both reach tasks ask the selected wrist to rise 4 cm along world +Z while
+keeping its orientation. At finish the native evaluator checks the measured
+site against the goal within 5 mm and 0.05 rad. Both grippers start closed in the official home keyframe.
+They report 0 closed and 1 open on either side. The kinematic preview solves the requested
+waypoints within the model's joint and actuator ranges. The simulation uses
+Enactic's [OpenArm MuJoCo 3.0.0 assets](https://github.com/enactic/openarm_mujoco/tree/d06b67e74840637e1024dbeaf84336eba79aa547/v2).
+
+For repeatable acceptance before a model-driven run, start a fresh episode
+and exercise the same tools with the SDK example. It measures the wrist lift
+and both gripper endpoints and writes a normal EvoAB run record.
+
+```bash
+python examples/sdk/openarm_reach.py --env-url http://127.0.0.1:18792 --side left
+```
+
 ### Galaxea R1 Lite in MuJoCo
 
 The [R1 Lite MuJoCo adapter](../evoab/embody/r1_lite/mujoco_sim.py) serves a

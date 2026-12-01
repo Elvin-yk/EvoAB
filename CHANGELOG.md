@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Run OpenArm 2.0 with `--robot openarm --backend mujoco` and a prepared
+  episode URL. The official fixed-pedestal robot supports wrist pose control, measured
+  gripper opening, three RGB cameras and left- or right-wrist reach evaluation.
+
 - R1 Lite hardware with calibrated kinematics now checks each pose step before
   SDK dispatch. Hardware and MuJoCo use the same IK joint-jump, singularity
   and optional controller-limit guards. Existing `[kinematics]` configurations
