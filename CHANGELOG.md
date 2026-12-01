@@ -15,7 +15,9 @@
   motions should read `feedback.steps_executed`, `executed_native_steps`
   and `measured_displacement` in place of `confirmed_steps` and
   `last_confirmed_displacement`. Check `measurement_confirmed` and
-  `stop_confirmed` before acting on them. Fixed-base runs use `stack_blocks`.
+  `stop_confirmed` before acting on them. Error results use `execution_status`
+  for the whole call and preserve the primitive's reported status in
+  `feedback.stop_evidence.execution_status`. Fixed-base runs use `stack_blocks`.
 
 - Select R1 Lite with `--robot r1_lite --backend mujoco` or `--backend hardware`
   and a prepared episode URL. These replace `--benchmark r1_lite_mujoco` and

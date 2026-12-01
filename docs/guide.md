@@ -217,8 +217,10 @@ obtain a fresh image.
 The `code` recipe can inspect `result.state.ended` and read the chassis
 fields from `result.data["feedback"]`. On an unconfirmed command,
 `measurement_confirmed` is false and the displacement refers to the last
-acknowledged state. Reconcile the original receipt. In replanning mode a
-confirmed stop after a stall allows a fresh capture and a new plan. An
+acknowledged state. Reconcile the original receipt. On an error,
+`execution_status` describes the whole call. A service error's execution
+status is preserved in `feedback.stop_evidence.execution_status`. In replanning
+mode a confirmed stop after a stall allows a fresh capture and a new plan. An
 unconfirmed stop or an operator-recovery receipt requires operator attention.
 
 MuJoCo derives local odometry from the measured chassis joint positions

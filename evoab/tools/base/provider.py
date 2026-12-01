@@ -100,7 +100,8 @@ class BaseTools(ToolProvider):
             episode.publish(motion.last_reply.model_copy(update={"state_before": motion.start, "feedback": feedback}))
         if result.error:
             result.extra.pop("stop_reason", None)
-            result.extra.update(no_execution=no_execution, execution_uncertain=motion.uncertain)
+            status = {"none": "not_started", "some": "partial", "unknown": "unknown"}[result.action.executed]
+            result.extra.update(no_execution=no_execution, execution_uncertain=motion.uncertain, execution_status=status)
         result.extra.update(state=state_for_model(episode.state.model_dump(mode="json")),
                             remaining_steps=episode.remaining_steps, feedback=feedback, snapshot_id=None, image_cameras=[])
         cameras = episode.description.environment.cameras

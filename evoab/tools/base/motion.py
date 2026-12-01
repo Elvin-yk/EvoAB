@@ -99,9 +99,12 @@ class BaseMotion:
 
     def record_error(self, error: ToolOutput, *, pending_on_entry: bool = False) -> str:
         facts = error.extra
-        self.partial |= facts.get("execution_status") == "partial"
+        status = facts.get("execution_status")
+        if status is not None:
+            self.stop_evidence["execution_status"] = status
+        self.partial |= status == "partial"
         self.uncertain |= self.episode.env.uncertain or bool(facts.get("execution_uncertain"))
-        if self.uncertain or facts.get("execution_status") == "partial":
+        if self.uncertain or status == "partial":
             self.measurement_current = False
         if self.error is not None:
             self.stop_evidence["prior_error"] = self.error.error
@@ -113,7 +116,7 @@ class BaseMotion:
             return facts.get("stop_reason", "execution_unknown")
         if self.operator_required:
             return "operator_recovery_required"
-        return "partial_execution" if facts.get("execution_status") == "partial" else "command_rejected"
+        return "partial_execution" if status == "partial" else "command_rejected"
 
     def _step(self, command: BaseVelocityCommand) -> str | None:
         before = self.episode.state
