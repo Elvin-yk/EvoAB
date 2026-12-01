@@ -85,7 +85,7 @@ def build_model(asset_dir: Path, seed: int, *, mobile: bool = False) -> mujoco.M
     ET.SubElement(bodies["camera_head_left_link"], "camera", name="scene", quat="0 1 0 0", fovy="116")
     actuators = ET.SubElement(scene, "actuator")
     if mobile:
-        add_chassis(bodies["base_link"], actuators)
+        add_chassis(bodies["base_link"], actuators, ET.SubElement(scene, "equality"))
         for x in (0.43, 0.83):
             for y in (-0.26, 0.26):
                 ET.SubElement(world, "geom", type="box", size="0.03 0.03 0.42", pos=f"{x} {y} 0.32",
@@ -138,10 +138,11 @@ class R1Lite:
         self.model.vis.global_.offwidth = CAMERA_WIDTH
         self.model.vis.global_.offheight = CAMERA_HEIGHT
         self.data = mujoco.MjData(self.model)
-        self.base = PlanarBase(self.model, self.data) if task == MOBILE_TASK else None
-        if self.base is not None:
+        self.base = None
+        if task == MOBILE_TASK:
             # Move the start behind the arm workspace while keeping qpos0 in the IK frame.
             self.data.joint("chassis_x").qpos[0] = -0.55
+            self.base = PlanarBase(self.model, self.data)
         self.arms = {side: Arm.from_model(self.model, side) for side in ARMS}
         self.ik = PosePathIK(self.model, self.arms)
         self.episode_id = episode_id
@@ -216,6 +217,8 @@ class R1Lite:
                 return StepReceipt(accepted=False, state=state, execution_outcome="none",
                                    diagnostics={"reason": f"{side} grasp pose is unreachable"})
             targets[side] = (q, target.gripper)
+        if self.base is not None:
+            self.base.park()
         for side, (joints, opening) in targets.items():
             arm = self.arms[side]
             self.data.ctrl[arm.drives] = joints
@@ -231,6 +234,7 @@ class R1Lite:
             raise RequestRejected("Requested chassis velocity exceeds the advertised limits")
         if (speed or command.wz_radps) and self.max_steps - self.steps <= LIMITS.braking_steps:
             raise RequestRejected("Remaining chassis steps are reserved for braking")
+        self.base.release()
         self._advance(command)
         return StepReceipt(accepted=True, state=self.read_state(), stop_confirmed=self.base.odometry().stationary,
                            diagnostics={"executed_steps": 1})
@@ -242,8 +246,6 @@ class R1Lite:
             for arm in self.arms.values():
                 self.data.qfrc_applied[arm.dofs] = self.data.qfrc_bias[arm.dofs]
             mujoco.mj_step(self.model, self.data)
-            if self.base is not None:
-                self.base.sample()
         if self.base is not None:
             self.data.ctrl[self.base.drives] = 0
         mujoco.mj_forward(self.model, self.data)

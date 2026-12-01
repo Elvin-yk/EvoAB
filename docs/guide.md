@@ -182,23 +182,49 @@ instruction keeps that score in `scene_outcome` and leaves `task_success` unveri
 Choose `--task stack_blocks` for the fixed base or `--task mobile_stack_blocks`
 when preparing an episode that starts 0.55 m farther from the table. Use the
 same task ID in the run command. The `tools` and `code` recipes expose
-`move_base(dx_m, dy_m, dyaw_rad)` in the mobile episode. Translations are
-forward and left from the chassis pose at the start of the call, with positive
-yaw counterclockwise. This harness call moves the base 10 cm to its left.
+`move_base` in the mobile episode. Each displacement defaults to zero.
+`dx_m` is forward and `dy_m` is left in the chassis frame at the start of the
+call. Each ranges from −1 to 1 m. `dyaw_rad` ranges from −π to π, with positive
+turns counterclockwise. A call with all three displacements zero brakes until
+stationary or until its budget expires. A stationary base consumes zero steps.
+
+| Profile | Fraction of linear and angular speed limits | Position tolerance | Yaw tolerance |
+|---|---|---|---|
+| `standard` (default) | 100% | 0.020 m | 0.030 rad |
+| `approach` | 60% | 0.015 m | 0.025 rad |
+| `precision` | 35% | 0.008 m | 0.018 rad |
+
+The tool description lists the profiles for the prepared environment.
+For an individual call, set `position_tolerance_m` (0.005–0.1) or
+`yaw_tolerance_rad` (0.01–0.3). `max_steps` defaults to 80 control periods
+and accepts 1–120. The tool reserves braking periods within both the call
+and episode budgets. This call moves 10 cm left using the precision profile.
 
 ```python
-result = session.tools.call("move_base", {"dx_m": 0, "dy_m": 0.10, "dyaw_rad": 0})
+result = session.tools.call("move_base", {"dy_m": 0.10, "profile": "precision"})
 print(result.extra["feedback"])
 ```
 
-Check `reached`, `measured_displacement` and `stop_confirmed` before reaching
-from the updated scene image. `get_robot_status` also returns local odometry.
-If a chassis step returns stale or missing odometry, or its execution is
-unknown, the session blocks further writes until it reconciles the original
-request. The feedback identifies the last confirmed displacement.
-The simulation models planar chassis velocity with force-limited actuators.
-Odometry starts at zero and integrates measured motion through contacts.
-Arm poses and IK use the moving `base_link` frame.
+Read `feedback.reached` and `feedback.stop_confirmed` before issuing a
+dependent motion. `remaining_error` gives the distance and signed yaw still
+needed for the requested pose. A brake-only call has zero pose error and
+reports any coasting in `measured_displacement`. Use the returned camera
+image to recompute arm targets in the new `base_link` frame. The tool selects
+the first scene camera, or the first available camera when none has that role.
+An `artifact_error` can accompany a completed motion. Use `capture_scene` to
+obtain a fresh image.
+
+The `code` recipe can inspect `result.state.ended` and read the chassis
+fields from `result.data["feedback"]`. On an unconfirmed command,
+`measurement_confirmed` is false and the displacement refers to the last
+acknowledged state. Reconcile the original receipt. In replanning mode a
+confirmed stop after a stall allows a fresh capture and a new plan. An
+unconfirmed stop or an operator-recovery receipt requires operator attention.
+
+MuJoCo derives local odometry from the measured chassis joint positions
+relative to their episode start. `get_robot_status` also returns this odometry.
+The simulator uses force-limited velocity actuators while driving and holds
+the parked chassis position during arm motion.
 
 Both backends support the same optional read-only `check_move_feasibility`.
 Enable it in MuJoCo with `--pose-path-ik` when testing a hardware setup with

@@ -8,8 +8,14 @@
 
 - Prepare `mobile_stack_blocks` on the R1 Lite MuJoCo backend to enable the
   optional `base` capability in harness sessions. `move_base` uses local
-  odometry and returns a measured displacement and stop confirmation.
-  Existing fixed-base runs continue to use `stack_blocks`.
+  odometry and returns measured state, displacement and stop confirmation.
+  Omitting all displacements brakes in place. Pose goals default to the
+  `standard` profile (0.02 m and 0.03 rad). Select `precision` for the previous
+  0.008 m and 0.018 rad tolerances. Existing callers that inspected failed
+  motions should read `feedback.steps_executed`, `executed_native_steps`
+  and `measured_displacement` in place of `confirmed_steps` and
+  `last_confirmed_displacement`. Check `measurement_confirmed` and
+  `stop_confirmed` before acting on them. Fixed-base runs use `stack_blocks`.
 
 - Select R1 Lite with `--robot r1_lite --backend mujoco` or `--backend hardware`
   and a prepared episode URL. These replace `--benchmark r1_lite_mujoco` and

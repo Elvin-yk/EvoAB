@@ -158,8 +158,14 @@ check stopping conditions; the service exposes one primitive step per request.
 - **Mobile bases** advertise `base_velocity` and its speed limits and braking
   reserve in the environment description metadata. Each velocity command lasts
   one control period. State metadata carries `base_odometry` with episode-local
-  `pose` and measured `body_velocity`. The tool tracks a relative goal, reserves
-  steps for braking and reports measured arrival and stationary state.
+  `pose` and measured `body_velocity`. The base tool accumulates incremental
+  yaw across wrapped or continuous headings. It uses the advertised control
+  frequency and braking reserve to bound speed near the goal. A stall or an
+  exhausted driving budget ends the approach and leaves the reserve for
+  zero-velocity commands. A stopped miss within twice the requested tolerances
+  permits one correction after goal braking. Environments may replace a complete `standard`, `approach` or
+  `precision` profile under `metadata.base_motion_profiles` using
+  `speed_scale`, `position_tolerance_m` and `yaw_tolerance_rad`.
 - **Metadata** in the environment description adjusts shared tools without new
   schemas: `finish_statuses` (default `["success"]`; also `failure`, `give_up`),
   `motion_profiles`, `physical_hardware`, `motion_execution` (`stepwise` or

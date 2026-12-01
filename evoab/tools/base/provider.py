@@ -1,178 +1,120 @@
-"""Move a mobile base relative to its starting frame using acknowledged velocity steps."""
+"""Model-facing relative chassis motion and its measured result."""
 
-import math
+from __future__ import annotations
 
-from evoab.envs.protocol.contracts import (
-    BASE_VELOCITY, BaseMotionLimits, BaseOdometry, BaseVelocityCommand, EnvironmentState, StepRequest,
-)
+from typing import TYPE_CHECKING
+
+from evoab.agent.context.prompt import PromptContribution
+from evoab.envs.protocol.contracts import BASE_VELOCITY, BaseMotionLimits, RequestRejected
 from evoab.runtime.scheduler import ToolExecutionPolicy
-from evoab.tools.presentation import round_physical
+from evoab.tools.base.contracts import BaseMotionParameters, BaseMoveRequest, Profile, base_motion_profiles
+from evoab.tools.base.motion import BaseMotion
+from evoab.tools.presentation import round_physical, state_for_model
 from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
 from evoab.tools.toolkit import ActionOutcome, ToolDef, ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
 
+if TYPE_CHECKING:
+    from evoab.envs.prepared_episode import Episode
+
 
 NAME = "move_base"
-MAX_CONTROL_STEPS = 80
-POSITION_TOLERANCE_M = 0.008
-YAW_TOLERANCE_RAD = 0.018
 POLICY = ToolExecutionPolicy(resource_key="episode", return_mode="background", concurrency="exclusive", mutates_world=True)
-SPEC = ToolSpec(NAME,
-    "Move the chassis relative to its pose at the start of this call. +X is forward, +Y left, and positive yaw "
-    "turns counterclockwise. Translation and yaw can be combined. Arm and gripper targets hold. "
-    "Check feedback.reached, measured_displacement and stop_confirmed before using the new camera view to reach.",
-    schema({"dx_m": {"type": "number", "minimum": -1, "maximum": 1, "description": "Forward displacement in metres."},
-            "dy_m": {"type": "number", "minimum": -1, "maximum": 1, "description": "Left displacement in metres."},
-            "dyaw_rad": {"type": "number", "minimum": -math.pi, "maximum": math.pi, "description": "Relative yaw in radians."}},
-           required=("dx_m", "dy_m", "dyaw_rad")))
-
-
-def rotate(x: float, y: float, angle: float) -> tuple[float, float]:
-    c, s = math.cos(angle), math.sin(angle)
-    return c * x - s * y, s * x + c * y
-
-
-def odometry(state: EnvironmentState) -> BaseOdometry:
-    return BaseOdometry.model_validate(state.metadata.get("base_odometry"))
-
-
-def displacement(start: BaseOdometry, current: BaseOdometry) -> tuple[float, float, float]:
-    x0, y0, yaw0 = start.pose
-    x, y, yaw = current.pose
-    dx, dy = rotate(x - x0, y - y0, -yaw0)
-    return dx, dy, yaw - yaw0
-
-
-def displacement_fields(delta: tuple[float, float, float]) -> dict[str, float]:
-    return dict(zip(("dx_m", "dy_m", "dyaw_rad"), delta, strict=True))
 
 
 class BaseTools(ToolProvider):
     provider_id = "base"
 
-    def __init__(self, episode):
+    def __init__(self, episode: Episode):
         self.episode = episode
+
+    @property
+    def limits(self) -> BaseMotionLimits:
+        if BASE_VELOCITY not in self.episode.description.capabilities:
+            raise RequestRejected("This episode does not advertise mobile base control")
+        return BaseMotionLimits.model_validate(self.episode.description.environment.metadata[BASE_VELOCITY])
+
+    @property
+    def profiles(self) -> dict[str, BaseMotionParameters]:
+        return base_motion_profiles(self.episode.description.environment.metadata.get("base_motion_profiles"))
+
+    @property
+    def prompt_contributions(self):
+        if BASE_VELOCITY not in self.episode.description.capabilities:
+            return ()
+        limits = self.limits
+        return (PromptContribution(system=(
+            "move_base uses base_link at the start of each call. +X is forward, +Y is left and positive yaw "
+            f"is counterclockwise. The chassis limits are {limits.max_linear_mps:g} m/s and "
+            f"{limits.max_angular_radps:g} rad/s. Each call reserves its last {limits.braking_steps} control "
+            "periods for braking. call_ok describes call validity. Check feedback.reached and "
+            "feedback.stop_confirmed before a dependent action. After moving the base, use the new camera "
+            "view to estimate object positions and recompute arm targets in the new base frame. "
+            "artifact_error describes an observation or archive failure. Use capture_scene to recover an image. "
+            "Never repeat a chassis motion to recover its image."
+        ), source="tools/base"),)
 
     def get_tools(self) -> list[ToolDef]:
         if BASE_VELOCITY not in self.episode.description.capabilities:
             return []
-        return bind_tools([SPEC], provider_id=self.provider_id, handlers={NAME: self.move_base}, invoke=self.invoke)
+        profiles = ", ".join(
+            f"{name} ({p.speed_scale:.0%} speed, {p.position_tolerance_m:g} m / {p.yaw_tolerance_rad:g} rad)"
+            for name, p in self.profiles.items()
+        )
+        spec = ToolSpec(NAME,
+            "Move the chassis relative to its starting pose. Combine forward, left and counterclockwise displacement. "
+            "Arms and grippers hold their targets. Omit all displacements or set them to zero to brake in place. "
+            f"Profiles give speed limits and arrival tolerances: {profiles}. max_steps includes braking and "
+            "is capped by remaining episode steps. Inspect feedback.reached, stop_confirmed and measured_displacement. "
+            "Returns the measured state and the final scene image when available.",
+            schema(BaseMoveRequest.model_json_schema()["properties"]))
+        return bind_tools([spec], provider_id=self.provider_id, handlers={NAME: self.move_base}, invoke=self.episode.invoke)
 
-    def invoke(self, handler, **arguments) -> ToolOutput:
-        episode = self.episode
-        start = episode.state
-        pending_on_entry = episode.env.uncertain
-        result = episode.invoke(handler, **arguments)
-        if not result.error:
-            return result
-        uncertain = episode.env.uncertain or result.extra.get("execution_uncertain", False)
-        partial = result.extra.get("execution_status") == "partial"
-        steps = episode.state.native_steps - start.native_steps
-        reason = "partial_execution" if partial else "command_rejected"
-        if uncertain:
-            reason = "pending_receipt" if pending_on_entry else "execution_unknown"
-        stopped = None
-        feedback = {"reached": False, "stop_reason": result.extra.pop("stop_reason", reason), "confirmed_steps": steps}
-        try:
-            measured = odometry(episode.state)
-            delta = displacement(odometry(start), measured)
-        except ValueError:
-            pass  # A malformed initial observation cannot establish a displacement or a stop.
-        else:
-            feedback["last_confirmed_displacement"] = displacement_fields(delta)
-            if not uncertain and not partial:
-                stopped = measured.stationary
-        feedback["stop_confirmed"] = stopped
-        executed = "some" if steps or partial else "none"
-        if uncertain and not pending_on_entry:
+    def move_base(self, dx_m: float = 0, dy_m: float = 0, dyaw_rad: float = 0, profile: Profile = "standard",
+                  max_steps: int = 80, position_tolerance_m: float | None = None,
+                  yaw_tolerance_rad: float | None = None) -> ToolOutput:
+        request = BaseMoveRequest(dx_m=dx_m, dy_m=dy_m, dyaw_rad=dyaw_rad, profile=profile, max_steps=max_steps,
+                                  position_tolerance_m=position_tolerance_m, yaw_tolerance_rad=yaw_tolerance_rad)
+        motion = BaseMotion(self.episode, request, request.parameters(self.profiles), self.limits)
+        pending_on_entry = self.episode.env.uncertain
+        reason = self.episode.invoke(motion.run)
+        if isinstance(reason, ToolOutput):
+            reason = motion.record_error(reason, pending_on_entry=pending_on_entry)
+        return self.action_output(motion, reason, pending_on_entry=pending_on_entry)
+
+    @staticmethod
+    def action_outcome(motion: BaseMotion, reason: str, *, pending_on_entry: bool) -> ActionOutcome:
+        executed = "some" if motion.accepted or motion.native_steps or motion.partial else "none"
+        if motion.uncertain and not pending_on_entry:
             executed = "unknown"
-        result.extra.update(no_execution=executed == "none", feedback=round_physical(feedback))
-        result.action = ActionOutcome(complete=False, executed=executed, stopped=stopped)
-        return result
+        return ActionOutcome(complete=reason == "reached" and motion.stopped is True,
+                             executed=executed, stopped=motion.stopped,
+                             operator_required=motion.operator_required or motion.uncertain or motion.stopped is not True)
 
-    def move_base(self, dx_m: float, dy_m: float, dyaw_rad: float) -> ToolOutput:
+    def action_output(self, motion: BaseMotion, reason: str, *, pending_on_entry: bool) -> ToolOutput:
         episode = self.episode
-        episode.require_active()
-        if not all(math.isfinite(v) for v in (dx_m, dy_m, dyaw_rad)):
-            raise ValueError("Displacements must be finite")
-        limits = BaseMotionLimits.model_validate(episode.description.environment.metadata[BASE_VELOCITY])
-        start = episode.state
-        origin = odometry(start)
-        budget = min(MAX_CONTROL_STEPS, episode.remaining_steps)
-        best_error, stagnant_steps = math.inf, 0
-        last_reply, brake_reason = None, None
-        braking = True
-        partial = False
-
-        while True:
-            measured = odometry(episode.state)
-            # Odometry yaw is continuous. Preserve the requested turn direction, including +/- pi.
-            dx, dy, dyaw = displacement(origin, measured)
-            ex, ey = rotate(dx_m - dx, dy_m - dy, -dyaw)
-            angle_error = dyaw_rad - dyaw
-            distance = math.hypot(ex, ey)
-            at_goal = distance <= POSITION_TOLERANCE_M and abs(angle_error) <= YAW_TOLERANCE_RAD
-            steps = episode.state.native_steps - start.native_steps
-            stopped = measured.stationary and (last_reply is None or last_reply.feedback.get("stop_confirmed") is not False)
-            if at_goal and braking and stopped:
-                reason = "reached"
-                break
-            if steps >= budget or episode.state.ended:
-                reason = brake_reason or "step_budget_exhausted"
-                break
-            error = distance + 0.25 * abs(angle_error)
-            if error < best_error - 0.001:
-                best_error, stagnant_steps = error, 0
-            else:
-                stagnant_steps += 1
-            if stagnant_steps >= 8 and not at_goal and brake_reason is None:
-                brake_reason = "stalled"
-            if budget - steps <= limits.braking_steps and brake_reason is None:
-                brake_reason = "step_budget_exhausted"
-            if brake_reason and braking and stopped:
-                reason = brake_reason
-                break
-            braking = at_goal or brake_reason is not None
-            command = BaseVelocityCommand()
-            if not braking:
-                gain = min(2.5, limits.max_linear_mps / distance) if distance else 0.0
-                command = BaseVelocityCommand(vx_mps=ex * gain, vy_mps=ey * gain,
-                    wz_radps=max(-limits.max_angular_radps, min(limits.max_angular_radps, 2.5 * angle_error)))
-            before = episode.state
-            last_reply = episode.env.step(StepRequest(command=command, expected_state_version=before.state_version),
-                                          expected_native_steps=before.native_steps)
-            episode.accept_primitive(last_reply)
-            partial = last_reply.partially_executed
-            if partial:
-                reason = last_reply.feedback.get("stop_reason", "partial_execution")
-                break
-            if not last_reply.feedback.get("accepted") or last_reply.feedback.get("requires_operator_recovery"):
-                reason = last_reply.feedback.get("stop_reason", "command_rejected")
-                break
-
-        measured = odometry(episode.state)
-        steps = episode.state.native_steps - start.native_steps
-        facts = last_reply.feedback if last_reply is not None else {}
-        stopped = measured.stationary and facts.get("stop_confirmed") is not False
-        if partial and stopped and facts.get("stop_confirmed") is None:
-            stopped = None
-        feedback = round_physical({"reached": reason == "reached", "stop_reason": reason, "steps_executed": steps,
-            "stop_confirmed": stopped,
-            "measured_displacement": displacement_fields(displacement(origin, measured)),
-            "body_velocity": measured.body_velocity})
-        result = ToolOutput(extra={"feedback": feedback}, action=ActionOutcome(complete=feedback["reached"],
-                            executed="some" if steps or partial else "none", stopped=stopped,
-                            operator_required=bool(facts.get("requires_operator_recovery"))))
-        if last_reply is not None:
-            episode.publish(last_reply.model_copy(update={"state_before": start, "feedback": feedback}))
-            if last_reply.artifact_error:
-                result.extra["artifact_error"] = last_reply.artifact_error
-        cameras = [camera.name for camera in episode.description.environment.cameras if camera.role == "scene"][:1]
-        if cameras:
+        result = motion.error or ToolOutput()
+        result.action = self.action_outcome(motion, reason, pending_on_entry=pending_on_entry)
+        no_execution = result.action.executed == "none"
+        feedback = round_physical(motion.feedback(reason, no_execution=no_execution))
+        if motion.last_reply is not None:
+            episode.publish(motion.last_reply.model_copy(update={"state_before": motion.start, "feedback": feedback}))
+        if result.error:
+            result.extra.pop("stop_reason", None)
+            result.extra.update(no_execution=no_execution, execution_uncertain=motion.uncertain)
+        result.extra.update(state=state_for_model(episode.state.model_dump(mode="json")),
+                            remaining_steps=episode.remaining_steps, feedback=feedback, snapshot_id=None, image_cameras=[])
+        cameras = episode.description.environment.cameras
+        if cameras and motion.measurement_current and (not result.error or motion.last_reply is not None):
+            camera = next((cam.name for cam in cameras if cam.role == "scene"), cameras[0].name)
             try:
-                snapshot = episode.observation(cameras)
-                result.images = snapshot_images(episode.env, snapshot, cameras, mirror=episode.artifact_mirror)
-                result.extra.update(image_cameras=cameras, **snapshot_metadata(snapshot, cameras, mirror=episode.artifact_mirror))
+                snapshot = episode.observation([camera])
+                result.extra["snapshot_id"] = snapshot["snapshot_id"]
+                images = snapshot_images(episode.env, snapshot, [camera], mirror=episode.artifact_mirror)
+                metadata = snapshot_metadata(snapshot, [camera], mirror=episode.artifact_mirror)
+                result.extra.update(metadata, image_cameras=[camera])
+                result.images = images
             except Exception as error:
-                # Image transport is independent from the acknowledged motion.
-                result.extra["artifact_error"] = str(error)
+                motion.artifact_errors.append(f"{type(error).__name__}: {error}")
+        if motion.artifact_errors:
+            result.extra["artifact_error"] = "\n".join(motion.artifact_errors)
         return result
