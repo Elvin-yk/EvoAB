@@ -101,6 +101,8 @@ const ICONS = {
   archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
   unarchive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M12 16v-5M9.5 13.5 12 11l2.5 2.5"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
+  expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>',
 };
 
 function ico(name) {
@@ -206,6 +208,74 @@ function cameraLabel(name, idx) {
 }
 
 const taskShortName = (task) => String(task || "").split("/").pop().replace(/_/g, " ");
+const suiteShortTag = (suite) => String(suite || "").replace(/^libero_/, "");
+
+const OBJECT_CN = {
+  akita_black_bowl: "黑碗",
+  glazed_rim_porcelain_ramekin: "烤碗",
+  wooden_cabinet: "三层木柜",
+  white_cabinet: "白色木柜",
+  flat_stove: "电磁灶",
+  cookies: "饼干盒",
+  cream_cheese: "奶油芝士",
+  alphabet_soup: "字母汤罐头",
+  tomato_sauce: "番茄酱",
+  orange_juice: "橙汁",
+  ketchup: "番茄沙司",
+  chocolate_pudding: "巧克力布丁",
+  bbq_sauce: "烧烤酱",
+  salad_dressing: "沙拉酱",
+  butter: "黄油",
+  milk: "牛奶盒",
+  basket: "编织篮",
+  plate: "盘子",
+  moka_pot: "摩卡壶",
+  wine_bottle: "酒瓶",
+  wine_rack: "酒架",
+  microwave: "微波炉",
+  wooden_tray: "木托盘",
+  wooden_two_layer_shelf: "双层木架",
+  yellow_book: "黄色书本",
+  black_book: "黑色书本",
+  red_coffee_mug: "红色马克杯",
+  white_yellow_mug: "黄白马克杯",
+  porcelain_mug: "白色马克杯",
+  caddy: "收纳盒",
+  sliding_door: "木质推拉门",
+  drawer: "下方抽屉",
+  red_block: "红色方块",
+  blue_block: "蓝色方块",
+  pink_block: "粉色方块",
+  lightbulb_switch: "灯泡开关",
+  led_button: "LED 按钮",
+};
+
+function objectPrimaryName(obj) {
+  if (!obj) return "";
+  return OBJECT_CN[obj.id] || obj.label || String(obj.id || "").replace(/_/g, " ");
+}
+
+function objectSummaryText(objects, limit = 6) {
+  if (!Array.isArray(objects) || !objects.length) return "";
+  return objects.slice(0, limit).map((o) => {
+    const name = objectPrimaryName(o);
+    return o.count > 1 ? `${name}×${o.count}` : name;
+  }).join(" · ");
+}
+
+function taskMatchesQuery(task, q) {
+  if (!q) return true;
+  if (task.task.toLowerCase().includes(q)) return true;
+  if ((task.instruction || "").toLowerCase().includes(q)) return true;
+  if ((task.suite || "").toLowerCase().includes(q)) return true;
+  if (Array.isArray(task.scene_objects)) {
+    return task.scene_objects.some((o) =>
+      String(o.id || "").toLowerCase().includes(q)
+      || String(o.label || "").toLowerCase().includes(q)
+      || objectPrimaryName(o).toLowerCase().includes(q));
+  }
+  return false;
+}
 const isLive = (run) => Boolean(run && (run.status === "running" || run.status === "starting"));
 const traceFileUrl = (runId, relPath, width) =>
   `/api/trace/${encodeURIComponent(runId)}/files/${relPath}${width ? `?width=${width}` : ""}`;
@@ -293,6 +363,13 @@ const S = {
   models: null, // /api/models payload
   tasksCache: new Map(), // "integration/profile" -> Task[]
   methodsCache: new Map(), // integration -> Method[]
+  previewStatus: new Map(), // "integration/profile" -> status payload
+  previewGen: new Map(), // "integration/profile" -> monotonic request generation
+  previewRequested: new Set(), // "integration/profile::taskId" auto-triggered once
+  previewPolls: new Map(), // "integration/profile" -> interval id
+  inlineStageRefresh: null,
+  scenePickerRefresh: null,
+  popoverOnClose: null,
   draft: {
     mode: "benchmark", // "benchmark" | "robot"
     integration: null,
@@ -305,6 +382,8 @@ const S = {
     instruction: "",
     robot: null, // { robot, backend, integration, physical, url, info }
     showAdvanced: false,
+    previewCamera: "scene",
+    previewCollapsed: false,
     agentOptions: {},
   },
   route: { page: "new", arg: "" },
@@ -342,13 +421,126 @@ function launchableTargets() {
   return out;
 }
 
-async function ensureTasks(integration, profile) {
+async function ensureTasks(integration, profile, { refresh = false } = {}) {
   const key = `${integration}/${profile}`;
-  if (!S.tasksCache.has(key)) {
+  if (refresh || !S.tasksCache.has(key)) {
     const tasks = await api(`/api/benchmarks/${encodeURIComponent(integration)}/${encodeURIComponent(profile)}/tasks`);
     S.tasksCache.set(key, tasks);
   }
   return S.tasksCache.get(key);
+}
+
+function bumpPreviewGen(key) {
+  const next = (S.previewGen.get(key) || 0) + 1;
+  S.previewGen.set(key, next);
+  return next;
+}
+
+async function fetchPreviewStatus(integration, profile) {
+  const key = `${integration}/${profile}`;
+  const reqGen = S.previewGen.get(key) || 0;
+  try {
+    const st = await api(`/api/benchmarks/${encodeURIComponent(integration)}/${encodeURIComponent(profile)}/previews/status`);
+    // Ignore stale GET responses superseded by a newer ensure request.
+    if ((S.previewGen.get(key) || 0) !== reqGen) {
+      return S.previewStatus.get(key) || st;
+    }
+    S.previewStatus.set(key, st);
+    return st;
+  } catch {
+    return null;
+  }
+}
+
+function stopPreviewPolling(key) {
+  const timer = S.previewPolls.get(key);
+  if (timer) {
+    clearInterval(timer);
+    S.previewPolls.delete(key);
+  }
+}
+
+function startPreviewPolling(integration, profile) {
+  const key = `${integration}/${profile}`;
+  if (S.previewPolls.has(key)) return;
+  let lastCached = S.previewStatus.get(key)?.cached ?? -1;
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (busy || document.hidden) return;
+    if (S.route.page !== "new" && !S.scenePickerRefresh) {
+      stopPreviewPolling(key);
+      return;
+    }
+    busy = true;
+    const tickGen = S.previewGen.get(key) || 0;
+    try {
+      const st = await fetchPreviewStatus(integration, profile);
+      if ((S.previewGen.get(key) || 0) !== tickGen) {
+        S.inlineStageRefresh?.();
+        S.scenePickerRefresh?.();
+        return;
+      }
+      if (!st) {
+        // Transient network/status error: keep polling while a render job may still be active.
+        return;
+      }
+      const changed = st.cached !== lastCached || !st.running;
+      let tasksOk = true;
+      if (changed) {
+        try {
+          await ensureTasks(integration, profile, { refresh: true });
+          lastCached = st.cached;
+        } catch {
+          tasksOk = false;
+        }
+      }
+      const latestGen = S.previewGen.get(key) || 0;
+      const latestSt = S.previewStatus.get(key);
+      if (tasksOk && latestGen === tickGen && !st.running && !latestSt?.running) {
+        stopPreviewPolling(key);
+      }
+      S.inlineStageRefresh?.();
+      S.scenePickerRefresh?.();
+    } finally {
+      busy = false;
+    }
+  }, 1500);
+  S.previewPolls.set(key, timer);
+}
+
+async function requestScenePreviews(integration, profile, body = {}) {
+  const key = `${integration}/${profile}`;
+  const reqGen = bumpPreviewGen(key);
+  try {
+    const st = await api(`/api/benchmarks/${encodeURIComponent(integration)}/${encodeURIComponent(profile)}/previews/ensure`, {
+      method: "POST",
+      json: body,
+    });
+    if ((S.previewGen.get(key) || 0) === reqGen) {
+      S.previewStatus.set(key, st);
+    }
+    if (st.running) {
+      startPreviewPolling(integration, profile);
+    } else {
+      try {
+        await ensureTasks(integration, profile, { refresh: true });
+      } catch {
+        // Retry refreshing tasks on next poll tick if the immediate refresh failed.
+        startPreviewPolling(integration, profile);
+      }
+    }
+    S.inlineStageRefresh?.();
+    S.scenePickerRefresh?.();
+    return st;
+  } catch (err) {
+    if ((S.previewGen.get(key) || 0) === reqGen) {
+      const prev = S.previewStatus.get(key) || { integration, profile, supported: true };
+      S.previewStatus.set(key, { ...prev, running: false, error: err.message });
+    }
+    S.inlineStageRefresh?.();
+    S.scenePickerRefresh?.();
+    return null;
+  }
 }
 
 async function ensureMethods(integration) {
@@ -712,8 +904,225 @@ function renderSidebar() {
 
 // ── New Run Launch Screen (#new) ────────────────────────────────────────────
 
-async function renderNewRun() {
+function insertIntoPrompt(ta, sendBtn, canSubmit, text) {
+  const token = String(text || "").trim();
+  if (!token || !ta) return;
+  const start = ta.selectionStart ?? ta.value.length;
+  const end = ta.selectionEnd ?? ta.value.length;
+  const before = ta.value.slice(0, start);
+  const after = ta.value.slice(end);
+  const needSpaceBefore = before && /[A-Za-z0-9]$/.test(before) && /^[A-Za-z0-9]/.test(token);
+  const needSpaceAfter = after && /[A-Za-z0-9]$/.test(token) && /^[A-Za-z0-9]/.test(after);
+  const inserted = `${needSpaceBefore ? " " : ""}${token}${needSpaceAfter ? " " : ""}`;
+  ta.value = `${before}${inserted}${after}`;
+  S.draft.instruction = ta.value;
+  sendBtn.classList.toggle("ready", canSubmit());
+  ta.focus();
+  const cursor = before.length + inserted.length;
+  ta.setSelectionRange(cursor, cursor);
+}
+
+function buildInlineStageCard(activeTarget, activeTask, { onInsertObject, onUseDefault, onRefreshStage }) {
+  const cacheKey = `${activeTarget.integration}/${activeTarget.profile}`;
+  const st = S.previewStatus.get(cacheKey) || null;
+  const suiteText = activeTask?.suite || "";
+  const defInstr = activeTask?.instruction || "";
+  const objects = Array.isArray(activeTask?.scene_objects) ? activeTask.scene_objects : [];
+  const hasScene = Boolean(activeTask?.preview_url);
+  const hasWrist = Boolean(activeTask?.wrist_preview_url);
+
+  // Collapsed compact bar (user explicitly chose to fold the stage card)
+  if (S.draft.previewCollapsed) {
+    return el("div", { class: "scene-preview-card isc-collapsed-bar" },
+      hasScene
+        ? el("img", {
+            class: "isc-mini-thumb",
+            src: activeTask.preview_url,
+            alt: taskShortName(activeTask.task),
+            onclick: () => openLightbox(activeTask.preview_url, `${activeTarget.title} · ${taskShortName(activeTask.task)}`),
+          })
+        : el("div", { class: "scene-emblem" }, ico("map")),
+      el("div", { class: "scene-preview-info" },
+        el("div", { class: "scene-preview-top" },
+          el("span", { class: "scene-preview-name", text: `${activeTarget.title} · ${activeTask ? taskShortName(activeTask.task) : "无任务"}` }),
+          suiteText ? el("span", { class: "scene-preview-tag", text: suiteText }) : null,
+          activeTask?.max_steps ? el("span", { class: "scene-preview-tag", text: `${activeTask.max_steps} 步上限` }) : null,
+        ),
+        el("div", {
+          class: "scene-preview-default",
+          title: defInstr,
+          text: objects.length
+            ? `桌面物体：${objectSummaryText(objects, 8)}`
+            : (defInstr ? `场景原生参考任务：${defInstr}` : "该场景未提供默认任务描述，请在下方直接输入自定义指令。"),
+        }),
+      ),
+      el("div", { class: "scene-preview-actions" },
+        el("button", {
+          class: "chip-btn", type: "button",
+          onclick: () => { S.draft.previewCollapsed = false; onRefreshStage(); },
+          text: "展开预览",
+        }),
+        defInstr ? el("button", {
+          class: "use-default-btn", type: "button",
+          onclick: () => onUseDefault(defInstr),
+          text: "填入默认指令",
+        }) : null,
+      ),
+    );
+  }
+
+  // Auto-trigger on-demand single-scene preview rendering once preview status is known and supported.
+  if (activeTask && !hasScene && st && st.supported !== false && !st.error) {
+    const reqKey = `${cacheKey}::${activeTask.task}`;
+    if (!S.previewRequested.has(reqKey)) {
+      S.previewRequested.add(reqKey);
+      requestScenePreviews(activeTarget.integration, activeTarget.profile, { tasks: [activeTask.task] });
+    }
+  }
+
+  // Left media pane
+  const showingWrist = S.draft.previewCamera === "wrist" && hasWrist;
+  const mainSrc = showingWrist ? activeTask.wrist_preview_url : activeTask?.preview_url;
+  const pipSrc = showingWrist ? activeTask?.preview_url : activeTask?.wrist_preview_url;
+  const mainCamLabel = showingWrist ? "腕部视角" : "全景视角";
+
+  let mediaNode;
+  if (mainSrc) {
+    mediaNode = el("div", { class: "isc-media" },
+      el("img", {
+        class: "main-cam",
+        src: mainSrc,
+        alt: `${activeTarget.title} · ${mainCamLabel}`,
+        onclick: () => openLightbox(mainSrc, `${activeTarget.title} · ${taskShortName(activeTask.task)}（${mainCamLabel}）`),
+      }),
+      el("button", {
+        class: "isc-zoom-btn", type: "button",
+        title: "放大查看原图",
+        onclick: () => openLightbox(mainSrc, `${activeTarget.title} · ${taskShortName(activeTask.task)}（${mainCamLabel}）`),
+      }, ico("expand"), el("span", { text: "放大" })),
+      hasWrist ? el("div", { class: "isc-cam-tabs" },
+        el("button", {
+          class: `isc-cam-tab${!showingWrist ? " active" : ""}`, type: "button",
+          onclick: () => { S.draft.previewCamera = "scene"; onRefreshStage(); },
+          text: "全景视角",
+        }),
+        el("button", {
+          class: `isc-cam-tab${showingWrist ? " active" : ""}`, type: "button",
+          onclick: () => { S.draft.previewCamera = "wrist"; onRefreshStage(); },
+          text: "腕部视角",
+        }),
+      ) : null,
+      pipSrc ? el("button", {
+        class: "isc-pip", type: "button",
+        title: showingWrist ? "切换回全景视角" : "切换到腕部视角",
+        onclick: () => { S.draft.previewCamera = showingWrist ? "scene" : "wrist"; onRefreshStage(); },
+      }, el("img", { src: pipSrc, alt: showingWrist ? "全景视角" : "腕部视角" })) : null,
+    );
+  } else {
+    const isRendering = Boolean(st?.running);
+    const unsupported = Boolean(st && st.supported === false);
+    const errText = !isRendering && st?.error ? st.error : null;
+    mediaNode = el("div", { class: "isc-media isc-media-empty" },
+      isRendering
+        ? el("div", { class: "isc-placeholder" },
+            el("span", { class: "live-spinner" }),
+            el("div", { class: "isc-ph-title", text: "正在渲染初始场景画面…" }),
+            st.total > 1
+              ? el("div", { class: "isc-ph-sub", text: `已完成 ${st.done} / ${st.total}` })
+              : el("div", { class: "isc-ph-sub", text: "首次渲染将自动缓存到本地，后续秒开" }),
+          )
+        : unsupported
+          ? el("div", { class: "isc-placeholder" },
+              el("div", { class: "isc-ph-ico" }, ico("map")),
+              el("div", { class: "isc-ph-title", text: "暂无法在当前主机渲染画面" }),
+              el("div", { class: "isc-ph-sub", text: st.error || "需要 Docker 仿真环境才能自动渲染初始帧" }),
+            )
+          : el("div", { class: "isc-placeholder" },
+              el("div", { class: "isc-ph-ico" }, ico("map")),
+              el("div", { class: "isc-ph-title", text: errText ? "初始场景画面渲染失败" : "等待加载初始场景画面" }),
+              errText ? el("div", { class: "isc-ph-sub", text: errText }) : null,
+              activeTask ? el("button", {
+                class: "isc-retry-btn", type: "button",
+                onclick: () => {
+                  S.previewRequested.add(`${cacheKey}::${activeTask.task}`);
+                  requestScenePreviews(activeTarget.integration, activeTarget.profile, { tasks: [activeTask.task], force: true });
+                },
+              }, ico("refresh"), el("span", { text: errText ? "重试渲染" : "立即渲染画面" })) : null,
+            ),
+    );
+  }
+
+  // Right info pane
+  const tags = [
+    suiteText ? el("span", { class: "scene-preview-tag", text: suiteText }) : null,
+    S.draft.seed != null ? el("span", { class: "scene-preview-tag", text: `种子 ${S.draft.seed}` }) : null,
+    activeTask?.max_steps ? el("span", { class: "scene-preview-tag", text: `${activeTask.max_steps} 步上限` }) : null,
+    activeTask?.embodiment ? el("span", { class: "scene-preview-tag", text: activeTask.embodiment }) : null,
+  ].filter(Boolean);
+
+  let objectsSection = null;
+  if (objects.length) {
+    objectsSection = el("div", { class: "isc-objects" },
+      el("div", { class: "isc-sec-label", text: "场景内物体（自动识别 · 点击可插入输入框）" }),
+      el("div", { class: "obj-chips" }, ...objects.slice(0, 12).map((obj) => {
+        const cn = OBJECT_CN[obj.id];
+        const primary = cn || obj.label || obj.id;
+        const countTag = obj.count > 1 ? ` ×${obj.count}` : "";
+        return el("button", {
+          class: "obj-chip", type: "button",
+          title: `点击插入「${primary}」到输入框`,
+          onclick: () => onInsertObject(primary),
+        },
+          el("span", { text: `${primary}${countTag}` }),
+          cn && obj.label ? el("span", { class: "en", text: obj.label }) : null,
+        );
+      })),
+    );
+  } else if (st?.running) {
+    objectsSection = el("div", { class: "isc-sec-label", text: "正在解析场景内物体清单…" });
+  }
+
+  return el("div", { class: "inline-stage-card" },
+    mediaNode,
+    el("div", { class: "isc-info" },
+      el("div", { class: "isc-top" },
+        el("div", { class: "isc-title-block" },
+          el("div", { class: "isc-title", text: `${activeTarget.title} · ${activeTask ? taskShortName(activeTask.task) : "无任务"}` }),
+          tags.length ? el("div", { class: "isc-tags" }, ...tags) : null,
+        ),
+        el("button", {
+          class: "chip-btn isc-collapse-btn", type: "button",
+          onclick: () => { S.draft.previewCollapsed = true; onRefreshStage(); },
+          text: "收起预览",
+        }),
+      ),
+      objectsSection,
+      el("div", { class: "isc-ref-box" },
+        el("div", { class: "isc-ref-text", title: defInstr },
+          defInstr
+            ? [el("strong", { text: "原生参考任务：" }), defInstr]
+            : "该场景未提供默认任务描述，可结合左侧画面直接输入自定义指令。",
+        ),
+        el("div", { class: "scene-preview-actions" },
+          activeTask?.demo_url ? el("button", {
+            class: "chip-btn", type: "button",
+            onclick: () => openDemoModal(activeTask),
+            text: "专家演示",
+          }) : null,
+          defInstr ? el("button", {
+            class: "use-default-btn", type: "button",
+            onclick: () => onUseDefault(defInstr),
+            text: "填入默认指令",
+          }) : null,
+        ),
+      ),
+    ),
+  );
+}
+
+async function renderNewRun({ focusPrompt = false } = {}) {
   const rev = ++S.newRunRev;
+  S.inlineStageRefresh = null;
   StageUI.closeRun();
   $("inspector").hidden = true;
   const head = $("centerHeader");
@@ -750,6 +1159,20 @@ async function renderNewRun() {
           return;
         }
       }
+      // Fetch preview status asynchronously without blocking editor/composer mount.
+      if (!S.previewStatus.has(cacheKey)) {
+        fetchPreviewStatus(reqIntegration, reqProfile).then((st) => {
+          if (rev !== S.newRunRev || S.route.page !== "new" || S.draft.mode !== "benchmark"
+              || S.draft.integration !== reqIntegration || S.draft.profile !== reqProfile) {
+            return;
+          }
+          if (st?.running) startPreviewPolling(reqIntegration, reqProfile);
+          S.inlineStageRefresh?.();
+          S.scenePickerRefresh?.();
+        });
+      } else if (S.previewStatus.get(cacheKey)?.running) {
+        startPreviewPolling(reqIntegration, reqProfile);
+      }
       tasks = S.tasksCache.get(cacheKey) || [];
       activeTask = tasks.find((t) => t.task === S.draft.taskId) || tasks[0] || null;
       S.draft.taskId = activeTask?.task || null;
@@ -780,8 +1203,47 @@ async function renderNewRun() {
   }
   const activePreset = presets.find((p) => p.name === S.draft.model) || null;
 
-  // Hero illustration
-  const heroArt = el("div", {
+  // Free-form custom instruction textarea (built early so inline stage callbacks can focus/insert into it cleanly)
+  const ta = el("textarea", {
+    class: "composer-input",
+    rows: 2,
+    placeholder: "输入想让机器人在该场景中执行的任务指令（可自由改写，无需局限于默认任务），按 Enter 启动运行…",
+  });
+  ta.value = S.draft.instruction;
+
+  const canSubmit = () => Boolean(
+    !S.submitting
+    && ta.value.trim()
+    && activeMethod
+    && activePreset
+    && (isRobot ? Boolean(S.draft.robot) : Boolean(activeTarget && activeTask)),
+  );
+
+  const sendBtn = el("button", {
+    class: `send-btn${canSubmit() ? " ready" : ""}`,
+    type: "button",
+    disabled: S.submitting,
+    title: "启动运行",
+    "aria-label": "启动运行",
+    onclick: () => submitLaunch(sendBtn, activeTarget, activeTask, activeMethod, activePreset),
+  }, ico("arrowUp"));
+
+  ta.addEventListener("input", () => {
+    S.draft.instruction = ta.value;
+    sendBtn.classList.toggle("ready", canSubmit());
+  });
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submitLaunch(sendBtn, activeTarget, activeTask, activeMethod, activePreset);
+    }
+  });
+
+  const showVisualStage = !isRobot && Boolean(activeTarget);
+  const stageSlot = el("div", { class: "inline-stage-slot" });
+
+  // Hero illustration (only when no visual benchmark stage is shown)
+  const heroArt = !showVisualStage ? el("div", {
     class: "hero-art",
     html: `<svg viewBox="0 0 180 78" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <rect x="24" y="18" width="44" height="30" rx="5"/>
@@ -793,74 +1255,67 @@ async function renderNewRun() {
       <circle cx="138" cy="37" r="2.2" fill="currentColor" stroke="none"/>
       <circle cx="144" cy="27" r="2" fill="var(--accent)" stroke="none"/>
     </svg>`,
-  });
+  }) : null;
 
-  // Scene preview card
-  let sceneCard;
-  if (isRobot) {
-    const rb = S.draft.robot;
-    sceneCard = rb
-      ? el("div", { class: "scene-preview-card" },
-          el("div", { class: "scene-emblem" }, ico("cube")),
-          el("div", { class: "scene-preview-info" },
-            el("div", { class: "scene-preview-top" },
-              el("span", { class: "scene-preview-name", text: `${rb.robot} · ${rb.physical ? "真机" : "仿真"} (${rb.backend})` }),
-              el("span", { class: "scene-preview-tag", text: rb.info.episode_id }),
+  const paintStageSlot = () => {
+    if (isRobot) {
+      const rb = S.draft.robot;
+      put(stageSlot, rb
+        ? el("div", { class: "scene-preview-card" },
+            el("div", { class: "scene-emblem" }, ico("cube")),
+            el("div", { class: "scene-preview-info" },
+              el("div", { class: "scene-preview-top" },
+                el("span", { class: "scene-preview-name", text: `${rb.robot} · ${rb.physical ? "真机" : "仿真"} (${rb.backend})` }),
+                el("span", { class: "scene-preview-tag", text: rb.info.episode_id }),
+              ),
+              el("div", { class: "scene-preview-default", text: `服务 ${rb.url} · 相机：${(rb.info.cameras || []).join("、") || "无"}` }),
             ),
-            el("div", { class: "scene-preview-default", text: `服务 ${rb.url} · 相机：${(rb.info.cameras || []).join("、") || "无"}` }),
-          ),
-          el("div", { class: "scene-preview-actions" },
-            el("button", { class: "use-default-btn", type: "button", onclick: openRobotConnectModal, text: "重新检测" }),
-          ),
-        )
-      : el("div", { class: "scene-preview-card" },
-          el("div", { class: "scene-emblem" }, ico("cube")),
-          el("div", { class: "scene-preview-info" },
-            el("div", { class: "scene-preview-top" }, el("span", { class: "scene-preview-name", text: "连接外部机器人服务" })),
-            el("div", { class: "scene-preview-default", text: "选择机器人后端并填写本机可达的回合服务地址，只读检测通过后即可下发指令。" }),
-          ),
-          el("button", { class: "use-default-btn", type: "button", onclick: openRobotConnectModal, text: "配置并检测" }),
-        );
-  } else if (!activeTarget) {
-    sceneCard = el("div", { class: "scene-preview-card" },
-      el("div", { class: "scene-emblem" }, ico("cube")),
-      el("div", { class: "scene-preview-info" },
-        el("div", { class: "scene-preview-top" }, el("span", { class: "scene-preview-name", text: "暂无已部署的 Benchmark 场景" })),
-        el("div", { class: "scene-preview-default", text: "请先前往「评测集管理」部署或导入 Docker 镜像，也可以连接外部机器人服务。" }),
-      ),
-      el("div", { class: "scene-preview-actions" },
-        el("button", { class: "use-default-btn", type: "button", onclick: () => { location.hash = "#settings/benchmarks"; }, text: "前往部署评测集" }),
-      ),
-    );
-  } else {
-    const suiteText = activeTask?.suite || "";
-    const defInstr = activeTask?.instruction || "";
-    sceneCard = el("div", { class: "scene-preview-card" },
-      el("div", { class: "scene-emblem" }, ico("map")),
-      el("div", { class: "scene-preview-info" },
-        el("div", { class: "scene-preview-top" },
-          el("span", { class: "scene-preview-name", text: `${activeTarget.title} · ${activeTask ? taskShortName(activeTask.task) : "无任务"}` }),
-          suiteText ? el("span", { class: "scene-preview-tag", text: suiteText }) : null,
-          activeTask?.max_steps ? el("span", { class: "scene-preview-tag", text: `${activeTask.max_steps} 步上限` }) : null,
+            el("div", { class: "scene-preview-actions" },
+              el("button", { class: "use-default-btn", type: "button", onclick: openRobotConnectModal, text: "重新检测" }),
+            ),
+          )
+        : el("div", { class: "scene-preview-card" },
+            el("div", { class: "scene-emblem" }, ico("cube")),
+            el("div", { class: "scene-preview-info" },
+              el("div", { class: "scene-preview-top" }, el("span", { class: "scene-preview-name", text: "连接外部机器人服务" })),
+              el("div", { class: "scene-preview-default", text: "选择机器人后端并填写本机可达的回合服务地址，只读检测通过后即可下发指令。" }),
+            ),
+            el("button", { class: "use-default-btn", type: "button", onclick: openRobotConnectModal, text: "配置并检测" }),
+          ));
+      return;
+    }
+    if (!activeTarget) {
+      put(stageSlot, el("div", { class: "scene-preview-card" },
+        el("div", { class: "scene-emblem" }, ico("cube")),
+        el("div", { class: "scene-preview-info" },
+          el("div", { class: "scene-preview-top" }, el("span", { class: "scene-preview-name", text: "暂无已部署的 Benchmark 场景" })),
+          el("div", { class: "scene-preview-default", text: "请先前往「评测集管理」部署或导入 Docker 镜像，也可以连接外部机器人服务。" }),
         ),
-        el("div", { class: "scene-preview-default", title: defInstr, text: defInstr ? `场景原生参考任务：${defInstr}` : "该场景未提供默认任务描述，请在下方直接输入自定义指令。" }),
-      ),
-      el("div", { class: "scene-preview-actions" },
-        activeTask?.demo_url ? el("button", {
-          class: "chip-btn", type: "button",
-          onclick: () => openDemoModal(activeTask),
-          text: "专家演示",
-        }) : null,
-        defInstr ? el("button", {
-          class: "use-default-btn", type: "button",
-          onclick: () => {
-            S.draft.instruction = defInstr;
-            renderNewRun();
-          },
-          text: "填入默认指令",
-        }) : null,
-      ),
-    );
+        el("div", { class: "scene-preview-actions" },
+          el("button", { class: "use-default-btn", type: "button", onclick: () => { location.hash = "#settings/benchmarks"; }, text: "前往部署评测集" }),
+        ),
+      ));
+      return;
+    }
+    const latestTasks = S.tasksCache.get(`${activeTarget.integration}/${activeTarget.profile}`) || tasks;
+    const latestTask = latestTasks.find((t) => t.task === S.draft.taskId) || activeTask;
+    activeTask = latestTask;
+    put(stageSlot, buildInlineStageCard(activeTarget, latestTask, {
+      onInsertObject: (label) => insertIntoPrompt(ta, sendBtn, canSubmit, label),
+      onUseDefault: (defInstr) => {
+        ta.value = defInstr;
+        S.draft.instruction = defInstr;
+        sendBtn.classList.toggle("ready", canSubmit());
+        ta.focus();
+      },
+      onRefreshStage: paintStageSlot,
+    }));
+  };
+  paintStageSlot();
+  if (showVisualStage) {
+    S.inlineStageRefresh = () => {
+      if (S.route.page === "new" && stageSlot.isConnected) paintStageSlot();
+    };
   }
 
   // 4 Capsule Pickers
@@ -875,7 +1330,7 @@ async function renderNewRun() {
 
   const pillScene = !isRobot && activeTarget ? el("button", {
     class: "capsule-pill", type: "button",
-    onclick: (e) => openScenePopover(e.currentTarget, activeTarget, tasks, activeTask),
+    onclick: (e) => openScenePopover(e.currentTarget, activeTarget, activeTask),
   },
     ico("map"),
     el("span", { class: "pill-text", text: activeTask ? taskShortName(activeTask.task) : "选择场景" }),
@@ -931,42 +1386,6 @@ async function renderNewRun() {
     ),
     el("span", { class: "pill-chev" }, ico("chevDown")),
   );
-
-  // Free-form custom instruction textarea
-  const ta = el("textarea", {
-    class: "composer-input",
-    rows: 2,
-    placeholder: "输入想让机器人在该场景中执行的任务指令（可自由改写，无需局限于默认任务），按 Enter 启动运行…",
-  });
-  ta.value = S.draft.instruction;
-
-  const canSubmit = () => Boolean(
-    !S.submitting
-    && ta.value.trim()
-    && activeMethod
-    && activePreset
-    && (isRobot ? Boolean(S.draft.robot) : Boolean(activeTarget && activeTask)),
-  );
-
-  const sendBtn = el("button", {
-    class: `send-btn${canSubmit() ? " ready" : ""}`,
-    type: "button",
-    disabled: S.submitting,
-    title: "启动运行",
-    "aria-label": "启动运行",
-    onclick: () => submitLaunch(sendBtn, activeTarget, activeTask, activeMethod, activePreset),
-  }, ico("arrowUp"));
-
-  ta.addEventListener("input", () => {
-    S.draft.instruction = ta.value;
-    sendBtn.classList.toggle("ready", canSubmit());
-  });
-  ta.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      submitLaunch(sendBtn, activeTarget, activeTask, activeMethod, activePreset);
-    }
-  });
 
   // Subtle footer row (advanced options & quick shortcuts)
   const foot = el("div", { class: "new-run-foot" },
@@ -1025,16 +1444,25 @@ async function renderNewRun() {
     );
   }
 
-  put(body, el("div", { class: "new-run-wrap" },
+  put(body, el("div", { class: `new-run-wrap${showVisualStage ? " has-stage" : ""}` },
     heroArt,
     el("h1", { class: "hero-title", text: "想让机器人做什么？" }),
-    el("p", { class: "hero-sub", text: "选择 Benchmark 场景与方法后直接输入任务指令；启动后中间展示多视角实时画面，右侧完整呈现每一步执行记录与用量。" }),
-    sceneCard,
+    el("p", {
+      class: "hero-sub",
+      text: showVisualStage
+        ? "抬头对照当前初始场景与桌面物体，低头直接输入任务指令；启动后切换为多视角实时画面。"
+        : "选择 Benchmark 场景与方法后直接输入任务指令；启动后中间展示多视角实时画面，右侧完整呈现每一步执行记录与用量。",
+    }),
+    stageSlot,
     el("div", { class: "capsule-row" }, pillBench, pillScene, pillSeed, pillMethod, pillModel),
     el("div", { class: "composer-box" }, ta, sendBtn),
     foot,
     advDrawer,
   ));
+
+  if (focusPrompt) {
+    setTimeout(() => ta.focus(), 10);
+  }
 }
 
 async function submitLaunch(button, activeTarget, activeTask, activeMethod, activePreset) {
@@ -1097,25 +1525,39 @@ async function submitLaunch(button, activeTarget, activeTask, activeMethod, acti
 
 function closePopover() {
   const root = $("popoverRoot");
+  if (S.popoverOnClose) {
+    const fn = S.popoverOnClose;
+    S.popoverOnClose = null;
+    try { fn(); } catch { /* ignore */ }
+  }
   root.hidden = true;
   put(root);
 }
 
-function showPopover(anchor, buildContent, { wide = false } = {}) {
+function showPopover(anchor, buildContent, { wide = false, className = "", width = null, maxHeight = 460, onClose = null } = {}) {
+  closePopover();
   const root = $("popoverRoot");
-  const pop = el("div", { class: `popover${wide ? " wide" : ""}` });
+  const cls = ["popover", wide ? "wide" : "", className].filter(Boolean).join(" ");
+  const pop = el("div", { class: cls });
+  S.popoverOnClose = onClose || null;
   buildContent(pop, closePopover);
   put(root, pop);
   root.hidden = false;
   root.onclick = (e) => { if (e.target === root) closePopover(); };
 
   const rect = anchor.getBoundingClientRect();
-  const pw = wide ? 420 : 328;
-  const left = Math.max(12, Math.min(rect.left, window.innerWidth - pw - 14));
-  const estH = Math.min(460, pop.scrollHeight || 340);
-  const top = rect.bottom + 6 + estH > window.innerHeight - 12
-    ? Math.max(12, rect.top - estH - 6)
-    : rect.bottom + 6;
+  const pw = width || (wide ? 420 : 328);
+  const actualW = Math.min(pw, window.innerWidth - 24);
+  if (width) pop.style.width = `${actualW}px`;
+  const left = Math.max(12, Math.min(rect.left, window.innerWidth - actualW - 14));
+  const estH = Math.min(maxHeight, pop.offsetHeight || pop.scrollHeight || 340);
+  let top = rect.bottom + 6;
+  if (top + estH > window.innerHeight - 12) {
+    top = Math.max(12, rect.top - estH - 6);
+  }
+  if (top + estH > window.innerHeight - 12) {
+    top = Math.max(12, window.innerHeight - estH - 12);
+  }
   pop.style.left = `${left}px`;
   pop.style.top = `${top}px`;
 }
@@ -1165,67 +1607,251 @@ function openBenchmarkPopover(anchor, targets) {
     S.draft.integration = integration;
     S.draft.profile = profile;
     S.draft.taskId = null;
+    S.draft.previewCamera = "scene";
     renderNewRun();
   }, foot);
 }
 
-function openScenePopover(anchor, target, tasks, activeTask) {
+function openScenePopover(anchor, target, activeTask) {
+  const cacheKey = `${target.integration}/${target.profile}`;
+  anchor.classList.add("focused");
+  const onClose = () => {
+    anchor.classList.remove("focused");
+    S.scenePickerRefresh = null;
+  };
+  const popWidth = Math.min(760, window.innerWidth - 28);
+  const popHeight = Math.min(520, window.innerHeight - 28);
+
   showPopover(anchor, (pop, close) => {
     let query = "";
     let suite = "all";
-    const suites = [...new Set(tasks.map((t) => t.suite).filter(Boolean))];
-    pop.append(el("div", { class: "pop-title", text: `${target.title} · 选择初始场景（共 ${tasks.length} 个）` }));
-    const search = el("input", {
-      class: "pop-search", type: "search", placeholder: "搜索场景名称或原生任务描述…",
-      oninput: (e) => { query = e.target.value; renderList(); },
-    });
-    pop.append(search);
+    let hoveredTaskId = activeTask?.task || null;
 
-    const chipsWrap = el("div", { class: "pop-chips" });
+    const currentTasks = () => S.tasksCache.get(cacheKey) || [];
+    const currentStatus = () => S.previewStatus.get(cacheKey) || null;
+
+    const leftCol = el("div", { class: "vp-left" });
+    const rightCol = el("div", { class: "vp-right" });
+
+    const headTop = el("div", { class: "vp-head-row" });
+    const errorBar = el("div", { class: "vp-error-bar", hidden: true });
+    const search = el("input", {
+      class: "pop-search", type: "search",
+      placeholder: "搜索场景名、原生任务或物体（如 bowl / milk / drawer）…",
+      oninput: (e) => { query = e.target.value; renderList(); renderHeader(); },
+    });
+    const chipsWrap = el("div", { class: "pop-chips vp-chips" });
+    const listWrap = el("div", { class: "vp-list" });
+    leftCol.append(el("div", { class: "vp-left-head" }, headTop, errorBar, search, chipsWrap), listWrap);
+    pop.append(leftCol, rightCol);
+
+    const getFiltered = () => {
+      const q = query.trim().toLowerCase();
+      return currentTasks().filter((t) =>
+        (suite === "all" || t.suite === suite) && taskMatchesQuery(t, q));
+    };
+
+    const renderHeader = () => {
+      const all = currentTasks();
+      const cached = all.filter((t) => Boolean(t.preview_url)).length;
+      const st = currentStatus();
+      const filtered = getFiltered();
+      const uncachedInView = filtered.filter((t) => !t.preview_url);
+      let actionNode = null;
+      if (st?.running) {
+        actionNode = el("span", { class: "vp-render-pill" },
+          el("span", { class: "live-spinner" }),
+          el("span", { text: `生成中 ${st.done}/${st.total}` }),
+        );
+      } else if (uncachedInView.length > 0 && st?.supported !== false) {
+        const batchCount = target.integration === "calvin" ? uncachedInView.length : Math.min(uncachedInView.length, 20);
+        const btnLabel = st?.error
+          ? `重试生成 (${batchCount})`
+          : (suite !== "all" ? `生成本套件缩略图 (${batchCount})` : `生成缩略图 (${batchCount})`);
+        actionNode = el("button", {
+          class: "vp-batch-btn", type: "button",
+          title: "在后台容器批量渲染当前列表未缓存的场景初始帧",
+          onclick: () => {
+            const batchIds = uncachedInView.slice(0, batchCount).map((t) => t.task);
+            requestScenePreviews(target.integration, target.profile, { tasks: batchIds });
+          },
+        }, ico("refresh"), el("span", { text: btnLabel }));
+      } else if (all.length > 0 && cached === all.length) {
+        actionNode = el("span", { class: "vp-cached-badge", text: "已全部缓存" });
+      }
+      put(headTop,
+        el("div", { class: "vp-head-title", text: `${target.title} · 选择场景（${all.length} 个 · 已缓存 ${cached}）` }),
+        actionNode,
+      );
+      if (!st?.running && st?.error && st?.supported !== false) {
+        errorBar.textContent = `缩略图生成失败：${st.error}`;
+        errorBar.title = st.error;
+        errorBar.hidden = false;
+      } else {
+        errorBar.hidden = true;
+      }
+    };
+
     const renderChips = () => {
+      const suites = [...new Set(currentTasks().map((t) => t.suite).filter(Boolean))];
       if (suites.length <= 1) { chipsWrap.hidden = true; return; }
       chipsWrap.hidden = false;
       put(chipsWrap,
-        el("button", { class: `pop-chip${suite === "all" ? " active" : ""}`, type: "button", onclick: () => { suite = "all"; renderChips(); renderList(); }, text: "全部" }),
+        el("button", {
+          class: `pop-chip${suite === "all" ? " active" : ""}`, type: "button",
+          onclick: () => { suite = "all"; renderChips(); renderList(); renderHeader(); },
+          text: "全部",
+        }),
         ...suites.slice(0, 12).map((s) => el("button", {
           class: `pop-chip${suite === s ? " active" : ""}`, type: "button",
-          onclick: () => { suite = s; renderChips(); renderList(); }, text: s,
+          onclick: () => { suite = s; renderChips(); renderList(); renderHeader(); },
+          text: s,
         })),
       );
     };
-    pop.append(chipsWrap);
 
-    const list = el("div", { class: "pop-list" });
-    const renderList = () => {
-      const q = query.trim().toLowerCase();
-      const filtered = tasks.filter((t) =>
-        (suite === "all" || t.suite === suite)
-        && (!q || t.task.toLowerCase().includes(q) || (t.instruction || "").toLowerCase().includes(q)),
-      );
-      if (!filtered.length) {
-        put(list, el("div", { class: "sb-empty", text: "没有匹配的场景" }));
+    const renderPreviewPane = (task) => {
+      const st = currentStatus();
+      if (!task) {
+        put(rightCol,
+          el("div", { class: "vp-right-head" }, el("span", { text: "悬停实时预览" })),
+          el("div", { class: "vp-big-img-wrap vp-big-empty" }, el("span", { class: "s-muted", text: "没有可预览的场景" })),
+        );
         return;
       }
-      put(list, ...filtered.slice(0, 120).map((t) => el("button", {
-        class: `pop-item${activeTask?.task === t.task ? " active" : ""}`, type: "button",
-        onclick: () => {
-          S.draft.taskId = t.task;
-          close();
-          renderNewRun();
-        },
-      },
-        el("div", { class: "pop-item-main" },
-          el("span", { class: "pop-item-title", text: taskShortName(t.task) }),
-          t.instruction ? el("span", { class: "pop-item-sub", text: t.instruction }) : null,
+      const objects = Array.isArray(task.scene_objects) ? task.scene_objects : [];
+      const canRenderThis = !task.preview_url && !st?.running && st?.supported !== false;
+      const errText = !st?.running && st?.error && st?.supported !== false ? st.error : null;
+      let mediaBox;
+      if (task.preview_url) {
+        mediaBox = el("div", { class: "vp-big-img-wrap" },
+          el("img", { src: task.preview_url, alt: taskShortName(task.task) }),
+          el("span", { class: "vp-big-badge", text: [target.title, task.suite].filter(Boolean).join(" · ") }),
+        );
+      } else {
+        mediaBox = el("div", { class: "vp-big-img-wrap vp-big-empty" },
+          st?.running
+            ? [el("span", { class: "live-spinner" }), el("span", { class: "vp-empty-lbl", text: "正在渲染初始画面…" })]
+            : errText
+              ? [el("div", { class: "isc-ph-ico" }, ico("map")),
+                 el("span", { class: "vp-empty-lbl", text: "预览生成失败" }),
+                 el("span", { class: "vp-empty-sub vp-empty-err", text: errText, title: errText })]
+              : [el("div", { class: "isc-ph-ico" }, ico("map")),
+                 el("span", { class: "vp-empty-lbl", text: st?.supported === false ? "当前主机无法自动渲染" : "暂未缓存该场景画面" }),
+                 st?.supported !== false ? el("span", { class: "vp-empty-sub", text: "选中后将自动渲染，或点右上角立即生成" }) : null],
+          el("span", { class: "vp-big-badge", text: [target.title, task.suite].filter(Boolean).join(" · ") }),
+        );
+      }
+
+      const objSection = objects.length
+        ? el("div", { class: "obj-chips vp-right-objs" }, ...objects.slice(0, 8).map((o) => {
+            const name = objectPrimaryName(o);
+            return el("span", { class: "obj-chip static", text: o.count > 1 ? `${name} ×${o.count}` : name });
+          }))
+        : (task.instruction ? el("div", { class: "vp-right-instr", text: `原生参考任务：${task.instruction}` }) : null);
+
+      put(rightCol,
+        el("div", { class: "vp-right-head" },
+          el("span", { text: "悬停实时预览" }),
+          canRenderThis ? el("button", {
+            class: "text-link", type: "button",
+            onclick: () => requestScenePreviews(target.integration, target.profile, { tasks: [task.task] }),
+            text: errText ? "重试渲染此场景" : "立即渲染此场景",
+          }) : null,
         ),
-        t.suite ? el("span", { class: "pop-item-tag", text: t.suite }) : null,
-      )));
+        mediaBox,
+        el("div", { class: "vp-right-title", text: taskShortName(task.task) }),
+        objSection,
+        el("div", { class: "vp-preview-hint", text: "点击左侧场景后收起列表，该初始画面将固定展示在输入框上方。" }),
+      );
     };
-    pop.append(list);
+
+    const rowNodes = new Map();
+    let lastListSig = null;
+    const setHovered = (task) => {
+      if (!task) return;
+      const prev = rowNodes.get(hoveredTaskId);
+      if (prev) prev.classList.remove("hovered");
+      hoveredTaskId = task.task;
+      const next = rowNodes.get(hoveredTaskId);
+      if (next) next.classList.add("hovered");
+      renderPreviewPane(task);
+    };
+
+    const renderList = ({ force = true } = {}) => {
+      const filtered = getFiltered();
+      const sig = `${suite}\0${query.trim().toLowerCase()}\0${filtered.slice(0, 120).map((t) =>
+        `${t.task}:${t.preview_url || ""}:${(t.scene_objects || []).length}`).join("|")}`;
+      if (!force && sig === lastListSig) {
+        const curHovered = filtered.find((t) => t.task === hoveredTaskId) || filtered[0] || null;
+        renderPreviewPane(curHovered);
+        return;
+      }
+      lastListSig = sig;
+
+      const activeEl = document.activeElement;
+      const focusedTaskId = (activeEl && activeEl !== search && listWrap.contains(activeEl))
+        ? (activeEl.dataset?.task || null)
+        : null;
+
+      rowNodes.clear();
+      if (!filtered.length) {
+        put(listWrap, el("div", { class: "sb-empty", text: "没有匹配的场景" }));
+        renderPreviewPane(null);
+        return;
+      }
+      const hoveredObj = filtered.find((t) => t.task === hoveredTaskId)
+        || filtered.find((t) => t.task === activeTask?.task)
+        || filtered[0];
+      hoveredTaskId = hoveredObj.task;
+
+      put(listWrap, ...filtered.slice(0, 120).map((t) => {
+        const isSel = activeTask?.task === t.task;
+        const isHov = hoveredTaskId === t.task;
+        const objText = objectSummaryText(t.scene_objects, 5);
+        const subText = objText || t.instruction || t.task;
+        const row = el("button", {
+          class: `vp-row${isSel ? " selected" : ""}${isHov ? " hovered" : ""}`,
+          type: "button",
+          "data-task": t.task,
+          onmouseenter: () => setHovered(t),
+          onfocus: () => setHovered(t),
+          onclick: () => {
+            S.draft.taskId = t.task;
+            S.draft.previewCamera = "scene";
+            close();
+            renderNewRun({ focusPrompt: true });
+          },
+        },
+          t.preview_url
+            ? el("img", { class: "vp-thumb", src: t.preview_url, alt: "", loading: "lazy" })
+            : el("div", { class: "vp-thumb vp-thumb-empty" }, ico("map")),
+          el("div", { class: "vp-row-meta" },
+            el("div", { class: "vp-row-title", text: taskShortName(t.task) }),
+            el("div", { class: "vp-row-sub", text: subText, title: subText }),
+          ),
+          t.suite ? el("span", { class: "scene-preview-tag", text: suiteShortTag(t.suite), title: t.suite }) : null,
+        );
+        rowNodes.set(t.task, row);
+        return row;
+      }));
+      if (focusedTaskId && document.activeElement !== search) {
+        rowNodes.get(focusedTaskId)?.focus({ preventScroll: true });
+      }
+      renderPreviewPane(hoveredObj);
+    };
+
+    S.scenePickerRefresh = () => {
+      if (!pop.isConnected) return;
+      renderHeader();
+      renderList({ force: false });
+    };
+
+    renderHeader();
     renderChips();
     renderList();
     setTimeout(() => search.focus(), 10);
-  }, { wide: true });
+  }, { className: "visual-popover", width: popWidth, maxHeight: popHeight, onClose });
 }
 
 function openModelPopover(anchor, activeMethod) {

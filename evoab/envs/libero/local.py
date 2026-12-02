@@ -5,6 +5,7 @@ from pathlib import Path
 from evoab.envs.simulation import materialized_asset
 from evoab.envs.docker.config import LaunchPlan
 from .family import BUDGETS
+from .preview import parse_bddl_objects
 
 
 def task_catalog(args, suites, state_path, *, allow_empty=False, budgets=BUDGETS):
@@ -24,8 +25,10 @@ def task_catalog(args, suites, state_path, *, allow_empty=False, budgets=BUDGETS
             bddl = native / "bddl_files" / suite / (name + ".bddl")
             states = state_path(native / "init_files", suite, name)
             if states is not None and materialized_asset(bddl) and materialized_asset(states):
+                objects = parse_bddl_objects(bddl.read_text(encoding="utf-8", errors="replace"))
                 tasks[f"{suite}/{name}"] = {"spec": {"backend": suite, "robots": ["Franka Panda"],
-                    "scenario": {"title": name.replace("_", " ")}, "max_steps": budgets[base]}}
+                    "scenario": {"title": name.replace("_", " ")}, "max_steps": budgets[base],
+                    "scene_objects": objects}}
     if not tasks and not allow_empty:
         raise ValueError("No official tasks with matching BDDL and initial states were found")
     return {"native_root": str(root), "tasks": tasks}

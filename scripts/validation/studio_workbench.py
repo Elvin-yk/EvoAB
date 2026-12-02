@@ -886,6 +886,335 @@ class StudioWorkbenchTests(unittest.TestCase):
                     self.assertEqual(client.delete(f"/api/runs?key=run/{r_cache_test.name}").status_code, 200)
                     self.assertTrue(ext_mp4.is_file())
 
+    def test_bddl_object_extraction_and_calvin_static_objects(self):
+        from evoab.envs.calvin.preview import SCENE_D_OBJECTS
+        from evoab.envs.libero.preview import parse_bddl_objects
+
+        sample_bddl = """
+        (define (problem LIBERO_Kitchen_Tabletop_Manipulation)
+          (:fixtures
+            main_table - table ; boilerplate table excluded
+            kitchen_table - kitchen_table
+            wooden_cabinet_1 - wooden_cabinet
+            flat_stove_1 - flat_stove
+          )
+          (:objects
+            akita_black_bowl_1 akita_black_bowl_2 - akita_black_bowl
+            cookies_1 - cookies
+            glazed_rim_porcelain_ramekin_1 - glazed_rim_porcelain_ramekin
+            plate_1 - plate
+          )
+        )
+        """
+        parsed = parse_bddl_objects(sample_bddl)
+        by_id = {o["id"]: o for o in parsed}
+        self.assertNotIn("table", by_id)
+        self.assertNotIn("kitchen_table", by_id)
+        self.assertEqual(by_id["akita_black_bowl"], {"id": "akita_black_bowl", "label": "black bowl", "count": 2, "kind": "object"})
+        self.assertEqual(by_id["glazed_rim_porcelain_ramekin"]["label"], "ramekin")
+        self.assertEqual(by_id["wooden_cabinet"]["kind"], "fixture")
+        self.assertEqual(by_id["flat_stove"]["label"], "stove")
+        self.assertGreaterEqual(len(SCENE_D_OBJECTS), 5)
+        self.assertTrue(any(o["id"] == "drawer" for o in SCENE_D_OBJECTS))
+
+    def test_scene_preview_cache_http_routes_and_background_worker(self):
+        import time
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+        from evoab.apps.workbench import benchmarks, scene_previews
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            runs_root = tmp_path / "runs"
+            runs_root.mkdir()
+            rt_root = tmp_path / "runtime-libero"
+            rt_root.mkdir()
+            calvin_root = tmp_path / "runtime-calvin"
+            calvin_root.mkdir()
+
+            t1 = "libero_spatial/pick_bowl"
+            t2 = "libero_spatial/put_bowl"
+            t3 = "libero_object/pick_milk"
+            libero_rt = benchmarks.PreparedRuntime(
+                integration="libero",
+                profile="default",
+                root=rt_root,
+                prepared_at=1796000000.0,
+                package_version="0.1.0",
+                tasks={
+                    t1: {"task": t1, "suite": "libero_spatial", "instruction": "Pick the black bowl", "max_steps": 220, "embodiment": "Franka Panda"},
+                    t2: {"task": t2, "suite": "libero_spatial", "instruction": "Put the bowl on stove", "max_steps": 220, "embodiment": "Franka Panda"},
+                    t3: {"task": t3, "suite": "libero_object", "instruction": "Pick the milk", "max_steps": 280, "embodiment": "Franka Panda"},
+                },
+                validation={},
+                python="docker://evoab/libero:env-test#/opt/conda/bin/python|code",
+                recipe_digest="abc",
+                native_root=Path("/app/libero"),
+                container={"image": "evoab/libero:env-test", "gpu": True},
+            )
+            calvin_rt = benchmarks.PreparedRuntime(
+                integration="calvin",
+                profile="default",
+                root=calvin_root,
+                prepared_at=1796000000.0,
+                package_version="0.1.0",
+                tasks={"open_drawer": {"task": "open_drawer", "suite": "calvin", "instruction": "Open the drawer", "max_steps": 360}},
+                validation={},
+                python="docker://evoab/calvin:env-test#/opt/conda/envs/calvin/bin/python|code",
+                recipe_digest="def",
+                native_root=Path("/app/calvin/calvin_env"),
+                container={"image": "evoab/calvin:env-test", "gpu": True},
+            )
+
+            # Pre-seed t1 cache on disk.
+            t1_dir = rt_root / "scene_previews" / scene_previews.task_preview_key(t1)
+            t1_dir.mkdir(parents=True)
+            (t1_dir / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0SCENE_T1")
+            (t1_dir / "wrist.jpg").write_bytes(b"\xff\xd8\xff\xe0WRIST_T1")
+            (t1_dir / "meta.json").write_text(json.dumps({
+                "task": t1,
+                "cameras": ["scene", "wrist"],
+                "objects": [{"id": "akita_black_bowl", "label": "black bowl", "count": 2, "kind": "object"}],
+            }), encoding="utf-8")
+
+            fresh_mgr = scene_previews.ScenePreviewManager()
+            app = create_app(runs_root)
+
+            class _LoopbackASGI:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope.get("type") in ("http", "websocket"):
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await self._inner(scope, receive, send)
+
+            def _fake_runtimes():
+                return {("libero", "default"): libero_rt, ("calvin", "default"): calvin_rt}
+
+            class _FakeProc:
+                def __init__(self, cmd, **_kwargs):
+                    self.cmd = cmd
+                    idx = cmd.index("--output-dir") + 1
+                    out = Path(cmd[idx])
+                    t_idx = cmd.index("--tasks-json") + 1
+                    batch = json.loads(cmd[t_idx])
+                    lines = []
+                    for tid in batch:
+                        d = out / scene_previews.task_preview_key(tid)
+                        d.mkdir(parents=True, exist_ok=True)
+                        (d / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0RENDERED_" + tid.encode())
+                        (d / "wrist.jpg").write_bytes(b"\xff\xd8\xff\xe0WRIST_" + tid.encode())
+                        (d / "meta.json").write_text(json.dumps({
+                            "task": tid,
+                            "cameras": ["scene", "wrist"],
+                            "objects": [{"id": "milk", "label": "milk", "count": 1, "kind": "object"}],
+                            "complete": True,
+                        }), encoding="utf-8")
+                        lines.append(f"PREVIEW_DONE {tid}\n")
+                    self.stdout = iter(lines)
+
+                def wait(self):
+                    return 0
+
+            with (
+                patch.object(benchmarks, "preferred_runtimes", side_effect=_fake_runtimes),
+                patch.object(scene_previews, "manager", return_value=fresh_mgr),
+                patch("shutil.which", return_value="/usr/bin/docker"),
+                patch("subprocess.Popen", side_effect=_FakeProc) as mock_popen,
+            ):
+                with TestClient(_LoopbackASGI(app), base_url="http://127.0.0.1:8770") as client:
+                    # 1) Task list enriches cached LIBERO preview URLs + objects and CALVIN static objects.
+                    rows = client.get("/api/benchmarks/libero/default/tasks").json()
+                    by_task = {r["task"]: r for r in rows}
+                    self.assertIn("preview_url", by_task[t1])
+                    self.assertIn("wrist_preview_url", by_task[t1])
+                    self.assertEqual(by_task[t1]["scene_objects"][0]["id"], "akita_black_bowl")
+                    self.assertNotIn("preview_url", by_task[t2])
+
+                    calvin_rows = client.get("/api/benchmarks/calvin/default/tasks").json()
+                    self.assertTrue(any(o["id"] == "drawer" for o in calvin_rows[0]["scene_objects"]))
+
+                    # 2) Image serving route returns JPEG + nosniff; rejects invalid camera and missing tasks.
+                    img = client.get(f"/api/benchmarks/libero/default/previews/{t1}?camera=scene")
+                    self.assertEqual(img.status_code, 200)
+                    self.assertEqual(img.headers["content-type"], "image/jpeg")
+                    self.assertEqual(img.headers.get("x-content-type-options"), "nosniff")
+                    self.assertTrue(img.content.startswith(b"\xff\xd8\xff\xe0SCENE_T1"))
+                    self.assertEqual(client.get(f"/api/benchmarks/libero/default/previews/{t1}?camera=wrist").status_code, 200)
+                    self.assertEqual(client.get(f"/api/benchmarks/libero/default/previews/{t1}?camera=invalid").status_code, 422)
+                    self.assertEqual(client.get(f"/api/benchmarks/libero/default/previews/{t2}?camera=scene").status_code, 404)
+
+                    # 3) Status and ensure route guards (loopback 403, invalid input 422).
+                    st0 = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertTrue(st0["supported"])
+                    self.assertEqual(st0["cached"], 1)
+                    self.assertEqual(st0["task_count"], 3)
+                    self.assertEqual(
+                        client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": [t2]},
+                                    headers={"Host": "example.com"}).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": ["libero_spatial/nope"]}).status_code,
+                        422,
+                    )
+
+                    # 4) Ensure renders uncached suite task via mocked container and updates cache + objects.
+                    res = client.post("/api/benchmarks/libero/default/previews/ensure", json={"suite": "libero_spatial"})
+                    self.assertEqual(res.status_code, 200, res.text)
+                    deadline = time.time() + 5.0
+                    st = res.json()
+                    while st["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertFalse(st["running"])
+                    self.assertEqual(st["cached"], 2)
+                    self.assertEqual(st["done"], 1)
+                    self.assertEqual(st["total"], 1)
+                    self.assertIsNone(st["error"])
+                    self.assertEqual(client.get(f"/api/benchmarks/libero/default/previews/{t2}?camera=scene").status_code, 200)
+
+                    # 5) force=True re-renders even an already-cached task.
+                    prev_calls = mock_popen.call_count
+                    res_force = client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": [t1], "force": True})
+                    self.assertEqual(res_force.status_code, 200)
+                    deadline = time.time() + 5.0
+                    st_f = res_force.json()
+                    while st_f["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st_f = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertGreater(mock_popen.call_count, prev_calls)
+                    self.assertTrue(client.get(f"/api/benchmarks/libero/default/previews/{t1}?camera=scene").content.startswith(b"\xff\xd8\xff\xe0RENDERED_"))
+
+                    # 6) CALVIN command uses evoab.envs.calvin.preview and benchmark-root=/app/calvin.
+                    calvin_cmd = fresh_mgr._build_container_command(calvin_rt, ["open_drawer"], calvin_root / "scene_previews")
+                    self.assertIn("evoab.envs.calvin.preview", calvin_cmd)
+                    self.assertIn("/app/calvin", calvin_cmd)
+
+                    # 7) Partial cache (scene.jpg without wrist.jpg/meta.json) is treated as uncached in both status and /tasks, and re-rendered on normal ensure.
+                    t3_dir = rt_root / "scene_previews" / scene_previews.task_preview_key(t3)
+                    t3_dir.mkdir(parents=True, exist_ok=True)
+                    (t3_dir / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0PARTIAL_ONLY")
+                    self.assertEqual(client.get("/api/benchmarks/libero/default/previews/status").json()["cached"], 2)
+                    partial_rows = {r["task"]: r for r in client.get("/api/benchmarks/libero/default/tasks").json()}
+                    self.assertNotIn("preview_url", partial_rows[t3])
+                    res_partial = client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": [t3]})
+                    self.assertEqual(res_partial.status_code, 200)
+                    deadline = time.time() + 5.0
+                    st_p = res_partial.json()
+                    while st_p["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st_p = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertFalse(st_p["running"])
+                    self.assertEqual(st_p["cached"], 3)
+                    self.assertTrue(client.get(f"/api/benchmarks/libero/default/previews/{t3}?camera=wrist").status_code == 200)
+
+                    # 8) Worker mkdir failure clears running=False, records error, and allows subsequent retry.
+                    err_mgr = scene_previews.ScenePreviewManager()
+                    err_rt_root = tmp_path / "runtime-mkdir-fail"
+                    err_rt_root.mkdir()
+                    err_rt = benchmarks.PreparedRuntime(
+                        integration="libero",
+                        profile="alt",
+                        root=err_rt_root,
+                        prepared_at=1796000000.0,
+                        package_version="0.1.0",
+                        tasks={t1: libero_rt.tasks[t1]},
+                        validation={},
+                        python=libero_rt.python,
+                        recipe_digest="abc",
+                        native_root=libero_rt.native_root,
+                        container=libero_rt.container,
+                    )
+                    orig_mkdir = Path.mkdir
+                    def _fail_preview_mkdir(self_p, *a, **kw):
+                        if self_p.name == "scene_previews":
+                            raise PermissionError("read-only preview dir")
+                        return orig_mkdir(self_p, *a, **kw)
+                    with patch.object(Path, "mkdir", autospec=True, side_effect=_fail_preview_mkdir):
+                        st_err = err_mgr.ensure(err_rt, [t1])
+                        deadline = time.time() + 5.0
+                        while st_err["running"] and time.time() < deadline:
+                            time.sleep(0.05)
+                            st_err = err_mgr.status(err_rt)
+                    self.assertFalse(st_err["running"])
+                    self.assertIn("read-only", st_err["error"] or "")
+                    # Once filesystem error is gone, retry succeeds cleanly.
+                    st_retry = err_mgr.ensure(err_rt, [t1])
+                    deadline = time.time() + 5.0
+                    while st_retry["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st_retry = err_mgr.status(err_rt)
+                    self.assertFalse(st_retry["running"])
+                    self.assertIsNone(st_retry["error"])
+                    self.assertEqual(st_retry["cached"], 1)
+
+                    # 8b) Watchdog timeout kills hung container by name, clears running=False, and reports timeout error.
+                    import threading as _threading
+                    from evoab.envs.docker import container as _docker_container
+
+                    hung_mgr = scene_previews.ScenePreviewManager()
+                    hung_root = tmp_path / "runtime-hung"
+                    hung_root.mkdir()
+                    hung_rt = benchmarks.PreparedRuntime(
+                        integration="libero",
+                        profile="hung",
+                        root=hung_root,
+                        prepared_at=1796000000.0,
+                        package_version="0.1.0",
+                        tasks={t1: libero_rt.tasks[t1]},
+                        validation={},
+                        python=libero_rt.python,
+                        recipe_digest="abc",
+                        native_root=libero_rt.native_root,
+                        container=libero_rt.container,
+                    )
+                    removed_names: list[str] = []
+
+                    class _HungProc:
+                        def __init__(self, cmd, **_kwargs):
+                            self.cmd = cmd
+                            self._killed = _threading.Event()
+                            self.stdout = self._iter_lines()
+
+                        def _iter_lines(self):
+                            self._killed.wait(timeout=5.0)
+                            if False:
+                                yield ""
+
+                        def kill(self):
+                            self._killed.set()
+
+                        def wait(self):
+                            self._killed.wait(timeout=5.0)
+                            return -9
+
+                    with (
+                        patch.object(hung_mgr, "_batch_timeout_s", return_value=0.05),
+                        patch.object(_docker_container, "remove", side_effect=lambda n: removed_names.append(n)),
+                        patch("subprocess.Popen", side_effect=_HungProc),
+                    ):
+                        st_h = hung_mgr.ensure(hung_rt, [t1])
+                        deadline = time.time() + 5.0
+                        while st_h["running"] and time.time() < deadline:
+                            time.sleep(0.05)
+                            st_h = hung_mgr.status(hung_rt)
+                    self.assertFalse(st_h["running"])
+                    self.assertIn("timed out", st_h["error"] or "")
+                    self.assertEqual(len(removed_names), 1)
+                    self.assertTrue(removed_names[0].startswith("evoab-preview-libero-"))
+
+                    # 9) External symlink for scene_previews is strictly refused.
+                    ext_dir = tmp_path / "outside_previews"
+                    ext_dir.mkdir()
+                    ext_task = ext_dir / scene_previews.task_preview_key("open_drawer")
+                    ext_task.mkdir()
+                    (ext_task / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0OUTSIDE")
+                    (calvin_root / "scene_previews").symlink_to(ext_dir)
+                    self.assertEqual(client.get("/api/benchmarks/calvin/default/previews/open_drawer").status_code, 404)
+                    self.assertFalse(client.get("/api/benchmarks/calvin/default/previews/status").json()["supported"])
+
 
 if __name__ == "__main__":
     unittest.main()
