@@ -53,8 +53,6 @@ function toast(message, error = false) {
 const ICONS = {
   sidebar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>',
   plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
-  sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
-  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
   cube: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 7l9 5 9-5-9-5z"/><path d="M3 17l9 5 9-5M3 12l9 5 9-5"/></svg>',
   map: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-6 6-3-3-4 4"/></svg>',
   sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="var(--bg)"/><circle cx="15" cy="12" r="2" fill="var(--bg)"/><circle cx="11" cy="18" r="2" fill="var(--bg)"/></svg>',
@@ -253,7 +251,6 @@ async function openFileModal(run, relPath) {
 // ── Application State ───────────────────────────────────────────────────────
 
 const S = {
-  theme: localStorage.getItem("evoab_theme") || "light",
   sidebarCollapsed: false,
   sidebarQuery: "",
   config: null,
@@ -487,11 +484,6 @@ function renderSidebar() {
     }
     put(list, ...nodes);
   }
-
-  document.documentElement.dataset.theme = S.theme;
-  $("themeLabel").textContent = S.theme === "dark" ? "深色外观" : "浅色外观";
-  const ti = $("btnTheme").querySelector(".btn-ico");
-  if (ti) ti.innerHTML = S.theme === "dark" ? ICONS.moon : ICONS.sun;
 
   const readyCount = launchableTargets().length;
   $("sidebarMeta").textContent = `${readyCount} 个评测集就绪 · ${S.runs.length} 次运行`;
@@ -1557,12 +1549,6 @@ function bindShellEvents() {
   $("btnNewRun").onclick = () => { location.hash = "#new"; };
   $("sidebarSearch").oninput = (e) => { S.sidebarQuery = e.target.value; renderSidebar(); };
 
-  $("btnTheme").onclick = () => {
-    S.theme = S.theme === "dark" ? "light" : "dark";
-    localStorage.setItem("evoab_theme", S.theme);
-    renderSidebar();
-  };
-
   $("btnToggleDetails").onclick = () => { Stage.detailsOpen = !Stage.detailsOpen; StageUI.renderInspector(); };
   $("btnFilterKey").onclick = () => { Stage.filterKey = !Stage.filterKey; StageUI.renderInspector(); };
   $("btnToLatest").onclick = () => {
@@ -1593,7 +1579,6 @@ window.App = { refreshRuns, prefillFromRun };
 
 window.addEventListener("DOMContentLoaded", async () => {
   bindShellEvents();
-  document.documentElement.dataset.theme = S.theme;
   try {
     await loadWorkspace();
   } catch (err) {

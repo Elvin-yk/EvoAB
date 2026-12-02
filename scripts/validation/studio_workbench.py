@@ -592,10 +592,13 @@ class StudioWorkbenchTests(unittest.TestCase):
             with TestClient(app) as client:
                 home = client.get("/")
                 self.assertEqual(home.status_code, 200)
+                self.assertNotIn("btnTheme", home.text)
                 for asset in ("studio.css", "steps.js", "stage.js", "app.js"):
                     self.assertIn(f"/static/{asset}?v=", home.text)
                     res = client.get(f"/static/{asset}")
                     self.assertEqual(res.status_code, 200, asset)
+                    if asset == "studio.css":
+                        self.assertNotIn('[data-theme="dark"]', res.text)
                 self.assertEqual(client.get("/static/layout.css").status_code, 200)
 
 

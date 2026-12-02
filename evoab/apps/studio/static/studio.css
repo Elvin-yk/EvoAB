@@ -39,42 +39,6 @@
   --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
 }
 
-[data-theme="dark"] {
-  --bg: #17181b;
-  --sidebar: #131417;
-  --inspector: #1b1c20;
-  --card: #212328;
-  --card-soft: #23252a;
-  --chip: #292b31;
-  --chip-hover: #32353c;
-  --selected: #2c2e35;
-  --hover: #25272d;
-  --paper: #23221f;
-
-  --text: #ededef;
-  --muted: #a6aab3;
-  --subtle: #7f848e;
-
-  --line: rgba(255, 255, 255, 0.09);
-  --line-strong: rgba(255, 255, 255, 0.17);
-  --rail: rgba(255, 255, 255, 0.12);
-
-  --accent: #eb6d3f;
-  --accent-strong: #ff9a73;
-  --accent-bg: rgba(235, 109, 63, 0.15);
-
-  --green: #48b873;
-  --green-bg: rgba(72, 184, 115, 0.14);
-  --amber: #e2a246;
-  --amber-bg: rgba(226, 162, 70, 0.15);
-  --red: #eb675b;
-  --red-bg: rgba(235, 103, 91, 0.15);
-
-  --code-bg: #16171a;
-  --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.25);
-  --shadow-pop: 0 16px 38px rgba(0, 0, 0, 0.48);
-}
-
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 
@@ -210,11 +174,6 @@ a { color: inherit; text-decoration: none; }
 .sb-nav-link.active { background: var(--selected); color: var(--text); }
 .sb-nav-link .nav-ico svg { width: 14px; height: 14px; }
 
-.sb-foot-btn {
-  display: flex; align-items: center; gap: 8px;
-  padding: 6px 8px; border-radius: 8px; font-size: 12.5px; color: var(--muted);
-}
-.sb-foot-btn:hover { background: var(--hover); color: var(--text); }
 .sb-meta {
   font-size: 11px; color: var(--subtle); padding: 2px 8px 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
