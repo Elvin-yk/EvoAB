@@ -24,7 +24,7 @@ class Deployment:
         self.process = None
         self.info = None
         self.url = None
-        self.record = dict(run_id=run_id, state='preparing', owned=True)
+        self.record = dict(run_id=run_id, state='preparing', owned=True, started_at=time.time())
         self.container = None
 
     def save(self):
@@ -52,7 +52,7 @@ class Deployment:
             require_free_port(plan.url)
             self.record.update(runtime=runtime.name, recipe_digest=runtime.recipe_digest,
                                runtime_manifest=str(runtime.root / 'runtime.json'), url=plan.url,
-                               expected=plan.expected, state='starting')
+                               expected=plan.expected, state='starting', container_started_at=time.time())
             self.save()
             environment = {**plan.environment, **gpu_environment(self.args.deploy_gpu),
                            'PYTHONPATH': '', 'PYTHONNOUSERSITE': '1'}
@@ -63,11 +63,11 @@ class Deployment:
                 raise TimeoutError('Runtime validation exhausted the startup budget')
             self.process.start()
             self.info = self.process.wait_ready(plan.url, plan.expected, remaining)
-            self.record.update(state='ready', pid=self.process.process.pid, identity=self.info)
+            self.record.update(state='ready', ready_at=time.time(), pid=self.process.process.pid, identity=self.info)
             self.save()
             return self
         except BaseException as error:
-            self.record.update(state='failed', error=str(error), error_type=type(error).__name__)
+            self.record.update(state='failed', failed_at=time.time(), error=str(error), error_type=type(error).__name__)
             try:
                 self.close()
             finally:

@@ -33,8 +33,11 @@ from evoab.agent.act.action.actions import REPRESENTATIONS, JointRow, Limits, Ou
 from evoab.envs.protocol.contracts import (
     ArmCommand, CaptureRequest, JointCommand, JointTarget, PoseCommand, Pose, StepRequest,
 )
+from evoab.records.artifacts.run import write_json_atomic
 from evoab.records.artifacts.usage import add_usage, direct_attempt, empty_usage
 from evoab.records.telemetry.logging import get_logger
+
+_LIVE_EXEC_FLUSH_INTERVAL_S = 0.35
 
 logger = get_logger("direct")
 
@@ -100,12 +103,26 @@ class DirectPolicy:
         self.cameras = [camera.name for camera in self.description.cameras]
         self.root = Path(output_dir) / "direct"
         (self.root / "requests").mkdir(parents=True, exist_ok=True)
+        self.live_path = self.root / "live_state.json"
         self.frames: list[dict] = []
         self.chunk_calls = 0  # chunks executed as agent tool calls
         self.cancelled = threading.Event()
         # Monotonic time after which no new inference starts (set by the caller's episode budget).
         self.deadline: float | None = None
         self.usage = empty_usage()
+        self._live_state: dict | None = None
+        self._last_live_flush = 0.0
+
+    def _write_live_state(self, state: dict | None) -> None:
+        self._live_state = state
+        try:
+            if state is None:
+                self.live_path.unlink(missing_ok=True)
+            else:
+                write_json_atomic(self.live_path, state)
+                self._last_live_flush = time.monotonic()
+        except (OSError, TypeError, ValueError):
+            pass
 
     # -- observation ----------------------------------------------------------
 
@@ -243,33 +260,37 @@ class DirectPolicy:
         (self.root / "prompt.md").write_text(system + "\n", encoding="utf-8")
         self._write_policy(blocks, tools, started)
         index = 0
-        while not self.cancelled.is_set():
-            current = self.frames[-1]
-            if self.episode.state.ended or current["step"] >= self.description.max_episode_steps:
-                result.stop_reason = "episode_ended"
-                break
-            if self.config.max_calls and index >= self.config.max_calls:
-                result.stop_reason = "call_limit"
-                break
-            if self.deadline is not None and time.monotonic() >= self.deadline:
-                result.stop_reason = "timeout"
-                break
-            index += 1
-            record = self._inference(index, system, tools)
-            _jsonl(self.root / "calls.jsonl", record)
-            logger.info("Inference %d: %.1fs, %d attempt(s), %d step(s)%s; %s", index, record["api_latency_s"],
-                        record["output_attempts"], record["horizon"], " [safe hold]" if record["safe_hold"] else "",
-                        record["note"][:160])
-            result.calls = index
-            if record["error"]:
-                result.stop_reason = record["failure_kind"]
-                result.error = record["error"]
-                break
-            if record.get("execution_error"):
-                result.stop_reason, result.error = "execution_error", record["execution_error"]
-                break
-        else:
-            result.stop_reason = "cancelled"
+        try:
+            while not self.cancelled.is_set():
+                current = self.frames[-1]
+                if self.episode.state.ended or current["step"] >= self.description.max_episode_steps:
+                    result.stop_reason = "episode_ended"
+                    break
+                if self.config.max_calls and index >= self.config.max_calls:
+                    result.stop_reason = "call_limit"
+                    break
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    result.stop_reason = "timeout"
+                    break
+                index += 1
+                record = self._inference(index, system, tools)
+                _jsonl(self.root / "calls.jsonl", record)
+                self._write_live_state(None)
+                logger.info("Inference %d: %.1fs, %d attempt(s), %d step(s)%s; %s", index, record["api_latency_s"],
+                            record["output_attempts"], record["horizon"], " [safe hold]" if record["safe_hold"] else "",
+                            record["note"][:160])
+                result.calls = index
+                if record["error"]:
+                    result.stop_reason = record["failure_kind"]
+                    result.error = record["error"]
+                    break
+                if record.get("execution_error"):
+                    result.stop_reason, result.error = "execution_error", record["execution_error"]
+                    break
+            else:
+                result.stop_reason = "cancelled"
+        finally:
+            self._write_live_state(None)
         # Steps this run executed; a delegated run starts mid-episode.
         result.steps = self.frames[-1]["step"] - start_step
         result.usage = dict(self.usage)
@@ -278,14 +299,33 @@ class DirectPolicy:
 
     def _inference(self, index: int, system: str, tools: list[dict]) -> dict:
         build_started = time.perf_counter()
+        inference_started = time.time()
         history = self._history()
         current = history[-1]
+        observed_steps = [f["step"] for f in history]
         messages, stored = self._messages(system, history)
         request_build_s = time.perf_counter() - build_started
         request_path = self.root / "requests" / f"call_{index:04d}.json"
         attempts, arguments, targets, error = [], None, None, None
         measured = self._measured_targets(current["proprio"])
-        for attempt in range(1 + self.config.repair_attempts):
+        max_attempts = 1 + self.config.repair_attempts
+        model_name = getattr(self.model, "model", None)
+        for attempt in range(max_attempts):
+            now = time.time()
+            self._write_live_state({
+                "index": index,
+                "phase": "thinking" if attempt == 0 else "retrying",
+                "start_step": current["step"],
+                "observed_steps": observed_steps,
+                "attempt": attempt + 1,
+                "max_attempts": max_attempts,
+                "started_at": inference_started,
+                "attempt_started_at": now,
+                "model": model_name,
+                "tool": self.representation.tool,
+                "last_error": error,
+                "updated_at": now,
+            })
             with direct_attempt(index, attempt + 1):
                 completion = self.model.complete(messages, tools=tools, tool_choice="required")
             add_usage(self.usage, completion.usage, requests=1)
@@ -315,7 +355,7 @@ class DirectPolicy:
         targets = targets or []
         target_rows, clamped = self._rows(targets)
         record = {
-            "index": index, "start_step": current["step"], "observed_steps": [f["step"] for f in history],
+            "index": index, "start_step": current["step"], "observed_steps": observed_steps,
             "requested_at": attempts[0]["started_at"], "request_build_s": round(request_build_s, 4),
             "api_latency_s": round(sum(a["latency_s"] for a in attempts), 3), "attempts": attempts,
             "output_attempts": len(attempts), "error": error, "failure_kind": attempts[-1].get("failure_kind"), "safe_hold": False,
@@ -324,6 +364,24 @@ class DirectPolicy:
             "targets": target_rows, "clamped": clamped,
             "safety_clamped": any(clamped), "executed": [],
         }
+        if targets:
+            now = time.time()
+            self._write_live_state({
+                "index": index,
+                "phase": "executing",
+                "start_step": current["step"],
+                "observed_steps": observed_steps,
+                "started_at": inference_started,
+                "api_latency_s": record["api_latency_s"],
+                "execution_started_at": now,
+                "model": model_name,
+                "tool": record["tool"],
+                "note": record["note"],
+                "horizon": len(targets),
+                "executed_steps": 0,
+                "current_step": current["step"],
+                "updated_at": now,
+            })
         self._execute(targets, record)
         return record
 
@@ -354,6 +412,17 @@ class DirectPolicy:
                 break
             record["executed"].append({"row": row, "step": frame["step"], "at": frame["captured_at"],
                                        "measured": frame["proprio"]})
+            if (
+                self._live_state is not None
+                and self._live_state.get("phase") == "executing"
+                and (time.monotonic() - self._last_live_flush >= _LIVE_EXEC_FLUSH_INTERVAL_S or row + 1 == len(targets))
+            ):
+                self._write_live_state({
+                    **self._live_state,
+                    "executed_steps": len(record["executed"]),
+                    "current_step": frame["step"],
+                    "updated_at": time.time(),
+                })
         record["horizon"] = len(record["executed"])
         elapsed = time.perf_counter() - execution_started if targets else 0.0
         record["execution_s"] = round(elapsed, 3)

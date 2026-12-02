@@ -17,7 +17,66 @@ from nanobot.utils.helpers import build_image_content_blocks
 
 from evoab.runtime import ToolExecutor
 from evoab.runtime.correlation import call_context
+from evoab.records.artifacts.run import write_json_atomic
 from evoab.records.artifacts.usage import interval_duration
+
+#: Cap live streamed reasoning/content persisted per active iteration to keep atomic snapshots compact.
+_LIVE_TEXT_LIMIT = 16_000
+_LIVE_TEXT_HEAD = 2_000
+_LIVE_FLUSH_INTERVAL_S = 0.35
+
+
+def _bound_live_text(text: str, limit: int = _LIVE_TEXT_LIMIT) -> str:
+    """Keep the opening and active tail when live streamed text grows past ``limit``."""
+    if len(text) <= limit:
+        return text
+    tail_len = max(0, limit - _LIVE_TEXT_HEAD - 16)
+    return f"{text[:_LIVE_TEXT_HEAD]}\n…\n{text[-tail_len:]}"
+
+
+def _json_safe(value: Any) -> Any:
+    """Coerce arbitrary tool arguments into JSON-serializable primitives for live snapshots."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+def _preview_tool_result(result: Any, limit: int = 240) -> str | None:
+    if result is None:
+        return None
+    text = getattr(result, "content", result)
+    if not isinstance(text, str):
+        try:
+            text = json.dumps(text, ensure_ascii=False, default=str)
+        except TypeError:
+            text = str(text)
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return None
+    return cleaned if len(cleaned) <= limit else cleaned[:limit - 1] + "…"
+
+
+def _summarize_input_messages(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compact summary of new messages fed into the current iteration."""
+    roles: dict[str, int] = {}
+    images = 0
+    tool_results = 0
+    for msg in messages:
+        role = str(msg.get("role") or "unknown")
+        roles[role] = roles.get(role, 0) + 1
+        if role == "tool":
+            tool_results += 1
+        content = msg.get("content")
+        if isinstance(content, list):
+            images += sum(
+                1 for part in content
+                if isinstance(part, dict) and part.get("type") in ("image_url", "image")
+            )
+    return {"messages": len(messages), "roles": roles, "images": images, "tool_results": tool_results}
 
 
 class ImageInbox:
@@ -101,30 +160,128 @@ def _scrub(content: Any) -> Any:
 
 
 class RecordingHook(AgentHook):
-    """Append one record per model round (including LLM vs tool timing) to ``rounds.jsonl``."""
+    """Append one record per model round to ``rounds.jsonl`` and mirror active progress to ``live_state.json``."""
 
-    def __init__(self, root: Path, *, role: str = "main", role_run: str | None = None):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        role: str = "main",
+        role_run: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ):
         super().__init__()
         self.root = root
         self.role = role
         self.role_run = role_run or ""
+        self.model = model
+        self.reasoning_effort = reasoning_effort
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "rounds.jsonl"
+        self.live_path = root / "live_state.json"
         self.started = 0.0
         self.seen = 0
         self._iter_clock = 0.0
         self._model_clock: float | None = None
         self._tools_clock: float | None = None
         self._lock = threading.Lock()
+        self._live_write_lock = threading.Lock()
         self._call_id: ContextVar[str | None] = ContextVar("agent_tool_call_id", default=None)
         self._tool_timings: dict[str, dict[str, Any]] = {}
         self._queued_exec: dict[str, float] = {}
         self._round_queue_wait_s = 0.0
         self._model_intervals: list[tuple[float, float]] = []
+        # Active iteration live-progress state mirrored atomically to live_state.json.
+        self._iteration: int | None = None
+        self._phase: str = "idle"
+        self._model_started_at: float | None = None
+        self._tools_started_at: float | None = None
+        self._input_summary: dict[str, Any] = {}
+        self._stream_reasoning: str = ""
+        self._stream_reasoning_chars: int = 0
+        self._stream_content: str = ""
+        self._stream_content_chars: int = 0
+        self._live_tools: list[dict[str, Any]] = []
+        self._retry: dict[str, Any] | None = None
+        self._compacting: bool = False
+        self._last_live_flush: float = 0.0
+
+    def wants_streaming(self) -> bool:
+        return True
 
     @property
     def call_id(self) -> str | None:
         return self._call_id.get()
+
+    @staticmethod
+    def accepts_runner_event(event_type: type) -> bool:
+        return event_type.__name__ in ("RetryStatusEvent", "ContextCompactionEvent")
+
+    async def observe_runner_event(self, event: Any) -> None:
+        """Surface provider retry waits and context compaction in live_state.json."""
+        kind = type(event).__name__
+        if kind == "RetryStatusEvent":
+            state = getattr(event, "state", None)
+            with self._lock:
+                if state == "waiting":
+                    self._retry = {
+                        "state": "waiting",
+                        "attempt": getattr(event, "attempt", None),
+                        "max_attempts": getattr(event, "max_attempts", None),
+                        "error_kind": getattr(event, "error_kind", None),
+                        "next_retry_at": getattr(event, "next_retry_at", None),
+                    }
+                else:
+                    self._retry = None
+            self._flush_live_state(force=True)
+        elif kind == "ContextCompactionEvent":
+            phase = getattr(event, "phase", None)
+            with self._lock:
+                self._compacting = phase == "started"
+            self._flush_live_state(force=True)
+
+    def _build_live_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            phase = "compacting" if self._compacting else self._phase
+            return {
+                "iteration": self._iteration,
+                "phase": phase,
+                "model": self.model,
+                "reasoning_effort": self.reasoning_effort,
+                "started_at": self.started or None,
+                "model_started_at": self._model_started_at,
+                "tools_started_at": self._tools_started_at,
+                "updated_at": time.time(),
+                "input_summary": dict(self._input_summary),
+                "streaming_reasoning": self._stream_reasoning,
+                "streaming_reasoning_chars": self._stream_reasoning_chars,
+                "streaming_content": self._stream_content,
+                "streaming_content_chars": self._stream_content_chars,
+                "tool_calls": [dict(tc) for tc in self._live_tools],
+                "retry": dict(self._retry) if self._retry is not None else None,
+            }
+
+    def _flush_live_state(self, *, force: bool = False) -> None:
+        if not force and (time.monotonic() - self._last_live_flush) < _LIVE_FLUSH_INTERVAL_S:
+            return
+        with self._live_write_lock:
+            if not force and (time.monotonic() - self._last_live_flush) < _LIVE_FLUSH_INTERVAL_S:
+                return
+            payload = self._build_live_snapshot()
+            try:
+                write_json_atomic(self.live_path, payload)
+                self._last_live_flush = time.monotonic()
+            except (OSError, TypeError, ValueError):
+                pass
+
+    def clear_live_state(self) -> None:
+        """Remove ``live_state.json`` once the agent loop terminates."""
+        with self._live_write_lock:
+            try:
+                self.live_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def observe_model_attempt(self, start: float, duration: float) -> None:
         with self._lock:
@@ -149,8 +306,50 @@ class RecordingHook(AgentHook):
                 self._round_queue_wait_s += max(0.0, float(ts) - self._queued_exec.pop(eid))
 
     async def before_execute_tool(self, context, tool_call, tool, params) -> None:
+        del context, tool
         # nanobot invokes this in the task which executes this validated call.
         self._call_id.set(tool_call.id)
+        now = time.time()
+        with self._lock:
+            for item in self._live_tools:
+                if item["id"] == tool_call.id:
+                    item["status"] = "running"
+                    item["started_at"] = now
+                    if isinstance(params, dict) and params and not item.get("arguments"):
+                        item["arguments"] = _json_safe(params)
+                    break
+        self._flush_live_state(force=True)
+
+    async def after_execute_tool(self, context, tool_call, tool, params, result) -> None:
+        del context, tool, params
+        now = time.time()
+        is_error = bool(getattr(result, "is_error", False))
+        preview = _preview_tool_result(result)
+        with self._lock:
+            for item in self._live_tools:
+                if item["id"] == tool_call.id:
+                    item["status"] = "failed" if is_error else "completed"
+                    item["finished_at"] = now
+                    if item.get("started_at") is not None:
+                        item["duration_s"] = round(max(0.0, now - item["started_at"]), 4)
+                    if preview:
+                        item["result_preview"] = preview
+                    break
+        self._flush_live_state(force=True)
+
+    async def on_execute_tool_error(self, context, tool_call, tool, params, error) -> None:
+        del context, tool, params
+        now = time.time()
+        with self._lock:
+            for item in self._live_tools:
+                if item["id"] == tool_call.id:
+                    item["status"] = "failed"
+                    item["finished_at"] = now
+                    if item.get("started_at") is not None:
+                        item["duration_s"] = round(max(0.0, now - item["started_at"]), 4)
+                    item["error"] = str(error)[:300]
+                    break
+        self._flush_live_state(force=True)
 
     def record_tool_timing(self, *, started_at: float, finished_at: float,
                            duration_s: float, background_job: str | None = None) -> None:
@@ -164,23 +363,106 @@ class RecordingHook(AgentHook):
             })
 
     async def before_iteration(self, context) -> None:
-        del context
         self.started = time.time()
         self._iter_clock = time.perf_counter()
         self._model_clock = None
         self._tools_clock = None
+        new_messages = context.messages[self.seen:] if getattr(context, "messages", None) else []
         with self._lock:
             self._tool_timings = {}
             self._round_queue_wait_s = 0.0
             self._model_intervals.clear()
+            self._iteration = context.iteration
+            self._phase = "preparing"
+            self._model_started_at = None
+            self._tools_started_at = None
+            self._input_summary = _summarize_input_messages(new_messages)
+            self._stream_reasoning = ""
+            self._stream_reasoning_chars = 0
+            self._stream_content = ""
+            self._stream_content_chars = 0
+            self._live_tools = []
+            self._retry = None
+            self._compacting = False
+        self._flush_live_state(force=True)
 
     async def before_model_request(self) -> None:
+        now = time.time()
         if self._model_clock is None:
             self._model_clock = time.perf_counter()
+        with self._lock:
+            if self._model_started_at is None:
+                self._model_started_at = now
+            else:
+                # A second model request inside the same iteration (e.g. stream recovery or
+                # malformed-tool retry) starts a fresh response stream.
+                self._stream_reasoning = ""
+                self._stream_reasoning_chars = 0
+                self._stream_content = ""
+                self._stream_content_chars = 0
+            self._phase = "thinking"
+            self._retry = None
+        self._flush_live_state(force=True)
+
+    async def emit_reasoning(self, reasoning_content: str | None) -> None:
+        if not reasoning_content:
+            return
+        with self._lock:
+            self._stream_reasoning_chars += len(reasoning_content)
+            self._stream_reasoning = _bound_live_text(self._stream_reasoning + reasoning_content)
+            if self._phase in ("preparing", "thinking"):
+                self._phase = "streaming_reasoning"
+        self._flush_live_state(force=False)
+
+    async def emit_reasoning_end(self) -> None:
+        self._flush_live_state(force=True)
+
+    async def on_stream(self, context, delta: str) -> None:
+        del context
+        if not delta:
+            return
+        with self._lock:
+            self._stream_content_chars += len(delta)
+            self._stream_content = _bound_live_text(self._stream_content + delta)
+            self._phase = "streaming"
+        self._flush_live_state(force=False)
+
+    async def on_stream_end(self, context, *, resuming: bool) -> None:
+        del context, resuming
+        self._flush_live_state(force=True)
 
     async def before_execute_tools(self, context) -> None:
-        del context
         self._tools_clock = time.perf_counter()
+        now = time.time()
+        response = getattr(context, "response", None)
+        final_reasoning = getattr(response, "reasoning_content", None) or ""
+        final_content = getattr(response, "content", None) or ""
+        planned = [
+            {
+                "id": c.id,
+                "name": c.name,
+                "arguments": _json_safe(c.arguments),
+                "status": "pending",
+                "started_at": None,
+                "finished_at": None,
+                "duration_s": None,
+                "result_preview": None,
+                "error": None,
+            }
+            for c in (getattr(context, "tool_calls", None) or ())
+        ]
+        with self._lock:
+            self._tools_started_at = now
+            self._phase = "executing_tools"
+            self._retry = None
+            if final_reasoning and len(final_reasoning) >= self._stream_reasoning_chars:
+                self._stream_reasoning_chars = len(final_reasoning)
+                self._stream_reasoning = _bound_live_text(final_reasoning)
+            if final_content and len(final_content) >= self._stream_content_chars:
+                self._stream_content_chars = len(final_content)
+                self._stream_content = _bound_live_text(final_content)
+            self._live_tools = planned
+        self._flush_live_state(force=True)
 
     async def after_iteration(self, context) -> None:
         finished_at = time.time()
@@ -229,3 +511,18 @@ class RecordingHook(AgentHook):
         }
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        with self._lock:
+            self._phase = "between_rounds"
+        with self._live_write_lock:
+            try:
+                write_json_atomic(self.live_path, {
+                    "iteration": context.iteration,
+                    "phase": "between_rounds",
+                    "model": self.model,
+                    "reasoning_effort": self.reasoning_effort,
+                    "completed_iteration": context.iteration,
+                    "updated_at": finished_at,
+                })
+                self._last_live_flush = time.monotonic()
+            except (OSError, TypeError, ValueError):
+                pass

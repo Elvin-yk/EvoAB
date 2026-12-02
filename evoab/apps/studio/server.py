@@ -329,7 +329,7 @@ def create_app(runs_root: Path) -> FastAPI:
                 raise HTTPException(400, "unsupported preview size")
             return Response(preview_image(str(path), path.stat().st_mtime_ns, width),
                             media_type="image/jpeg", headers=headers)
-        if path.suffix in (".md", ".json"):
+        if path.suffix in (".md", ".json", ".log"):
             headers["Cache-Control"] = "no-cache"
             return FileResponse(path, media_type="text/plain; charset=utf-8", headers=headers)
         return FileResponse(path, headers=headers)

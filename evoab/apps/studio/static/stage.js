@@ -13,11 +13,14 @@
     speed: 1,
     playTimer: null,
     pollTimer: null,
+    startPollTimer: null,
+    tickTimer: null,
     arm: null,
     detailsOpen: false,
     filterKey: false,
     inspectorOpen: true,
     expanded: new Set(),
+    userToggled: new Set(),
     selectedStepId: null,
     launchLog: "",
     traceSeq: 0,
@@ -28,6 +31,38 @@
     if (Stage.pollTimer) {
       clearTimeout(Stage.pollTimer);
       Stage.pollTimer = null;
+    }
+  }
+
+  function clearStartPoll() {
+    if (Stage.startPollTimer) {
+      clearTimeout(Stage.startPollTimer);
+      Stage.startPollTimer = null;
+    }
+  }
+
+  function clearLiveTick() {
+    if (Stage.tickTimer) {
+      clearInterval(Stage.tickTimer);
+      Stage.tickTimer = null;
+    }
+  }
+
+  function syncLiveTick() {
+    if (Stage.run && isLive(Stage.run)) {
+      if (!Stage.tickTimer) {
+        Stage.tickTimer = setInterval(() => {
+          if (!Stage.run || !isLive(Stage.run)) {
+            clearLiveTick();
+            return;
+          }
+          if (document.hidden) return;
+          Steps.tickLiveTimers($("inspector"), Stage.trace);
+          Steps.tickLiveTimers($("centerBody"), Stage.trace);
+        }, 1000);
+      }
+    } else {
+      clearLiveTick();
     }
   }
 
@@ -42,6 +77,8 @@
   function closeRun() {
     stopPlayback();
     clearTracePoll();
+    clearStartPoll();
+    clearLiveTick();
     Stage.traceSeq += 1;
     Stage.traceLoadingId = null;
     Stage.run = null;
@@ -60,6 +97,7 @@
       Stage.follow = true;
       Stage.arm = null;
       Stage.expanded = new Set();
+      Stage.userToggled = new Set();
       Stage.selectedStepId = null;
       Stage.inspectorOpen = true;
       Stage.videos = null;
@@ -68,17 +106,21 @@
       const promoted = !Stage.run.id && Boolean(run.id);
       Stage.run = run;
       if (promoted) {
+        clearStartPoll();
         Stage.trace = null;
         Stage.follow = true;
       }
     }
 
+    syncLiveTick();
     renderActiveRun();
     if (run.id) {
+      clearStartPoll();
       loadTraceForRun(run);
       loadVideosForRun(run);
     } else if (run.launch_id) {
       loadLaunchLogText(run);
+      scheduleStartPoll(run);
     }
   }
 
@@ -88,7 +130,9 @@
     if (!same) return;
     const promoted = !Stage.run.id && Boolean(run.id);
     Stage.run = run;
+    syncLiveTick();
     if (promoted) {
+      clearStartPoll();
       if (location.hash !== `#${run.key}`) history.replaceState(null, "", `#${run.key}`);
       Stage.trace = null;
       Stage.follow = true;
@@ -96,6 +140,7 @@
       loadVideosForRun(run);
     } else if (!run.id && run.launch_id) {
       loadLaunchLogText(run);
+      scheduleStartPoll(run);
     } else {
       const stalePendingVerif = Stage.trace?.ending?.verification?.status === "pending"
         && run.verification && run.verification.status !== "pending";
@@ -103,8 +148,26 @@
         loadTraceForRun(run);
       }
       loadVideosForRun(run);
-      renderHeaderAndInspector();
+      renderHeaderAndInspector(true);
     }
+  }
+
+  function scheduleStartPoll(run) {
+    clearStartPoll();
+    if (!run || run.id || !run.launch_id || !isLive(run)) return;
+    Stage.startPollTimer = setTimeout(async () => {
+      Stage.startPollTimer = null;
+      if (!Stage.run || Stage.run.id || Stage.run.launch_id !== run.launch_id || !isLive(Stage.run)) return;
+      if (!document.hidden) {
+        await Promise.all([
+          loadLaunchLogText(Stage.run),
+          App.refreshRuns().catch(() => {}),
+        ]);
+      }
+      if (Stage.run && !Stage.run.id && Stage.run.launch_id === run.launch_id && isLive(Stage.run)) {
+        scheduleStartPoll(Stage.run);
+      }
+    }, 1200);
   }
 
   async function loadLaunchLogText(run) {
@@ -112,7 +175,10 @@
     try {
       const data = await api(`/api/runs/${encodeURIComponent(run.launch_id)}/log`);
       if (Stage.run?.launch_id !== run.launch_id) return;
-      Stage.launchLog = data.log || "";
+      const nextLog = data.log || "";
+      if (nextLog === Stage.launchLog && Stage.launchLog !== "") return;
+      Stage.launchLog = nextLog;
+      renderHeaderAndInspector(true);
       renderCenterStage();
     } catch { /* ignore transient log fetch error */ }
   }
@@ -144,7 +210,7 @@
           return;
         }
         loadTraceForRun(Stage.run);
-      }, 3000);
+      }, 1200);
     }
   }
 
@@ -185,16 +251,19 @@
       Stage.frameIdx = Math.max(0, frames.length - 1);
     }
 
-    renderActiveRun();
+    renderActiveRun(true);
+    if (!data.live && isLive(Stage.run)) {
+      App.refreshRuns().catch(() => {});
+    }
     scheduleTracePoll(run, Boolean(data.live));
   }
 
-  function renderActiveRun() {
-    renderHeaderAndInspector();
+  function renderActiveRun(autoFollow = false) {
+    renderHeaderAndInspector(autoFollow);
     renderCenterStage();
   }
 
-  function renderHeaderAndInspector() {
+  function renderHeaderAndInspector(autoFollow = false) {
     const run = Stage.run;
     if (!run) return;
     const head = $("centerHeader");
@@ -250,7 +319,7 @@
       }, ico("panel"), el("span", { text: "执行记录" })),
     );
 
-    renderInspector();
+    renderInspector(autoFollow);
   }
 
   // ── Center Stage (User Instruction + Dual Cameras + Telemetry + Outcome) ──
@@ -488,7 +557,9 @@
     } else {
       const emptyMsg = !run.id
         ? (run.status === "starting" ? "正在启动场景容器与环境服务，首个观测帧就绪后会自动出现…" : "此次运行未生成运行目录，请查看下方启动日志。")
-        : (tr ? "该运行没有可展示的相机图像帧。" : "正在读取场景画面与运行记录…");
+        : isLive(run)
+          ? "仿真容器启动与场景复位中，Step 0 相机画面就绪后会自动出现…"
+          : (tr ? "该运行没有可展示的相机图像帧。" : "正在读取场景画面与运行记录…");
       stageCard.append(el("div", { class: "stage-empty", text: emptyMsg }));
     }
 
@@ -606,20 +677,21 @@
 
     if (isLive(run)) {
       tone = "running";
+      const liveAct = Steps.describeLiveActivity(run, tr);
       if (run.verifying) {
-        headline = "VLM 视觉验证中：正在审阅采样画面与执行记录";
+        headline = liveAct?.headline || "VLM 视觉验证中：正在审阅采样画面与执行记录";
         verdictTag = "自动判分中";
-        lines.push("运行已结束并封存轨迹，共用 VLM 验证器正在根据你的任务指令逐批审阅多视角画面并生成判定结论。");
+        lines.push(liveAct?.detail || "运行已结束并封存轨迹，共用 VLM 验证器正在根据你的任务指令逐批审阅多视角画面并生成判定结论。");
       } else {
-        headline = run.status === "starting"
+        headline = liveAct?.headline || (run.status === "starting"
           ? "启动中：正在准备 Benchmark 场景容器与环境服务"
-          : `运行中：${tr?.kind === "direct" ? `已完成 ${tr.calls?.length || 0} 轮推理 · ${tr.totals?.steps || 0} 步` : `已进行 ${tr?.rounds?.length || 0} 轮模型调用`}`;
-        verdictTag = run.live?.steps != null ? `步数 ${run.live.steps}${run.live.max_steps ? `/${run.live.max_steps}` : ""}` : "实时同步中";
-        if (run.live?.phase) lines.push(`当前阶段：${run.live.phase}`);
-        else if (run.simulated === false) {
-          lines.push("页面每 3 秒自动同步最新画面与执行记录；「停止」仅中断本地运行进程，真机请使用硬件停止控件并确认机器人已停止运动。");
-        } else {
-          lines.push("页面每 3 秒自动同步最新画面、执行步骤与 Token 用量；可随时点右上角「停止」中断运行进程。");
+          : `运行中：${tr?.kind === "direct" ? `已完成 ${tr.calls?.length || 0} 轮推理 · ${tr.totals?.steps || 0} 步` : `已进行 ${(tr?.rounds || []).filter((r) => r.complete !== false).length} 轮模型调用`}`);
+        verdictTag = run.live?.steps != null
+          ? `步数 ${run.live.steps}${run.live.max_steps ? `/${run.live.max_steps}` : ""}`
+          : (liveAct?.short || "实时同步中");
+        if (liveAct?.detail) lines.push(liveAct.detail);
+        if (run.simulated === false) {
+          lines.push("「停止」仅中断本地运行进程，真机请使用硬件停止控件并确认机器人已停止运动。");
         }
       }
     } else if (run.status === "success") {
@@ -723,7 +795,7 @@
   }
 
   // ── Right Inspector (100% Full Height: 步骤 | 详情) ──────────────────────
-  function renderInspector() {
+  function renderInspector(autoFollow = false) {
     const insp = $("inspector");
     const run = Stage.run;
     const tr = Stage.trace;
@@ -779,13 +851,15 @@
     dBtn.classList.toggle("active", Stage.detailsOpen);
     dBtn.setAttribute("aria-expanded", String(Stage.detailsOpen));
 
+    const liveAct = isLive(run) ? Steps.describeLiveActivity(run, tr) : null;
     const stepsCount = run.environment_steps ?? (tr?.kind === "direct" ? tr.totals?.steps : null);
     const statusParts = [
       run.verifying ? "VLM 验证中" : (RUN_STATUS[run.status] || run.status),
+      liveAct?.short && !run.verifying ? liveAct.short : null,
       run.verdict_source === "vlm" ? "VLM 判定" : null,
       stepsCount != null ? `${stepsCount} 步` : null,
       run.elapsed_s != null ? fmtDuration(run.elapsed_s) : null,
-      run.started_at ? ago(run.started_at) : null,
+      !isLive(run) && run.started_at ? ago(run.started_at) : null,
     ].filter(Boolean);
     put($("inspectorStatus"),
       el("span", { class: `status-dot ${run.status}` }),
@@ -803,8 +877,10 @@
 
     const body = $("inspectorBody");
     const keepScroll = body.scrollTop;
+    const wasNearBottom = body.scrollHeight <= body.clientHeight + 24
+      || (body.scrollHeight - body.scrollTop - body.clientHeight) < 88;
     if (!run.id) {
-      put(body, el("div", { class: "s-muted", style: "text-align:center;padding:32px 12px;", text: "等待运行目录创建后加载步骤记录…" }));
+      Steps.renderStartingTimeline(body, run, Stage.launchLog, Stage);
     } else if (!tr) {
       put(body, el("div", { class: "s-muted", style: "text-align:center;padding:32px 12px;", text: "正在读取执行轨迹…" }));
     } else {
@@ -823,10 +899,14 @@
             renderCenterStage();
           }
         }
-        renderInspector();
+        renderInspector(false);
       });
     }
-    body.scrollTop = keepScroll;
+    if (autoFollow && isLive(run) && wasNearBottom) {
+      body.scrollTop = body.scrollHeight;
+    } else {
+      body.scrollTop = keepScroll;
+    }
     const toLatest = $("btnToLatest");
     if (toLatest) {
       const fromBottom = body.scrollHeight - body.scrollTop - body.clientHeight;
@@ -849,14 +929,18 @@
     const cacheWriteTok = u.cache_write_tokens || totals.cache_write_tokens || 0;
     const outputTok = u.output_tokens || totals.output_tokens || 0;
     const reasoningTok = u.reasoning_tokens || totals.reasoning_tokens || 0;
-    const requests = u.requests || (direct ? totals.calls : tr?.rounds?.length) || 0;
+    const completedAgentRounds = direct ? 0 : (tr?.rounds || []).filter((r) => r.complete !== false).length;
+    const hasLiveAgentRound = !direct && Boolean((tr?.rounds || []).some((r) => r.complete === false));
+    const requests = u.requests || (direct ? totals.calls : completedAgentRounds) || 0;
 
     // 1. 3 KPI cards
     const kpiStepsSub = direct && totals.execution_s != null
       ? `物理 ${secsShort(totals.execution_s)}`
       : (maxSteps ? `上限 ${maxSteps} 步` : "环境控制步");
     const kpiTokSub = run.usage_complete === false ? "记录不完整" : `${requests} 次调用`;
-    const kpiTimeSub = direct ? `${totals.calls || 0} 轮推理` : `${tr?.rounds?.length || 0} 轮模型`;
+    const kpiTimeSub = direct
+      ? `${totals.calls || 0} 轮推理${tr?.live_call ? ` · 进行中 #${tr.live_call.index}` : ""}`
+      : `${completedAgentRounds} 轮模型${hasLiveAgentRound ? ` · 第 ${completedAgentRounds + 1} 轮进行中` : ""}`;
 
     const kpiGrid = el("div", { class: "kpi-grid" },
       el("div", { class: "kpi-card" },

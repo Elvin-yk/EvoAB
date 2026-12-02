@@ -45,7 +45,16 @@ def collect_usage(run_dir: Path) -> dict[str, int]:
 
 def _last_change(run_dir: Path) -> float:
     latest = run_dir.stat().st_mtime
-    for name in (LLM_CALLS_FILE, "trajectory.jsonl", "monitor_frames.jsonl", "service.log", "agent/rounds.jsonl", "direct/calls.jsonl"):
+    for name in (
+        LLM_CALLS_FILE,
+        "trajectory.jsonl",
+        "monitor_frames.jsonl",
+        "service.log",
+        "agent/rounds.jsonl",
+        "agent/live_state.json",
+        "direct/calls.jsonl",
+        "direct/live_state.json",
+    ):
         try:
             latest = max(latest, (run_dir / name).stat().st_mtime)
         except OSError:

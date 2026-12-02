@@ -810,7 +810,49 @@ button.obj-chip:hover .en { color: var(--accent-strong); opacity: 0.8; }
 .tl-badge.warn { background: var(--amber-bg); color: var(--amber); }
 .tl-badge.red { background: var(--red-bg); color: var(--red); }
 .tl-badge.ok { background: var(--green-bg); color: var(--green); }
+.tl-badge.accent { background: var(--accent-bg); color: var(--accent-strong); }
 .tl-badge.step { font-family: var(--font-mono); background: var(--chip); color: var(--muted); }
+
+/* Live in-flight activity inside timeline */
+.tl-item.is-live > .tl-main {
+  background: color-mix(in srgb, var(--accent-bg) 42%, transparent);
+  border-radius: 10px; margin: -4px -7px; padding: 5px 8px;
+}
+.tl-gutter .live-spinner { width: 13px; height: 13px; border-width: 1.9px; }
+.tl-live-timer {
+  font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+  color: var(--accent-strong); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.tl-live-box {
+  margin-top: 6px; padding: 8px 10px; border-radius: 9px;
+  background: var(--card); border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+}
+.tl-live-sub {
+  font-size: 12px; line-height: 1.5; color: var(--muted); word-break: break-word;
+}
+.tl-live-retry {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 7px;
+  background: var(--amber-bg); color: var(--amber); font-size: 11.5px; font-weight: 500;
+}
+.tl-stream-pre {
+  margin: 0; padding: 7px 9px; border-radius: 7px;
+  background: var(--inspector); border: 1px solid var(--line);
+  font-family: var(--font-sans); font-size: 12px; line-height: 1.55; color: var(--text);
+  white-space: pre-wrap; word-break: break-word; max-height: 170px; overflow-y: auto;
+}
+.tp-prompt-preview {
+  margin: 0; padding: 8px 10px; border-radius: 8px;
+  background: var(--inspector); border: 1px solid var(--line);
+  font-family: var(--font-sans); font-size: 12px; line-height: 1.55; color: var(--muted);
+  white-space: pre-wrap; word-break: break-word; max-height: 128px; overflow-y: auto;
+}
+.tp-tool-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.tp-tool-chip {
+  font-family: var(--font-mono); font-size: 11px; padding: 2px 7px; border-radius: 6px;
+  background: var(--chip); color: var(--text); border: 1px solid var(--line);
+}
+.tp-tool-chip.more { color: var(--subtle); background: transparent; border-style: dashed; }
 
 .chev { display: inline-flex; transition: transform 0.14s ease; }
 .chev svg { width: 13px; height: 13px; }
