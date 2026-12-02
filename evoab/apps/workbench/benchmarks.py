@@ -425,13 +425,16 @@ def uninstall(runs_root: Path, integration: str, profile: str = "default", *, ti
 def tasks_for(integration: str, profile: str) -> list[dict[str, Any]]:
     runtime = runtime_for_launch(integration, profile)
     if runtime is not None:
+        from urllib.parse import quote
         from evoab.apps.workbench.scene_previews import read_preview_info
 
+        int_seg = quote(runtime.integration, safe="")
+        prof_seg = quote(runtime.profile, safe="")
         rows = []
         for task, entry in runtime.tasks.items():
             row = dict(entry)
             if demo_file(runtime, task):
-                row["demo_url"] = f"/api/benchmarks/{integration}/{profile}/demos/{task}"
+                row["demo_url"] = f"/api/benchmarks/{int_seg}/{prof_seg}/demos/{quote(task, safe='/')}"
             preview_info = read_preview_info(runtime, task)
             if preview_info:
                 row.update(preview_info)

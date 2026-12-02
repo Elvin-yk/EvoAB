@@ -70,10 +70,12 @@ turns amber when that build has local changes or was updated while the page was
 open. Under **新运行**, choose a deployed benchmark, scene, method (`tools`,
 `code`, `action`) and model preset with reasoning effort from the capsule
 pickers, then enter any task instruction (or click **填入默认指令** to load the
-scene's native reference task). Opening the scene picker shows a two-column
-visual browser with cached initial-frame thumbnails, tabletop object summaries,
-suite filters and a live hover preview pane (plus one-click batch thumbnail
-generation for uncached suites). Selecting a scene displays its initial camera
+scene's native reference task). Opening the scene picker on wide viewports shows a two-column visual browser
+with cached initial-frame thumbnails, tabletop object summaries, suite filters
+and a live hover preview pane (plus one-click batch thumbnail generation for
+uncached suites); on viewports `<= 820px` it keeps the scrollable thumbnail
+list while hiding the right hover pane, and selecting a scene still displays
+the full preview above the prompt composer. Selecting a scene displays its initial camera
 views (`scene` / `wrist` toggle, mini PiP and lightbox zoom) and clickable
 scene-object chips directly above the instruction composer, automatically
 rendering and caching step-0 previews inside the benchmark's container when not

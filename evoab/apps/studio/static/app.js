@@ -364,6 +364,7 @@ const S = {
   tasksCache: new Map(), // "integration/profile" -> Task[]
   methodsCache: new Map(), // integration -> Method[]
   previewStatus: new Map(), // "integration/profile" -> status payload
+  previewGen: new Map(), // "integration/profile" -> monotonic request generation
   previewRequested: new Set(), // "integration/profile::taskId" auto-triggered once
   previewPolls: new Map(), // "integration/profile" -> interval id
   inlineStageRefresh: null,
@@ -429,14 +430,25 @@ async function ensureTasks(integration, profile, { refresh = false } = {}) {
   return S.tasksCache.get(key);
 }
 
+function bumpPreviewGen(key) {
+  const next = (S.previewGen.get(key) || 0) + 1;
+  S.previewGen.set(key, next);
+  return next;
+}
+
 async function fetchPreviewStatus(integration, profile) {
   const key = `${integration}/${profile}`;
+  const reqGen = S.previewGen.get(key) || 0;
   try {
     const st = await api(`/api/benchmarks/${encodeURIComponent(integration)}/${encodeURIComponent(profile)}/previews/status`);
+    // Ignore stale GET responses superseded by a newer ensure request.
+    if ((S.previewGen.get(key) || 0) !== reqGen) {
+      return S.previewStatus.get(key) || st;
+    }
     S.previewStatus.set(key, st);
     return st;
   } catch {
-    return S.previewStatus.get(key) || null;
+    return null;
   }
 }
 
@@ -460,18 +472,31 @@ function startPreviewPolling(integration, profile) {
       return;
     }
     busy = true;
+    const tickGen = S.previewGen.get(key) || 0;
     try {
       const st = await fetchPreviewStatus(integration, profile);
+      if ((S.previewGen.get(key) || 0) !== tickGen) {
+        S.inlineStageRefresh?.();
+        S.scenePickerRefresh?.();
+        return;
+      }
       if (!st) {
-        stopPreviewPolling(key);
+        // Transient network/status error: keep polling while a render job may still be active.
         return;
       }
       const changed = st.cached !== lastCached || !st.running;
-      lastCached = st.cached;
+      let tasksOk = true;
       if (changed) {
-        await ensureTasks(integration, profile, { refresh: true }).catch(() => {});
+        try {
+          await ensureTasks(integration, profile, { refresh: true });
+          lastCached = st.cached;
+        } catch {
+          tasksOk = false;
+        }
       }
-      if (!st.running) {
+      const latestGen = S.previewGen.get(key) || 0;
+      const latestSt = S.previewStatus.get(key);
+      if (tasksOk && latestGen === tickGen && !st.running && !latestSt?.running) {
         stopPreviewPolling(key);
       }
       S.inlineStageRefresh?.();
@@ -485,23 +510,33 @@ function startPreviewPolling(integration, profile) {
 
 async function requestScenePreviews(integration, profile, body = {}) {
   const key = `${integration}/${profile}`;
+  const reqGen = bumpPreviewGen(key);
   try {
     const st = await api(`/api/benchmarks/${encodeURIComponent(integration)}/${encodeURIComponent(profile)}/previews/ensure`, {
       method: "POST",
       json: body,
     });
-    S.previewStatus.set(key, st);
+    if ((S.previewGen.get(key) || 0) === reqGen) {
+      S.previewStatus.set(key, st);
+    }
     if (st.running) {
       startPreviewPolling(integration, profile);
     } else {
-      await ensureTasks(integration, profile, { refresh: true }).catch(() => {});
+      try {
+        await ensureTasks(integration, profile, { refresh: true });
+      } catch {
+        // Retry refreshing tasks on next poll tick if the immediate refresh failed.
+        startPreviewPolling(integration, profile);
+      }
     }
     S.inlineStageRefresh?.();
     S.scenePickerRefresh?.();
     return st;
   } catch (err) {
-    const prev = S.previewStatus.get(key) || { integration, profile, supported: true };
-    S.previewStatus.set(key, { ...prev, running: false, error: err.message });
+    if ((S.previewGen.get(key) || 0) === reqGen) {
+      const prev = S.previewStatus.get(key) || { integration, profile, supported: true };
+      S.previewStatus.set(key, { ...prev, running: false, error: err.message });
+    }
     S.inlineStageRefresh?.();
     S.scenePickerRefresh?.();
     return null;
@@ -936,8 +971,8 @@ function buildInlineStageCard(activeTarget, activeTask, { onInsertObject, onUseD
     );
   }
 
-  // Auto-trigger on-demand single-scene preview rendering when uncached and supported.
-  if (activeTask && !hasScene && st?.supported !== false) {
+  // Auto-trigger on-demand single-scene preview rendering once preview status is known and supported.
+  if (activeTask && !hasScene && st && st.supported !== false && !st.error) {
     const reqKey = `${cacheKey}::${activeTask.task}`;
     if (!S.previewRequested.has(reqKey)) {
       S.previewRequested.add(reqKey);
@@ -1118,20 +1153,24 @@ async function renderNewRun({ focusPrompt = false } = {}) {
         await Promise.all([
           ensureTasks(reqIntegration, reqProfile).catch(() => []),
           ensureMethods(reqIntegration).catch(() => []),
-          fetchPreviewStatus(reqIntegration, reqProfile),
         ]);
         if (rev !== S.newRunRev || S.route.page !== "new" || S.draft.mode !== "benchmark"
             || S.draft.integration !== reqIntegration || S.draft.profile !== reqProfile) {
           return;
         }
-      } else if (!S.previewStatus.has(cacheKey)) {
-        await fetchPreviewStatus(reqIntegration, reqProfile);
-        if (rev !== S.newRunRev || S.route.page !== "new" || S.draft.mode !== "benchmark"
-            || S.draft.integration !== reqIntegration || S.draft.profile !== reqProfile) {
-          return;
-        }
       }
-      if (S.previewStatus.get(cacheKey)?.running) {
+      // Fetch preview status asynchronously without blocking editor/composer mount.
+      if (!S.previewStatus.has(cacheKey)) {
+        fetchPreviewStatus(reqIntegration, reqProfile).then((st) => {
+          if (rev !== S.newRunRev || S.route.page !== "new" || S.draft.mode !== "benchmark"
+              || S.draft.integration !== reqIntegration || S.draft.profile !== reqProfile) {
+            return;
+          }
+          if (st?.running) startPreviewPolling(reqIntegration, reqProfile);
+          S.inlineStageRefresh?.();
+          S.scenePickerRefresh?.();
+        });
+      } else if (S.previewStatus.get(cacheKey)?.running) {
         startPreviewPolling(reqIntegration, reqProfile);
       }
       tasks = S.tasksCache.get(cacheKey) || [];
@@ -1595,6 +1634,7 @@ function openScenePopover(anchor, target, activeTask) {
     const rightCol = el("div", { class: "vp-right" });
 
     const headTop = el("div", { class: "vp-head-row" });
+    const errorBar = el("div", { class: "vp-error-bar", hidden: true });
     const search = el("input", {
       class: "pop-search", type: "search",
       placeholder: "搜索场景名、原生任务或物体（如 bowl / milk / drawer）…",
@@ -1602,7 +1642,7 @@ function openScenePopover(anchor, target, activeTask) {
     });
     const chipsWrap = el("div", { class: "pop-chips vp-chips" });
     const listWrap = el("div", { class: "vp-list" });
-    leftCol.append(el("div", { class: "vp-left-head" }, headTop, search, chipsWrap), listWrap);
+    leftCol.append(el("div", { class: "vp-left-head" }, headTop, errorBar, search, chipsWrap), listWrap);
     pop.append(leftCol, rightCol);
 
     const getFiltered = () => {
@@ -1625,9 +1665,9 @@ function openScenePopover(anchor, target, activeTask) {
         );
       } else if (uncachedInView.length > 0 && st?.supported !== false) {
         const batchCount = target.integration === "calvin" ? uncachedInView.length : Math.min(uncachedInView.length, 20);
-        const btnLabel = suite !== "all"
-          ? `生成本套件缩略图 (${batchCount})`
-          : `生成缩略图 (${batchCount})`;
+        const btnLabel = st?.error
+          ? `重试生成 (${batchCount})`
+          : (suite !== "all" ? `生成本套件缩略图 (${batchCount})` : `生成缩略图 (${batchCount})`);
         actionNode = el("button", {
           class: "vp-batch-btn", type: "button",
           title: "在后台容器批量渲染当前列表未缓存的场景初始帧",
@@ -1643,6 +1683,13 @@ function openScenePopover(anchor, target, activeTask) {
         el("div", { class: "vp-head-title", text: `${target.title} · 选择场景（${all.length} 个 · 已缓存 ${cached}）` }),
         actionNode,
       );
+      if (!st?.running && st?.error && st?.supported !== false) {
+        errorBar.textContent = `缩略图生成失败：${st.error}`;
+        errorBar.title = st.error;
+        errorBar.hidden = false;
+      } else {
+        errorBar.hidden = true;
+      }
     };
 
     const renderChips = () => {
@@ -1674,6 +1721,7 @@ function openScenePopover(anchor, target, activeTask) {
       }
       const objects = Array.isArray(task.scene_objects) ? task.scene_objects : [];
       const canRenderThis = !task.preview_url && !st?.running && st?.supported !== false;
+      const errText = !st?.running && st?.error && st?.supported !== false ? st.error : null;
       let mediaBox;
       if (task.preview_url) {
         mediaBox = el("div", { class: "vp-big-img-wrap" },
@@ -1684,9 +1732,13 @@ function openScenePopover(anchor, target, activeTask) {
         mediaBox = el("div", { class: "vp-big-img-wrap vp-big-empty" },
           st?.running
             ? [el("span", { class: "live-spinner" }), el("span", { class: "vp-empty-lbl", text: "正在渲染初始画面…" })]
-            : [el("div", { class: "isc-ph-ico" }, ico("map")),
-               el("span", { class: "vp-empty-lbl", text: st?.supported === false ? "当前主机无法自动渲染" : "暂未缓存该场景画面" }),
-               st?.supported !== false ? el("span", { class: "vp-empty-sub", text: "选中后将自动渲染，或点右上角立即生成" }) : null],
+            : errText
+              ? [el("div", { class: "isc-ph-ico" }, ico("map")),
+                 el("span", { class: "vp-empty-lbl", text: "预览生成失败" }),
+                 el("span", { class: "vp-empty-sub vp-empty-err", text: errText, title: errText })]
+              : [el("div", { class: "isc-ph-ico" }, ico("map")),
+                 el("span", { class: "vp-empty-lbl", text: st?.supported === false ? "当前主机无法自动渲染" : "暂未缓存该场景画面" }),
+                 st?.supported !== false ? el("span", { class: "vp-empty-sub", text: "选中后将自动渲染，或点右上角立即生成" }) : null],
           el("span", { class: "vp-big-badge", text: [target.title, task.suite].filter(Boolean).join(" · ") }),
         );
       }
@@ -1704,7 +1756,7 @@ function openScenePopover(anchor, target, activeTask) {
           canRenderThis ? el("button", {
             class: "text-link", type: "button",
             onclick: () => requestScenePreviews(target.integration, target.profile, { tasks: [task.task] }),
-            text: "立即渲染此场景",
+            text: errText ? "重试渲染此场景" : "立即渲染此场景",
           }) : null,
         ),
         mediaBox,
@@ -1715,6 +1767,7 @@ function openScenePopover(anchor, target, activeTask) {
     };
 
     const rowNodes = new Map();
+    let lastListSig = null;
     const setHovered = (task) => {
       if (!task) return;
       const prev = rowNodes.get(hoveredTaskId);
@@ -1725,9 +1778,23 @@ function openScenePopover(anchor, target, activeTask) {
       renderPreviewPane(task);
     };
 
-    const renderList = () => {
-      rowNodes.clear();
+    const renderList = ({ force = true } = {}) => {
       const filtered = getFiltered();
+      const sig = `${suite}\0${query.trim().toLowerCase()}\0${filtered.slice(0, 120).map((t) =>
+        `${t.task}:${t.preview_url || ""}:${(t.scene_objects || []).length}`).join("|")}`;
+      if (!force && sig === lastListSig) {
+        const curHovered = filtered.find((t) => t.task === hoveredTaskId) || filtered[0] || null;
+        renderPreviewPane(curHovered);
+        return;
+      }
+      lastListSig = sig;
+
+      const activeEl = document.activeElement;
+      const focusedTaskId = (activeEl && activeEl !== search && listWrap.contains(activeEl))
+        ? (activeEl.dataset?.task || null)
+        : null;
+
+      rowNodes.clear();
       if (!filtered.length) {
         put(listWrap, el("div", { class: "sb-empty", text: "没有匹配的场景" }));
         renderPreviewPane(null);
@@ -1746,6 +1813,7 @@ function openScenePopover(anchor, target, activeTask) {
         const row = el("button", {
           class: `vp-row${isSel ? " selected" : ""}${isHov ? " hovered" : ""}`,
           type: "button",
+          "data-task": t.task,
           onmouseenter: () => setHovered(t),
           onfocus: () => setHovered(t),
           onclick: () => {
@@ -1767,13 +1835,16 @@ function openScenePopover(anchor, target, activeTask) {
         rowNodes.set(t.task, row);
         return row;
       }));
+      if (focusedTaskId && document.activeElement !== search) {
+        rowNodes.get(focusedTaskId)?.focus({ preventScroll: true });
+      }
       renderPreviewPane(hoveredObj);
     };
 
     S.scenePickerRefresh = () => {
       if (!pop.isConnected) return;
       renderHeader();
-      renderList();
+      renderList({ force: false });
     };
 
     renderHeader();

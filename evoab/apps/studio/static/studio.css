@@ -1027,13 +1027,18 @@ button.obj-chip:hover .en { color: var(--accent-strong); opacity: 0.8; }
 
 /* Proposal 2: Two-Column Visual Scene Picker Popover */
 .popover.visual-popover {
-  width: 760px; max-height: 520px; padding: 0; gap: 0;
+  width: 760px; max-height: min(520px, calc(100vh - 24px)); padding: 0; gap: 0;
   border-radius: 15px; overflow: hidden;
   display: grid; grid-template-columns: 1.18fr 0.82fr;
 }
 .vp-left {
   display: flex; flex-direction: column; border-right: 1px solid var(--line);
-  min-width: 0; min-height: 0; max-height: 520px;
+  min-width: 0; min-height: 0; max-height: min(520px, calc(100vh - 24px));
+}
+.vp-error-bar {
+  font-size: 11px; color: var(--red); background: var(--red-bg);
+  padding: 4px 8px; border-radius: 7px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .vp-left-head {
   padding: 11px 12px 8px; border-bottom: 1px solid var(--line);
@@ -1100,8 +1105,9 @@ button.obj-chip:hover .en { color: var(--accent-strong); opacity: 0.8; }
 .vp-right {
   background: var(--inspector); padding: 12px 14px;
   display: flex; flex-direction: column; gap: 9px; min-width: 0; min-height: 0;
-  overflow-y: auto;
+  max-height: min(520px, calc(100vh - 24px)); overflow-y: auto;
 }
+.vp-empty-err { color: #ffaba3; }
 .vp-right-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   font-size: 12px; font-weight: 600; color: var(--text);

@@ -96,17 +96,38 @@ def read_preview_info(runtime: PreparedRuntime, task_id: str) -> dict[str, Any]:
     return info
 
 
+def is_preview_complete(base: Path, task_id: str) -> bool:
+    """True only when ``meta.json`` (written last) and every declared camera file exist inside ``base``."""
+    task_dir = (base / task_preview_key(task_id)).resolve()
+    if not task_dir.is_relative_to(base) or not task_dir.is_dir():
+        return False
+    meta_file = (task_dir / "meta.json").resolve()
+    if not meta_file.is_relative_to(base) or not meta_file.is_file():
+        return False
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict) or meta.get("complete") is False:
+        return False
+    cameras = meta.get("cameras")
+    if isinstance(cameras, list) and cameras:
+        required = tuple(c for c in cameras if c in VALID_CAMERAS) or ("scene",)
+    else:
+        required = ("scene",)
+    for cam in required:
+        cam_file = (task_dir / f"{cam}.jpg").resolve()
+        if not cam_file.is_relative_to(base) or not cam_file.is_file():
+            return False
+    return True
+
+
 def count_cached_previews(runtime: PreparedRuntime, task_ids: list[str] | None = None) -> int:
     base = _confined_preview_root(runtime)
     if base is None or not base.is_dir():
         return 0
     targets = task_ids if task_ids is not None else list(runtime.tasks)
-    count = 0
-    for task_id in targets:
-        candidate = (base / task_preview_key(task_id) / "scene.jpg").resolve()
-        if candidate.is_relative_to(base) and candidate.is_file():
-            count += 1
-    return count
+    return sum(1 for task_id in targets if is_preview_complete(base, task_id))
 
 
 @dataclass
@@ -174,7 +195,7 @@ class ScenePreviewManager:
         base = _confined_preview_root(runtime)
         if base is None:
             return self.status(runtime)
-        todo = valid if force else [t for t in valid if not (base / task_preview_key(t) / "scene.jpg").is_file()]
+        todo = valid if force else [t for t in valid if not is_preview_complete(base, t)]
         if not todo:
             return self.status(runtime)
 
@@ -254,20 +275,11 @@ class ScenePreviewManager:
     def _worker(self, runtime: PreparedRuntime, key: tuple[str, str]) -> None:
         from evoab.envs.docker import container
 
-        out_dir = _confined_preview_root(runtime)
-        if out_dir is None:
-            with self._lock:
-                job = self._jobs.get(key)
-                if job is not None:
-                    job.error = "Scene preview directory escapes runtime root"
-                    job.pending.clear()
-                    job.in_flight.clear()
-                    job.running = False
-                    job.current = None
-                    job.updated_at = time.time()
-            return
-        out_dir.mkdir(parents=True, exist_ok=True)
         try:
+            out_dir = _confined_preview_root(runtime)
+            if out_dir is None:
+                raise RuntimeError("Scene preview directory escapes runtime root")
+            out_dir.mkdir(parents=True, exist_ok=True)
             while True:
                 with self._lock:
                     job = self._jobs[key]
@@ -284,7 +296,7 @@ class ScenePreviewManager:
                     batch: list[str] = []
                     skipped = 0
                     for task_id, task_force in raw_batch:
-                        if not task_force and (out_dir / task_preview_key(task_id) / "scene.jpg").is_file():
+                        if not task_force and is_preview_complete(out_dir, task_id):
                             skipped += 1
                         else:
                             batch.append(task_id)

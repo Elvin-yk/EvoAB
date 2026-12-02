@@ -95,6 +95,7 @@ def render_previews(
             "cameras": ["scene", "wrist"],
             "objects": list(SCENE_D_OBJECTS),
             "rendered_at": now,
+            "complete": True,
         }
         _atomic_write_bytes(task_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8"))
         rendered.append(task_id)

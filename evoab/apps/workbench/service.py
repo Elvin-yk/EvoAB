@@ -198,10 +198,10 @@ class Workbench:
         return benchmarks.suite_overview(integration, self.tasks(integration, profile))
 
     def demo(self, integration: str, profile: str, task: str) -> Path:
-        for runtime in benchmarks.prepared_runtimes():
-            if runtime.integration == integration and runtime.profile == profile:
-                if path := benchmarks.demo_file(runtime, task):
-                    return path
+        runtime = benchmarks.runtime_for_launch(integration, profile)
+        if runtime is not None:
+            if path := benchmarks.demo_file(runtime, task):
+                return path
         raise NotFound("expert preview is not installed")
 
     def scene_preview_file(self, integration: str, profile: str, task: str, camera: str = "scene") -> Path:

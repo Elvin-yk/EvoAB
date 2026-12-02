@@ -13,7 +13,8 @@
   clickable BDDL/scene object chips that insert directly into the prompt.
   Previews are rendered inside the benchmark's prepared Docker container on
   demand and cached under `<runtime_root>/scene_previews/` with symlink
-  containment and loopback operator authorization.
+  containment; `POST .../previews/ensure` enforces loopback operator
+  authorization while status and image `GET` routes remain readable without it.
 - Add run archiving and permanent deletion across Studio, the Workbench API, and
   CLI (`POST /api/runs/archive`, `GET /api/runs/disk-usage`, `DELETE /api/runs`,
   `evoab runs archive|unarchive|delete --yes`, and `evoab runs list --archived|--all`):

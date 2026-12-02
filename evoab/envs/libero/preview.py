@@ -231,6 +231,7 @@ def render_previews(
                 "seed": seed,
                 "init_state_index": state_idx,
                 "rendered_at": time.time(),
+                "complete": True,
             }
             _atomic_write_bytes(task_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8"))
             rendered.append(task_id)

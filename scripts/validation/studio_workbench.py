@@ -1005,7 +1005,12 @@ class StudioWorkbenchTests(unittest.TestCase):
                         d.mkdir(parents=True, exist_ok=True)
                         (d / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0RENDERED_" + tid.encode())
                         (d / "wrist.jpg").write_bytes(b"\xff\xd8\xff\xe0WRIST_" + tid.encode())
-                        (d / "meta.json").write_text(json.dumps({"task": tid, "objects": [{"id": "milk", "label": "milk", "count": 1, "kind": "object"}]}), encoding="utf-8")
+                        (d / "meta.json").write_text(json.dumps({
+                            "task": tid,
+                            "cameras": ["scene", "wrist"],
+                            "objects": [{"id": "milk", "label": "milk", "count": 1, "kind": "object"}],
+                            "complete": True,
+                        }), encoding="utf-8")
                         lines.append(f"PREVIEW_DONE {tid}\n")
                     self.stdout = iter(lines)
 
@@ -1087,7 +1092,63 @@ class StudioWorkbenchTests(unittest.TestCase):
                     self.assertIn("evoab.envs.calvin.preview", calvin_cmd)
                     self.assertIn("/app/calvin", calvin_cmd)
 
-                    # 7) External symlink for scene_previews is strictly refused.
+                    # 7) Partial cache (scene.jpg without wrist.jpg/meta.json) is treated as incomplete and re-rendered on normal ensure.
+                    t3_dir = rt_root / "scene_previews" / scene_previews.task_preview_key(t3)
+                    t3_dir.mkdir(parents=True, exist_ok=True)
+                    (t3_dir / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0PARTIAL_ONLY")
+                    self.assertEqual(client.get("/api/benchmarks/libero/default/previews/status").json()["cached"], 2)
+                    res_partial = client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": [t3]})
+                    self.assertEqual(res_partial.status_code, 200)
+                    deadline = time.time() + 5.0
+                    st_p = res_partial.json()
+                    while st_p["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st_p = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertFalse(st_p["running"])
+                    self.assertEqual(st_p["cached"], 3)
+                    self.assertTrue(client.get(f"/api/benchmarks/libero/default/previews/{t3}?camera=wrist").status_code == 200)
+
+                    # 8) Worker mkdir failure clears running=False, records error, and allows subsequent retry.
+                    err_mgr = scene_previews.ScenePreviewManager()
+                    err_rt_root = tmp_path / "runtime-mkdir-fail"
+                    err_rt_root.mkdir()
+                    err_rt = benchmarks.PreparedRuntime(
+                        integration="libero",
+                        profile="alt",
+                        root=err_rt_root,
+                        prepared_at=1796000000.0,
+                        package_version="0.1.0",
+                        tasks={t1: libero_rt.tasks[t1]},
+                        validation={},
+                        python=libero_rt.python,
+                        recipe_digest="abc",
+                        native_root=libero_rt.native_root,
+                        container=libero_rt.container,
+                    )
+                    orig_mkdir = Path.mkdir
+                    def _fail_preview_mkdir(self_p, *a, **kw):
+                        if self_p.name == "scene_previews":
+                            raise PermissionError("read-only preview dir")
+                        return orig_mkdir(self_p, *a, **kw)
+                    with patch.object(Path, "mkdir", autospec=True, side_effect=_fail_preview_mkdir):
+                        st_err = err_mgr.ensure(err_rt, [t1])
+                        deadline = time.time() + 5.0
+                        while st_err["running"] and time.time() < deadline:
+                            time.sleep(0.05)
+                            st_err = err_mgr.status(err_rt)
+                    self.assertFalse(st_err["running"])
+                    self.assertIn("read-only", st_err["error"] or "")
+                    # Once filesystem error is gone, retry succeeds cleanly.
+                    st_retry = err_mgr.ensure(err_rt, [t1])
+                    deadline = time.time() + 5.0
+                    while st_retry["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st_retry = err_mgr.status(err_rt)
+                    self.assertFalse(st_retry["running"])
+                    self.assertIsNone(st_retry["error"])
+                    self.assertEqual(st_retry["cached"], 1)
+
+                    # 9) External symlink for scene_previews is strictly refused.
                     ext_dir = tmp_path / "outside_previews"
                     ext_dir.mkdir()
                     ext_task = ext_dir / scene_previews.task_preview_key("open_drawer")
