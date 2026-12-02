@@ -385,6 +385,7 @@
     // 1. Environment container / service startup
     const deployRunning = deploy?.status === "running" && isActuallyLive;
     const deployFailed = deploy?.status === "failed";
+    const deployInterrupted = deploy?.status === "interrupted";
     const deployDur = (deploy?.at != null && deploy?.end != null && deploy.end >= deploy.at)
       ? secsShort(deploy.end - deploy.at)
       : null;
@@ -412,9 +413,11 @@
       ? `正在启动 ${runTarget(run)} 仿真容器`
       : deployFailed
         ? `${runTarget(run)} 仿真容器启动失败`
-        : depDetail.image
-          ? `启动 ${runTarget(run)} 仿真容器`
-          : `连接 ${runTarget(run)} 环境服务`;
+        : deployInterrupted
+          ? `${runTarget(run)} 仿真容器启动已中断`
+          : depDetail.image
+            ? `启动 ${runTarget(run)} 仿真容器`
+            : `连接 ${runTarget(run)} 环境服务`;
 
     items.push({
       id: "s-deploy",
@@ -422,9 +425,9 @@
       kind: "step",
       work: false,
       live: deployRunning,
-      autoExpand: deployRunning || deployFailed,
-      icon: deployRunning ? "spinner" : deployFailed ? "bolt" : "terminal",
-      gutterTone: deployFailed ? "red" : deployRunning ? "accent" : "green",
+      autoExpand: deployRunning || deployFailed || deployInterrupted,
+      icon: deployRunning ? "spinner" : (deployFailed || deployInterrupted) ? "bolt" : "terminal",
+      gutterTone: deployFailed ? "red" : deployInterrupted ? "amber" : deployRunning ? "accent" : "green",
       timeAt: deploy?.at ?? trace.t0,
       summary: deployTitle,
       meta: !deployRunning ? deployDur : null,
@@ -434,7 +437,9 @@
         ? { text: "启动中", tone: "accent" }
         : deployFailed
           ? { text: "失败", tone: "red" }
-          : null,
+          : deployInterrupted
+            ? { text: "已中断", tone: "warn" }
+            : null,
       detail: {
         kv: deployKV.length ? deployKV : null,
         code: depDetail.service_log_tail || null,

@@ -25,6 +25,7 @@ import gzip
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -536,6 +537,25 @@ def _is_live(run_dir: Path, result: dict[str, Any] | None, monitor: dict[str, An
     return True
 
 
+def _resolve_live(
+    run_dir: Path,
+    result: dict[str, Any] | None,
+    monitor: dict[str, Any],
+    live: bool | Callable[[], bool] | None = None,
+) -> bool:
+    """Combine on-disk terminal markers with an optional lazy process-liveness check."""
+    if not _is_live(run_dir, result, monitor):
+        return False
+    if live is None:
+        return True
+    if callable(live):
+        try:
+            return bool(live())
+        except OSError:
+            return False
+    return bool(live)
+
+
 def _tail_text(path: Path | None, *, lines: int = 14, max_chars: int = 2000) -> str:
     """Read the last lines of a UTF-8 log file without loading huge logs into memory."""
     if path is None:
@@ -654,14 +674,20 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
         deploy_status = "failed"
     elif deploy_state == "ready" or deploy_end is not None or opened is not None or first_request is not None:
         deploy_status = "done"
-    elif deploy_state in ("preparing", "starting") or live:
+    elif live:
         deploy_status = "running"
+    elif deploy_state in ("preparing", "starting"):
+        deploy_status = "interrupted"
     else:
         deploy_status = "pending"
 
     service_log_path = _contained_file(run_dir, "service.log")
     has_service_log = service_log_path is not None
-    service_log_tail = _tail_text(service_log_path) if has_service_log and deploy_status in ("running", "failed") else ""
+    service_log_tail = (
+        _tail_text(service_log_path)
+        if has_service_log and deploy_status in ("running", "failed", "interrupted")
+        else ""
+    )
     runtime_name = deployment.get("runtime") or monitor.get("integration") or "环境"
     image_name = deployment.get("image")
     if image_name:
@@ -669,6 +695,8 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
             deploy_summary = f"正在启动 {runtime_name} Docker 容器（{image_name}），等待环境服务就绪…"
         elif deploy_status == "failed":
             deploy_summary = f"{runtime_name} 容器启动失败：{deployment.get('error') or '请查看容器日志'}"
+        elif deploy_status == "interrupted":
+            deploy_summary = f"{runtime_name} 容器在启动完成前已中断（{image_name}）。"
         else:
             deploy_summary = f"Docker 容器启动 {runtime_name} 服务（{deployment.get('url') or '—'}），镜像 {image_name}。"
     else:
@@ -1234,7 +1262,7 @@ def verification_chain_line(verdict: bool | None, verification: dict[str, Any] |
     return "环境验证器判定：无判定。"
 
 
-def build_trace(run_dir: Path, *, live: bool | None = None) -> dict[str, Any]:
+def build_trace(run_dir: Path, *, live: bool | Callable[[], bool] | None = None) -> dict[str, Any]:
     events = _jsonl(run_dir / "trajectory.jsonl")
     spans = _spans(run_dir)
     frames = _frames(run_dir, events=events)
@@ -1248,7 +1276,7 @@ def build_trace(run_dir: Path, *, live: bool | None = None) -> dict[str, Any]:
     except OSError:
         accounting = {}
 
-    is_live = _is_live(run_dir, result, monitor) and (live is not False)
+    is_live = _resolve_live(run_dir, result, monitor, live)
     agent, model = _identity(run_dir, result or {}, monitor)
     executions, links = _robot_executions(events, native=agent == "native")
     if agent == "native":
@@ -1537,59 +1565,67 @@ def _ending(run_dir: Path, result: dict[str, Any] | None, native: dict, rounds: 
     }
 
 
-def round_detail(run_dir: Path, index: int, *, live: bool | None = None) -> dict[str, Any]:
+def round_detail(
+    run_dir: Path,
+    index: int,
+    *,
+    live: bool | Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Everything sent and received in one round, untruncated."""
     result_record = read_run_records(run_dir).result
     monitor = _read_json(run_dir / "monitor.json") or {}
-    is_live = _is_live(run_dir, result_record, monitor) and (live is not False)
     if _identity(run_dir, result_record or {}, monitor)[0] == "native":
-        # Read live_state.json BEFORE rounds.jsonl to stay consistent with writer order.
-        live_state = _read_contained_json(run_dir, "agent/live_state.json") if is_live else None
-        rows = _jsonl(run_dir / "agent/rounds.jsonl")
-        if index == len(rows) and is_live:
-            if (
-                isinstance(live_state, dict)
-                and live_state.get("iteration") == index
-                and live_state.get("phase") not in (None, "idle", "between_rounds")
-            ):
-                incoming: list[dict[str, Any]] = []
-                prompt_path = _contained_file(run_dir, "effective_prompt.md") if index == 0 else None
-                if prompt_path is not None:
-                    prompt_text = prompt_path.read_text(encoding="utf-8", errors="replace")
-                    incoming.append(describe_item({"role": "system", "content": prompt_text}, full=True))
-                output: list[dict[str, Any]] = []
-                if live_state.get("streaming_reasoning"):
-                    output.append(describe_item({"type": "reasoning", "summary": live_state["streaming_reasoning"]}, full=True))
-                if live_state.get("streaming_content"):
-                    output.append(describe_item({"role": "assistant", "content": live_state["streaming_content"]}, full=True))
-                for call in live_state.get("tool_calls") or []:
-                    output.append(describe_item({
-                        "type": "function_call",
-                        "call_id": call.get("id"),
-                        "name": call.get("name"),
-                        "arguments": json.dumps(call.get("arguments"), ensure_ascii=False),
-                    }, full=True))
-                return {
-                    "kind": "native",
-                    "live": True,
-                    "index": index,
-                    "input": incoming,
-                    "output": output,
-                    "tools": _read_json(run_dir / "tools.json") or [],
-                    "meta": {
-                        "live": True,
-                        "phase": live_state.get("phase"),
-                        "iteration": index,
-                        "model": live_state.get("model"),
-                        "started_at": live_state.get("started_at"),
-                        "model_started_at": live_state.get("model_started_at"),
-                        "tools_started_at": live_state.get("tools_started_at"),
-                        "updated_at": live_state.get("updated_at"),
-                        "retry": live_state.get("retry"),
-                    },
-                }
-        if not 0 <= index < len(rows):
+        if index < 0:
             raise IndexError(index)
+        rows = _jsonl(run_dir / "agent/rounds.jsonl")
+        if index >= len(rows):
+            if index == len(rows) and _resolve_live(run_dir, result_record, monitor, live):
+                # Read live_state.json BEFORE re-reading rounds.jsonl to stay consistent with writer order.
+                live_state = _read_contained_json(run_dir, "agent/live_state.json")
+                rows = _jsonl(run_dir / "agent/rounds.jsonl")
+                if index == len(rows) and (
+                    isinstance(live_state, dict)
+                    and live_state.get("iteration") == index
+                    and live_state.get("phase") not in (None, "idle", "between_rounds")
+                ):
+                    incoming: list[dict[str, Any]] = []
+                    prompt_path = _contained_file(run_dir, "effective_prompt.md") if index == 0 else None
+                    if prompt_path is not None:
+                        prompt_text = prompt_path.read_text(encoding="utf-8", errors="replace")
+                        incoming.append(describe_item({"role": "system", "content": prompt_text}, full=True))
+                    output: list[dict[str, Any]] = []
+                    if live_state.get("streaming_reasoning"):
+                        output.append(describe_item({"type": "reasoning", "summary": live_state["streaming_reasoning"]}, full=True))
+                    if live_state.get("streaming_content"):
+                        output.append(describe_item({"role": "assistant", "content": live_state["streaming_content"]}, full=True))
+                    for call in live_state.get("tool_calls") or []:
+                        output.append(describe_item({
+                            "type": "function_call",
+                            "call_id": call.get("id"),
+                            "name": call.get("name"),
+                            "arguments": json.dumps(call.get("arguments"), ensure_ascii=False),
+                        }, full=True))
+                    return {
+                        "kind": "native",
+                        "live": True,
+                        "index": index,
+                        "input": incoming,
+                        "output": output,
+                        "tools": _read_json(run_dir / "tools.json") or [],
+                        "meta": {
+                            "live": True,
+                            "phase": live_state.get("phase"),
+                            "iteration": index,
+                            "model": live_state.get("model"),
+                            "started_at": live_state.get("started_at"),
+                            "model_started_at": live_state.get("model_started_at"),
+                            "tools_started_at": live_state.get("tools_started_at"),
+                            "updated_at": live_state.get("updated_at"),
+                            "retry": live_state.get("retry"),
+                        },
+                    }
+            if not 0 <= index < len(rows):
+                raise IndexError(index)
         row = rows[index]
         incoming, output = _native_items(row, full=True)
         previous = rows[index - 1].get("finished_at") if index else None

@@ -1567,10 +1567,15 @@ class StudioWorkbenchTests(unittest.TestCase):
                 trace.round_detail(sym_run, 0)
 
             # Phase H: A SIGKILLed managed Studio launch (dead PID in .studio/*.json, no result.json or supervisor.json)
-            # must be reported as live=False by Workbench.trace() and Workbench.round() even with leftover live_state.json.
+            # must be reported as live=False by Workbench.trace() and Workbench.round() even with leftover live_state.json,
+            # and a stranded deployment.json in state="starting" must NOT be reported as deploy status="running".
             dead_run = root / "libero_1796200903_deadpid01"
             (dead_run / "agent").mkdir(parents=True)
             (dead_run / "monitor.json").write_text(json.dumps({"state": "running", "started_at": 3000.0, "model": "gemini-3-8-flash"}), encoding="utf-8")
+            (dead_run / "deployment.json").write_text(json.dumps({
+                "state": "starting", "runtime": "libero", "image": "evoab/libero:env-test123", "started_at": 3000.0,
+            }), encoding="utf-8")
+            (dead_run / "service.log").write_text("Starting EGL context...\n", encoding="utf-8")
             (dead_run / "agent" / "live_state.json").write_text(json.dumps({
                 "iteration": 0, "phase": "thinking", "started_at": 3001.0,
             }), encoding="utf-8")
@@ -1588,8 +1593,27 @@ class StudioWorkbenchTests(unittest.TestCase):
             tr_dead = wb.trace(dead_run.name)
             self.assertFalse(tr_dead["live"])
             self.assertEqual(tr_dead["rounds"], [])
+            dead_deploy = {s["id"]: s for s in tr_dead["stages"]}["deploy"]
+            self.assertEqual(dead_deploy["status"], "interrupted")
+            self.assertIn("Starting EGL context", dead_deploy["detail"]["service_log_tail"])
             with self.assertRaises(service.NotFound):
                 wb.round(dead_run.name, 0)
+
+            # Phase I: Finalized runs and already-recorded rounds must NOT scan .studio launch records at all.
+            done_run = root / "libero_1796200904_finished01"
+            (done_run / "agent").mkdir(parents=True)
+            (done_run / "result.json").write_text(json.dumps({
+                "integration": "libero", "task_id": "libero_10/t", "task_success": True, "agent_backend": "native",
+            }), encoding="utf-8")
+            (done_run / "agent" / "rounds.jsonl").write_text(json.dumps({
+                "iteration": 0, "started_at": 4000.0, "finished_at": 4002.0,
+                "input": [{"role": "user", "content": "Done"}], "content": "ok", "tool_calls": [], "tool_events": [],
+            }) + "\n", encoding="utf-8")
+            with patch.object(service, "is_run_live", side_effect=AssertionError("must not scan .studio for finalized run")):
+                tr_done = wb.trace(done_run.name)
+                self.assertFalse(tr_done["live"])
+                rd_done = wb.round(done_run.name, 0)
+                self.assertEqual(rd_done["index"], 0)
 
     def test_direct_trace_live_call_and_stages(self):
         with TemporaryDirectory() as tmp:

@@ -736,11 +736,11 @@ class Workbench:
 
     def trace(self, run_id: str) -> dict[str, Any]:
         run_dir = self.run_dir(run_id)
-        live = is_run_live(self.runs_root, run_dir, self._run_dirs)
+        live_check = lambda: is_run_live(self.runs_root, run_dir, self._run_dirs)
         return (
-            direct_trace.build(run_dir, live=live)
+            direct_trace.build(run_dir, live=live_check)
             if direct_trace.is_direct(run_dir)
-            else trace.build_trace(run_dir, live=live)
+            else trace.build_trace(run_dir, live=live_check)
         )
 
     def round(self, run_id: str, index: int) -> dict[str, Any]:
@@ -749,7 +749,11 @@ class Workbench:
         try:
             if direct_trace.is_direct(run_dir):
                 return direct_trace.call_detail(run_dir, index + 1)
-            return trace.round_detail(run_dir, index, live=is_run_live(self.runs_root, run_dir, self._run_dirs))
+            return trace.round_detail(
+                run_dir,
+                index,
+                live=lambda: is_run_live(self.runs_root, run_dir, self._run_dirs),
+            )
         except IndexError as error:
             raise NotFound("unknown round") from error
 

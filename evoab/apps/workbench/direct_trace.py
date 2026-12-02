@@ -9,6 +9,7 @@ real wait, so the timeline shows both simulated and wall-clock time.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 import time
 from typing import Any
@@ -85,7 +86,7 @@ _LIVE_CALL_FIELDS = (
 )
 
 
-def build(run_dir: Path, *, live: bool | None = None) -> dict[str, Any]:
+def build(run_dir: Path, *, live: bool | Callable[[], bool] | None = None) -> dict[str, Any]:
     root = run_dir / "direct"
     policy = base._read_json(root / "policy.json") or {}
     events = base._jsonl(run_dir / "trajectory.jsonl")
@@ -98,7 +99,7 @@ def build(run_dir: Path, *, live: bool | None = None) -> dict[str, Any]:
     frames = [{"step": f["step"], "t": f.get("captured_at"), "proprio": f.get("proprio"),
                "images": f.get("images") or sampled.get(int(f["step"]), {})}
               for f in base._jsonl(root / "frames.jsonl")]
-    is_live = base._is_live(run_dir, result, monitor) and (live is not False)
+    is_live = base._resolve_live(run_dir, result, monitor, live)
     # Read live_state.json BEFORE calls.jsonl (writer appends calls.jsonl first, then clears
     # live_state.json) so a concurrent inference completion never drops the active call.
     raw_live_call = base._read_contained_json(run_dir, "direct/live_state.json") if is_live else None
