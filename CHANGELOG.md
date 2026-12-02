@@ -7,6 +7,8 @@
   R1 Lite at 10 Hz. Use `evoab run --robot openarm --backend mujoco` with
   the configured vision model, `--recipe tools --set roles.main.initial_observation=true`
   and the prepared episode URL. This replaces the scripted stacking example.
+  Studio sends an initial snapshot to the first simulated robot agent when its
+  card includes `capture_scene`.
   OpenArm uses the same native pose-step bounds and guarded serial-arm IK as R1 Lite.
 
 - Run OpenArm 2.0 with `--robot openarm --backend mujoco` and a prepared

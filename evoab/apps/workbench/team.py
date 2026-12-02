@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from evoab.embody import ROBOT_BACKENDS
 from evoab.recipe.schema import Brain, Capability, PromptSpec, Role
 from evoab.envs import load_integration
 from evoab.tools.selection import TOOL_GROUPS
@@ -33,6 +34,8 @@ def team_roles(integration: str, cards: list[dict]) -> dict:
         raise ValueError("Select at least one agent")
     agents = [AgentCard.model_validate(card) for card in cards]
     groups = team_catalog(integration)
+    robot = ROBOT_BACKENDS.get(integration)
+    simulated_robot = robot is not None and not robot.physical
     allowed = {name for tools in groups.values() for name in tools}
     names = ["main", *(f"{card.role}_{index}" for index, card in enumerate(agents[1:], 2))]
     roles = {}
@@ -59,6 +62,7 @@ def team_roles(integration: str, cards: list[dict]) -> dict:
                 else "Execute the assigned task using the available tools and report the result.")
         instructions = "\n".join(filter(None, (duty, card.instructions.strip())))
         role = Role(description=instructions, prompt=PromptSpec(append=instructions),
+                    initial_observation=index == 0 and simulated_robot and "capture_scene" in selected,
                     job_tools=[name for name in groups["jobs"] if name in selected],
                     capabilities=capabilities)
         if card.model_preset:

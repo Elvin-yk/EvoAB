@@ -205,7 +205,9 @@ From another terminal on that host, inspect the prepared service and run the
 same built-in vision-and-tools agent used for R1 Lite. Set `MODEL` to your
 configured vision model preset (for example, `mac-astra` for an Astra relay).
 In Studio, add the service URL to `EVOAB_STUDIO_ROBOT_URLS` and select
-`openarm / mujoco` under **连接机器人**.
+`openarm / mujoco` under **连接机器人**. Select the Astra preset and include
+`capture_scene` on the first agent card. Studio then supplies the initial
+camera views automatically for either simulated robot.
 
 ```bash
 evoab robots probe --robot openarm --backend mujoco --env-url http://127.0.0.1:18792
