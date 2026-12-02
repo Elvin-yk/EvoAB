@@ -40,14 +40,34 @@ async function api(path, options = {}) {
 }
 
 let _toastTimer = null;
-function toast(message, error = false) {
+function toast(message, errorOrOpts = false) {
   const node = $("toast");
   if (!node) return;
-  node.textContent = message;
-  node.className = `toast${error ? " error" : ""}`;
+  const opts = typeof errorOrOpts === "object" && errorOrOpts !== null
+    ? errorOrOpts
+    : { error: Boolean(errorOrOpts) };
+  const isError = Boolean(opts.error);
+  put(
+    node,
+    el("span", { text: message }),
+    opts.actionLabel && typeof opts.onAction === "function"
+      ? el("button", {
+          class: "toast-action",
+          type: "button",
+          onclick: () => {
+            clearTimeout(_toastTimer);
+            node.hidden = true;
+            opts.onAction();
+          },
+          text: opts.actionLabel,
+        })
+      : null,
+  );
+  node.className = `toast${isError ? " error" : ""}`;
   node.hidden = false;
   clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => { node.hidden = true; }, error ? 6000 : 2800);
+  const ms = opts.duration ?? (isError ? 6000 : opts.actionLabel ? 5200 : 2800);
+  _toastTimer = setTimeout(() => { node.hidden = true; }, ms);
 }
 
 const ICONS = {
@@ -78,6 +98,9 @@ const ICONS = {
   close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   panel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16"/></svg>',
   repeat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>',
+  archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
+  unarchive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M12 16v-5M9.5 13.5 12 11l2.5 2.5"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
 };
 
 function ico(name) {
@@ -106,6 +129,15 @@ function fmtTokens(n) {
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
   return fmtInt(n);
+}
+
+function fmtBytes(bytes) {
+  if (bytes == null || !isFinite(bytes)) return "—";
+  const b = Math.max(0, Number(bytes));
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 ** 2) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 ** 3) return `${(b / 1024 ** 2).toFixed(1)} MB`;
+  return `${(b / 1024 ** 3).toFixed(2)} GB`;
 }
 
 function fmtDuration(s) {
@@ -211,12 +243,12 @@ function closeLightbox() {
   $("lightboxImg").removeAttribute("src");
 }
 
-function openModal({ title, render }) {
+function openModal({ title, render, compact = false }) {
   const root = $("modalRoot");
   const tabs = el("div", { class: "modal-tabs", hidden: true });
   const body = el("div", { class: "modal-body" });
   const close = () => { root.hidden = true; put(root); };
-  const sheet = el("div", { class: "modal-sheet", role: "dialog", "aria-label": title },
+  const sheet = el("div", { class: `modal-sheet${compact ? " compact" : ""}`, role: "dialog", "aria-label": title },
     el("div", { class: "modal-head" },
       el("span", { class: "modal-title", text: title }),
       el("button", { class: "icon-btn", type: "button", "aria-label": "关闭", onclick: close }, ico("close")),
@@ -253,6 +285,7 @@ async function openFileModal(run, relPath) {
 const S = {
   sidebarCollapsed: false,
   sidebarQuery: "",
+  sidebarFilter: "active", // "active" | "archived"
   config: null,
   benchmarks: [],
   runs: [],
@@ -435,6 +468,123 @@ function groupRuns(runs) {
   ].filter(([, list]) => list.length > 0);
 }
 
+function matchesSidebarQuery(run, q) {
+  if (!q) return true;
+  return [run.instruction, run.task, run.short_id, runTarget(run), run.model, run.method_id, run.directory]
+    .some((v) => String(v || "").toLowerCase().includes(q));
+}
+
+async function archiveRun(run, archived, { allowUndo = true } = {}) {
+  if (!run?.key) return;
+  if (archived && isLive(run)) {
+    toast("运行中的任务不可归档，请先停止", true);
+    return;
+  }
+  try {
+    const res = await api("/api/runs/archive", {
+      method: "POST",
+      json: { key: run.key, archived: Boolean(archived) },
+    });
+    const local = S.runs.find((r) => r.key === run.key);
+    if (local) {
+      local.archived = Boolean(res.archived);
+      local.archived_at = res.archived_at ?? null;
+    }
+    if (Stage.run && Stage.run.key === run.key) {
+      Stage.run.archived = Boolean(res.archived);
+      Stage.run.archived_at = res.archived_at ?? null;
+      StageUI.syncRun(Stage.run);
+    }
+    renderSidebar();
+    if (archived && allowUndo) {
+      toast(`已归档 #${run.short_id}`, {
+        actionLabel: "撤销",
+        onAction: () => { archiveRun(run, false, { allowUndo: false }); },
+      });
+    } else {
+      toast(archived ? `已归档 #${run.short_id}` : `已恢复 #${run.short_id}`);
+    }
+    await refreshRuns().catch(() => {});
+  } catch (err) {
+    toast(`${archived ? "归档" : "恢复"}失败：${err.message}`, true);
+  }
+}
+
+function openDeleteRunModal(run) {
+  if (!run?.key) return;
+  if (isLive(run)) {
+    toast("运行中的任务不可删除，请先停止", true);
+    return;
+  }
+  openModal({
+    title: "彻底删除运行记录",
+    compact: true,
+    render: async (body, _tabs, close) => {
+      const sizeNode = el("span", { class: "delete-size", text: "计算中…" });
+      const pathText = run.directory || run.key;
+      const errSlot = el("div");
+      const confirmBtn = el("button", {
+        class: "chip-btn danger-solid",
+        type: "button",
+        onclick: async () => {
+          confirmBtn.disabled = true;
+          confirmBtn.textContent = "删除中…";
+          put(errSlot);
+          try {
+            const res = await api(`/api/runs?key=${encodeURIComponent(run.key)}`, { method: "DELETE" });
+            const wasOpen = Boolean(
+              S.route.page === "run"
+              && Stage.run
+              && (Stage.run.key === run.key || (run.launch_id && Stage.run.launch_id === run.launch_id)),
+            );
+            close();
+            if (wasOpen) {
+              StageUI.closeRun();
+              location.hash = "#new";
+            }
+            await refreshRuns().catch(() => {});
+            toast(`已彻底删除 #${run.short_id}（释放 ${fmtBytes(res.freed_bytes)}）`);
+          } catch (err) {
+            put(errSlot, el("div", { class: "notice error", text: err.message }));
+            confirmBtn.disabled = false;
+            confirmBtn.textContent = "彻底删除";
+          }
+        },
+        text: "彻底删除",
+      });
+
+      put(
+        body,
+        el("div", { class: "delete-summary" },
+          el("div", { class: "delete-title", text: runDisplayTitle(run) }),
+          el("div", { class: "delete-meta-row" },
+            el("span", { class: "delete-path", title: pathText, text: pathText }),
+            sizeNode,
+          ),
+        ),
+        el("div", { class: "s-muted", text: "将永久删除该运行目录下的所有相机图片、轨迹记录、启动日志及缓存视频，删除后无法恢复。若仅想从活跃列表隐藏，可改用「归档」。" }),
+        errSlot,
+        el("div", { class: "modal-actions" },
+          el("button", { class: "chip-btn", type: "button", onclick: close, text: "取消" }),
+          confirmBtn,
+        ),
+      );
+
+      try {
+        const info = await api(`/api/runs/disk-usage?key=${encodeURIComponent(run.key)}`);
+        if (!sizeNode.isConnected) return;
+        sizeNode.textContent = `释放 ${fmtBytes(info.bytes)}`;
+        if (info.running) {
+          confirmBtn.disabled = true;
+          put(errSlot, el("div", { class: "notice error", text: "该运行正在执行中，请先停止后再删除。" }));
+        }
+      } catch (err) {
+        if (sizeNode.isConnected) sizeNode.textContent = "未知大小";
+      }
+    },
+  });
+}
+
 function renderSidebar() {
   const sb = $("sidebar");
   sb.classList.toggle("collapsed", S.sidebarCollapsed);
@@ -446,16 +596,50 @@ function renderSidebar() {
     link.classList.toggle("active", S.route.page === "settings" && (S.route.arg || "overview") === link.dataset.nav);
   }
 
+  const activeRuns = S.runs.filter((r) => !r.archived);
+  const archivedRuns = S.runs.filter((r) => Boolean(r.archived));
+  for (const btn of document.querySelectorAll(".sb-filter-btn")) {
+    const mode = btn.dataset.filter;
+    const isAct = S.sidebarFilter === mode;
+    const count = mode === "archived" ? archivedRuns.length : activeRuns.length;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-selected", String(isAct));
+    put(
+      btn,
+      el("span", { text: mode === "archived" ? "已归档" : "活跃" }),
+      count > 0 ? el("span", { class: "sb-filter-count", text: String(count) }) : null,
+    );
+  }
+
   const q = S.sidebarQuery.trim().toLowerCase();
-  const shown = q
-    ? S.runs.filter((r) => [r.instruction, r.task, r.short_id, runTarget(r), r.model, r.method_id, r.directory]
-        .some((v) => String(v || "").toLowerCase().includes(q)))
-    : S.runs;
+  const inArchived = S.sidebarFilter === "archived";
+  const pool = inArchived ? archivedRuns : activeRuns;
+  const otherPool = inArchived ? activeRuns : archivedRuns;
+  const shown = pool.filter((r) => matchesSidebarQuery(r, q));
+  const otherMatches = q ? otherPool.filter((r) => matchesSidebarQuery(r, q)).length : 0;
 
   const list = $("runList");
   const groups = groupRuns(shown);
   if (!groups.length) {
-    put(list, el("div", { class: "sb-empty", text: S.runs.length ? "没有匹配的运行记录" : "还没有运行记录\n点上方「+ 新运行」启动" }));
+    const emptyText = q
+      ? `当前「${inArchived ? "已归档" : "活跃"}」下没有匹配记录`
+      : (inArchived
+        ? "暂无已归档的运行记录\n悬停任意运行项点归档图标可收纳到这里"
+        : (archivedRuns.length
+          ? "活跃列表已清空\n可在「已归档」中查看历史记录，或点上方「+ 新运行」"
+          : "还没有运行记录\n点上方「+ 新运行」启动"));
+    put(
+      list,
+      el("div", { class: "sb-empty" },
+        el("div", { text: emptyText }),
+        otherMatches > 0 ? el("button", {
+          class: "sb-empty-link",
+          type: "button",
+          onclick: () => { S.sidebarFilter = inArchived ? "active" : "archived"; renderSidebar(); },
+          text: `${inArchived ? "活跃" : "已归档"}中有 ${otherMatches} 条匹配 · 点击查看`,
+        }) : null,
+      ),
+    );
   } else {
     const nodes = [];
     const activeRun = S.route.page === "run" ? (findRun(S.route.arg) || Stage.run) : null;
@@ -463,22 +647,58 @@ function renderSidebar() {
       nodes.push(el("div", { class: "sb-group-label", text: label }));
       for (const r of items) {
         const isAct = Boolean(activeRun && (activeRun.key === r.key || (r.launch_id && activeRun.launch_id === r.launch_id)));
+        const live = isLive(r);
         const sub = [
           runTarget(r),
           r.method_id || "—",
           r.verdict_source === "vlm" ? "VLM判定" : (r.custom_instruction ? "自定义" : null),
           r.model || "—",
         ].filter(Boolean).join(" · ");
-        nodes.push(el("button", {
-          class: `sb-item${isAct ? " active" : ""}`,
+
+        const btnArchive = el("button", {
+          class: "sb-act-btn",
           type: "button",
+          disabled: live && !r.archived,
+          title: r.archived ? "取消归档（恢复到活跃列表）" : (live ? "运行中不可归档" : "归档（保留文件，从活跃列表隐藏）"),
+          "aria-label": r.archived ? "取消归档" : "归档",
+          onclick: (e) => {
+            e.stopPropagation();
+            archiveRun(r, !r.archived);
+          },
+        }, ico(r.archived ? "unarchive" : "archive"));
+
+        const btnDelete = el("button", {
+          class: "sb-act-btn danger",
+          type: "button",
+          disabled: live,
+          title: live ? "运行中不可删除，请先停止" : "彻底删除（释放磁盘空间）",
+          "aria-label": "彻底删除",
+          onclick: (e) => {
+            e.stopPropagation();
+            openDeleteRunModal(r);
+          },
+        }, ico("trash"));
+
+        nodes.push(el("div", {
+          class: `sb-item${isAct ? " active" : ""}${r.archived ? " archived" : ""}`,
+          role: "button",
+          tabindex: "0",
+          "data-run-key": r.key,
           onclick: () => { location.hash = `#${r.key}`; },
+          onkeydown: (e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              location.hash = `#${r.key}`;
+            }
+          },
         },
           el("div", { class: "sb-item-top" },
             el("span", { class: `status-dot ${r.status}` }),
             el("span", { class: "sb-item-title", text: runDisplayTitle(r) }),
           ),
           el("div", { class: "sb-item-sub", text: sub }),
+          el("div", { class: "sb-item-actions" }, btnArchive, btnDelete),
         ));
       }
     }
@@ -486,7 +706,8 @@ function renderSidebar() {
   }
 
   const readyCount = launchableTargets().length;
-  $("sidebarMeta").textContent = `${readyCount} 个评测集就绪 · ${S.runs.length} 次运行`;
+  const archiveSuffix = archivedRuns.length ? ` · ${archivedRuns.length} 已归档` : "";
+  $("sidebarMeta").textContent = `${readyCount} 个评测集就绪 · ${activeRuns.length} 活跃${archiveSuffix}`;
 }
 
 // ── New Run Launch Screen (#new) ────────────────────────────────────────────
@@ -1548,6 +1769,12 @@ function bindShellEvents() {
   $("btnOpenSidebar").onclick = () => { S.sidebarCollapsed = false; renderSidebar(); };
   $("btnNewRun").onclick = () => { location.hash = "#new"; };
   $("sidebarSearch").oninput = (e) => { S.sidebarQuery = e.target.value; renderSidebar(); };
+  for (const btn of document.querySelectorAll(".sb-filter-btn")) {
+    btn.onclick = () => {
+      S.sidebarFilter = btn.dataset.filter || "active";
+      renderSidebar();
+    };
+  }
 
   $("btnToggleDetails").onclick = () => { Stage.detailsOpen = !Stage.detailsOpen; StageUI.renderInspector(); };
   $("btnFilterKey").onclick = () => { Stage.filterKey = !Stage.filterKey; StageUI.renderInspector(); };
@@ -1575,7 +1802,7 @@ function bindShellEvents() {
   });
 }
 
-window.App = { refreshRuns, prefillFromRun };
+window.App = { refreshRuns, prefillFromRun, archiveRun, openDeleteRunModal };
 
 window.addEventListener("DOMContentLoaded", async () => {
   bindShellEvents();

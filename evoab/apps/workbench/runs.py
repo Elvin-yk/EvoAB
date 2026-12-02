@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import re
 import time
 from collections import defaultdict
 from functools import cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from evoab.embody import ROBOT_BACKENDS
@@ -21,8 +24,11 @@ from evoab.records.artifacts.usage import LLM_CALLS_FILE, collect_run_accounting
 RUNNING_WINDOW_S = 180
 #: Launch records and logs written by Studio under the runs root.
 STUDIO_DIR = ".studio"
+#: Archive index file inside STUDIO_DIR mapping run key -> archived_at unix timestamp.
+ARCHIVED_FILE = "archived.json"
 # Existing Studio logs record the replay command emitted by their version of the monitor.
 _RUN_DIR_LINE = re.compile(r"^(?:Replay later: evoab replay |Replay: evoab monitor --run-dir )(.+)$", re.MULTILINE)
+_SAFE_LAUNCH_ID = re.compile(r"^[\w.-]+$", re.ASCII)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -54,8 +60,10 @@ def load_launches(root: Path) -> list[dict[str, Any]]:
     """Studio launch records, each with its resolved run directory if known."""
     launches = []
     for record_path in sorted((root / STUDIO_DIR).glob("*.json")):
+        if record_path.name == ARCHIVED_FILE:
+            continue
         record = _read_json(record_path)
-        if record is None:
+        if record is None or not isinstance(record.get("launch_id"), str):
             continue
         log = record_path.with_suffix(".log")
         try:
@@ -368,6 +376,103 @@ def _match_launches(
     return by_directory, pending
 
 
+def load_archived(root: Path) -> dict[str, float]:
+    """Read run-key -> archived_at unix timestamp map from ``.studio/archived.json``."""
+    data = _read_json(root / STUDIO_DIR / ARCHIVED_FILE)
+    raw = (data or {}).get("archived") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, stamp in raw.items():
+        if isinstance(key, str) and isinstance(stamp, (int, float)):
+            out[key] = float(stamp)
+    return out
+
+
+def _write_archived(studio_dir: Path, mapping: dict[str, float]) -> None:
+    path = studio_dir / ARCHIVED_FILE
+    payload = json.dumps({"archived": mapping}, indent=2, sort_keys=True, ensure_ascii=False)
+    with NamedTemporaryFile("w", encoding="utf-8", dir=studio_dir, prefix=".archived-", suffix=".tmp", delete=False) as tmp:
+        tmp.write(payload)
+        temp_path = Path(tmp.name)
+    try:
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def set_archived(root: Path, key: str, archived: bool, *, aliases: tuple[str, ...] = ()) -> float | None:
+    """Persist archive state for ``key`` under ``.studio/archived.json`` atomically."""
+    studio_dir = root.resolve() / STUDIO_DIR
+    studio_dir.mkdir(parents=True, exist_ok=True)
+    with (studio_dir / ".archived.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        mapping = load_archived(root)
+        for alias in aliases:
+            if alias and alias != key:
+                mapping.pop(alias, None)
+        if archived:
+            stamp = mapping.get(key) or time.time()
+            mapping[key] = stamp
+        else:
+            mapping.pop(key, None)
+            stamp = None
+        _write_archived(studio_dir, mapping)
+        return stamp
+
+
+def remove_archived_keys(root: Path, keys: tuple[str, ...]) -> None:
+    """Drop archive entries for deleted runs when ``archived.json`` exists."""
+    targets = {k for k in keys if k}
+    if not targets:
+        return
+    studio_dir = root.resolve() / STUDIO_DIR
+    if not (studio_dir / ARCHIVED_FILE).is_file():
+        return
+    with (studio_dir / ".archived.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        mapping = load_archived(root)
+        changed = False
+        for key in targets:
+            if key in mapping:
+                mapping.pop(key, None)
+                changed = True
+        if changed:
+            _write_archived(studio_dir, mapping)
+
+
+def launch_artifact_paths(root: Path, launch_id: str | None) -> list[Path]:
+    """Return existing ``.studio/<launch_id>.{json,log}`` files for a safe launch ID."""
+    if not launch_id or not _SAFE_LAUNCH_ID.fullmatch(launch_id):
+        return []
+    studio_dir = root.resolve() / STUDIO_DIR
+    paths: list[Path] = []
+    for suffix in (".json", ".log"):
+        candidate = (studio_dir / f"{launch_id}{suffix}").resolve()
+        if candidate.is_relative_to(studio_dir) and candidate.is_file():
+            paths.append(candidate)
+    return paths
+
+
+def tree_size_bytes(path: Path) -> int:
+    """Total byte size of files under ``path`` without following symlinks."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return 0
+    if not path.is_dir() or path.is_symlink():
+        return st.st_size
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        for name in filenames:
+            try:
+                total += (base / name).lstat().st_size
+            except OSError:
+                continue
+    return total
+
+
 def scan_runs(root: Path, directories: dict[str, Path] | None = None) -> list[dict[str, Any]]:
     """Runs throughout the archive plus pending launches, ordered by their start time."""
     root = root.resolve()
@@ -375,6 +480,7 @@ def scan_runs(root: Path, directories: dict[str, Path] | None = None) -> list[di
     if directories is None:
         directories = run_directories(root)
     by_dir, pending = _match_launches(root, directories, load_launches(root))
+    archived_map = load_archived(root)
     runs = []
     for run_id, path in directories.items():
         relative = path.relative_to(root).as_posix()
@@ -396,6 +502,11 @@ def scan_runs(root: Path, directories: dict[str, Path] | None = None) -> list[di
         run["short_id"] = short_id(run)
         run["method"] = method_label(run.get("method_id"), run.get("agent") or "—")
         run["key"] = f"run/{run['id']}" if run["id"] else f"launch/{run['launch_id']}"
+        archived_at = archived_map.get(run["key"])
+        if archived_at is None and run.get("launch_id"):
+            archived_at = archived_map.get(f"launch/{run['launch_id']}")
+        run["archived"] = archived_at is not None
+        run["archived_at"] = archived_at
     runs.reverse()
     return runs
 

@@ -222,6 +222,29 @@ def create_app(runs_root: Path) -> FastAPI:
             authorize_robot(request, str(payload.get("env_url") or ""))
         return bench.launch(payload)
 
+    @app.post("/api/runs/archive")
+    def run_archive(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        authorize_operator(request)
+        key = payload.get("key")
+        archived = payload.get("archived")
+        if not isinstance(key, str) or not key.strip() or not isinstance(archived, bool):
+            raise HTTPException(status_code=422, detail="key (string) and archived (boolean) are required")
+        return bench.set_run_archived(key.strip(), archived)
+
+    @app.get("/api/runs/disk-usage")
+    def run_disk_usage(key: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
+        if not key.strip():
+            raise HTTPException(status_code=422, detail="key is required")
+        return bench.run_disk_usage(key.strip())
+
+    @app.delete("/api/runs")
+    def run_delete(key: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
+        if not key.strip():
+            raise HTTPException(status_code=422, detail="key is required")
+        return bench.delete_run(key.strip())
+
     @app.post("/api/runs/{launch_id}/stop")
     def run_stop(launch_id: str, request: Request) -> dict[str, Any]:
         return bench.stop(launch_id, authorize_robot=lambda: authorize_operator(request))

@@ -593,6 +593,7 @@ class StudioWorkbenchTests(unittest.TestCase):
                 home = client.get("/")
                 self.assertEqual(home.status_code, 200)
                 self.assertNotIn("btnTheme", home.text)
+                self.assertIn('id="sidebarFilter"', home.text)
                 for asset in ("studio.css", "steps.js", "stage.js", "app.js"):
                     self.assertIn(f"/static/{asset}?v=", home.text)
                     res = client.get(f"/static/{asset}")
@@ -600,6 +601,290 @@ class StudioWorkbenchTests(unittest.TestCase):
                     if asset == "studio.css":
                         self.assertNotIn('[data-theme="dark"]', res.text)
                 self.assertEqual(client.get("/static/layout.css").status_code, 200)
+
+    def test_run_archive_unarchive_and_permanent_delete_workbench_http_and_cli(self):
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+        from evoab.apps.workbench import recordings
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runs"
+            root.mkdir()
+            external = Path(tmp) / "external_keep"
+            external.mkdir()
+            (external / "important.txt").write_text("keep", encoding="utf-8")
+
+            # 1) Create a finished run with images, a matching launch record and a cached video.
+            r1 = root / "libero_1796000200_1111aaaa"
+            (r1 / "environment" / "images").mkdir(parents=True)
+            img0 = r1 / "environment" / "images" / "f0.png"
+            img1 = r1 / "environment" / "images" / "f1.png"
+            Image.new("RGB", (32, 32), (20, 40, 80)).save(img0)
+            Image.new("RGB", (32, 32), (30, 50, 90)).save(img1)
+            (r1 / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/pick_bowl",
+                "suite": "libero_spatial",
+                "instruction": "Pick up the bowl",
+                "task_success": True,
+                "elapsed_s": 12.0,
+                "steps": 10,
+                "episode_identity": {"environment": {"control_frequency_hz": 20}},
+            }), encoding="utf-8")
+            (r1 / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                {"type": "observation_sampled", "native_step": 0, "captured_at": 1.0,
+                 "image_paths": {"agentview": "environment/images/f0.png"}},
+                {"type": "observation_sampled", "native_step": 8, "captured_at": 1.4,
+                 "image_paths": {"agentview": "environment/images/f1.png"}},
+            ]) + "\n", encoding="utf-8")
+            studio_dir = root / runs.STUDIO_DIR
+            studio_dir.mkdir(parents=True)
+            lid = "libero_1796000200_1111aaaa"
+            (studio_dir / f"{lid}.json").write_text(json.dumps({
+                "launch_id": lid,
+                "pid": 99999999,
+                "started_at": 1796000200,
+                "integration": "libero",
+                "task": "libero_spatial/pick_bowl",
+                "instruction": "Pick up the bowl",
+            }), encoding="utf-8")
+            (studio_dir / f"{lid}.log").write_text(f"Replay later: evoab replay {r1}\n", encoding="utf-8")
+            cache_dir = studio_dir / "video-cache"
+            cache_dir.mkdir(parents=True)
+            tracks = recordings.sources(r1, runs_root=root)
+            cached_mp4 = recordings.video_path(tracks["agentview"], cache_dir)
+            cached_mp4.write_bytes(b"fake-mp4-bytes")
+
+            # 2) Create a second finished run (nested inside an experiment folder) and an external symlink (must be ignored).
+            exp_dir = root / "exp_group"
+            r2 = exp_dir / "calvin_1796000210_2222bbbb"
+            r2.mkdir(parents=True)
+            (r2 / "result.json").write_text(json.dumps({
+                "integration": "calvin",
+                "task_id": "open_drawer",
+                "instruction": "Open the drawer",
+                "task_success": False,
+                "elapsed_s": 5.0,
+            }), encoding="utf-8")
+            link_run = root / "linked_1796000215_3333cccc"
+            (external / "result.json").write_text(json.dumps({
+                "integration": "calvin",
+                "task_id": "turn_on_led",
+                "instruction": "Turn on LED",
+                "task_success": True,
+                "elapsed_s": 3.0,
+            }), encoding="utf-8")
+            link_run.symlink_to(external)
+
+            # 2b) Create a failed launch with no run_dir so pending-launch archive/delete is covered too.
+            failed_lid = "calvin_1796000218_5555eeee"
+            (studio_dir / f"{failed_lid}.json").write_text(json.dumps({
+                "launch_id": failed_lid,
+                "pid": 99999998,
+                "started_at": 1796000218,
+                "integration": "calvin",
+                "task": "open_drawer",
+                "instruction": "Failed launch",
+            }), encoding="utf-8")
+            (studio_dir / f"{failed_lid}.log").write_text("boom\n", encoding="utf-8")
+
+            # 3) Create a running (live) launch record to verify 409 guardrails.
+            live_lid = "libero_1796000220_4444dddd"
+            (studio_dir / f"{live_lid}.json").write_text(json.dumps({
+                "launch_id": live_lid,
+                "pid": os.getpid(),
+                "started_at": 1796000220,
+                "integration": "libero",
+                "task": "libero_spatial/pick_bowl",
+                "instruction": "Live run",
+            }), encoding="utf-8")
+            (studio_dir / f"{live_lid}.log").write_text("starting...\n", encoding="utf-8")
+
+            # 4) Create a movie-only parent run containing a nested child run to verify parent deletion is refused.
+            bundle = root / "bundle_parent"
+            (bundle / "videos").mkdir(parents=True)
+            (bundle / "videos" / "clip.mp4").write_bytes(b"fake-video")
+            nested_child = bundle / "child_run"
+            nested_child.mkdir(parents=True)
+            (nested_child / "result.json").write_text(json.dumps({
+                "integration": "calvin",
+                "task_id": "open_drawer",
+                "task_success": True,
+            }), encoding="utf-8")
+
+            # 5) Create colliding `foo` (key="run/foo") and `run/foo` (directory="run/foo") to verify exact key priority.
+            flat_foo = root / "foo"
+            flat_foo.mkdir()
+            (flat_foo / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/t1",
+                "task_success": True,
+            }), encoding="utf-8")
+            nested_foo = root / "run" / "foo"
+            nested_foo.mkdir(parents=True)
+            (nested_foo / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/t2",
+                "task_success": True,
+            }), encoding="utf-8")
+
+            app = create_app(root)
+
+            # Starlette < 0.44 does not accept TestClient(client=...); set loopback client in ASGI scope.
+            class _LoopbackASGI:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope.get("type") in ("http", "websocket"):
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await self._inner(scope, receive, send)
+
+            with TestClient(_LoopbackASGI(app), base_url="http://127.0.0.1:8770") as client:
+                with patch.object(runs.jobs, "is_running", side_effect=lambda rec: rec.get("launch_id") == live_lid):
+                    # Archive r1 via HTTP API.
+                    key1 = f"run/{r1.name}"
+                    res = client.post("/api/runs/archive", json={"key": key1, "archived": True})
+                    self.assertEqual(res.status_code, 200, res.text)
+                    self.assertTrue(res.json()["archived"])
+                    self.assertTrue(r1.is_dir())  # Archive never removes disk artifacts.
+
+                    listing = client.get("/api/runs").json()
+                    # .studio/archived.json must never be misread as a pending launch record.
+                    self.assertTrue(all(item.get("id") or item.get("launch_id") for item in listing["runs"]))
+                    by_key = {item["key"]: item for item in listing["runs"]}
+                    r2_item = next(item for item in listing["runs"] if item.get("directory") == "exp_group/calvin_1796000210_2222bbbb")
+                    self.assertTrue(by_key[key1]["archived"])
+                    self.assertFalse(r2_item["archived"])
+                    # External symlinks are never exposed or deletable as runs.
+                    self.assertNotIn(f"run/{link_run.name}", by_key)
+                    # Archived runs remain counted in overall usage totals.
+                    self.assertGreaterEqual(listing["totals"]["overall"]["runs"], 3)
+
+                    # CLI list filtering: active by default, --archived, --all.
+                    bench = service.Workbench(root)
+                    parser = wb_cli.build_parser()
+                    args_default = parser.parse_args(["runs", "list", "--runs-root", str(root)])
+                    args_arch = parser.parse_args(["runs", "list", "--runs-root", str(root), "--archived"])
+                    args_all = parser.parse_args(["runs", "list", "--runs-root", str(root), "--all"])
+                    self.assertFalse(args_default.archived)
+                    self.assertTrue(args_arch.archived)
+                    self.assertTrue(args_all.all)
+
+                    # Restore r1 via CLI handler.
+                    wb_cli._runs_archive(bench, parser.parse_args(["runs", "unarchive", r1.name]))
+                    self.assertFalse(bench.find_run(r1.name)["archived"])
+                    wb_cli._runs_archive(bench, parser.parse_args(["runs", "archive", r1.name]))
+                    self.assertTrue(bench.find_run(r1.name)["archived"])
+
+                    # Live run cannot be archived or deleted (HTTP 409).
+                    live_key = f"launch/{live_lid}"
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": live_key, "archived": True}).status_code,
+                        409,
+                    )
+                    self.assertEqual(client.delete(f"/api/runs?key={live_key}").status_code, 409)
+
+                    # Non-loopback host rejected (HTTP 403).
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": key1, "archived": False},
+                                    headers={"Host": "example.com"}).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.delete(f"/api/runs?key={key1}", headers={"Host": "example.com"}).status_code,
+                        403,
+                    )
+
+                    # Disk usage reports accurate bytes matching actual deletion (including cached preview video).
+                    usage = client.get(f"/api/runs/disk-usage?key={key1}")
+                    self.assertEqual(usage.status_code, 200, usage.text)
+                    expected_bytes = usage.json()["bytes"]
+                    self.assertGreater(expected_bytes, 0)
+                    self.assertFalse(usage.json()["running"])
+
+                    # Canonical key `run/foo` resolves unambiguously to flat `foo` despite sibling `run/foo` directory.
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": "run/foo", "archived": True}).status_code,
+                        200,
+                    )
+                    self.assertTrue(bench.find_run("run/foo")["archived"])
+                    self.assertFalse(bench.find_run(next(
+                        r["key"] for r in bench.runs() if r.get("directory") == "run/foo"
+                    ))["archived"])
+
+                    # Deleting a directory containing nested runs is refused (HTTP 409) without removing child runs.
+                    self.assertEqual(client.delete("/api/runs?key=run/bundle_parent").status_code, 409)
+                    self.assertTrue(nested_child.is_dir())
+
+                    # CLI delete refuses without --yes.
+                    with self.assertRaisesRegex(ValueError, "--yes"):
+                        wb_cli._runs_delete(bench, parser.parse_args(["runs", "delete", r1.name]))
+                    self.assertTrue(r1.is_dir())
+
+                    # Permanent delete removes run dir, launch json/log, cached mp4, and archive entry.
+                    deleted = client.delete(f"/api/runs?key={key1}")
+                    self.assertEqual(deleted.status_code, 200, deleted.text)
+                    self.assertEqual(deleted.json()["freed_bytes"], expected_bytes)
+                    self.assertFalse(r1.exists())
+                    self.assertFalse((studio_dir / f"{lid}.json").exists())
+                    self.assertFalse((studio_dir / f"{lid}.log").exists())
+                    self.assertFalse(cached_mp4.exists())
+                    self.assertNotIn(key1, runs.load_archived(root))
+                    self.assertTrue(r2.is_dir())
+
+                    # Deleting a nested run removes only that run directory and keeps its parent experiment folder.
+                    r2_del = client.delete(f"/api/runs?key={r2_item['key']}")
+                    self.assertEqual(r2_del.status_code, 200, r2_del.text)
+                    self.assertFalse(r2.exists())
+                    self.assertTrue(exp_dir.is_dir())
+
+                    # Archiving then deleting a failed pending launch cleans up its .studio files.
+                    failed_key = f"launch/{failed_lid}"
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": failed_key, "archived": True}).status_code,
+                        200,
+                    )
+                    self.assertEqual(client.delete(f"/api/runs?key={failed_key}").status_code, 200)
+                    self.assertFalse((studio_dir / f"{failed_lid}.json").exists())
+                    self.assertFalse((studio_dir / f"{failed_lid}.log").exists())
+                    self.assertNotIn(failed_key, runs.load_archived(root))
+
+                    # External symlink target stays untouched and cannot be deleted via API.
+                    self.assertEqual(client.delete(f"/api/runs?key=run/{link_run.name}").status_code, 404)
+                    self.assertTrue((external / "important.txt").is_file())
+
+                    # An external symlink for .studio/video-cache must never be sized or deleted.
+                    ext_cache = Path(tmp) / "external_video_cache"
+                    ext_cache.mkdir()
+                    r_cache_test = root / "libero_1796000400_5555eeee"
+                    (r_cache_test / "environment" / "images").mkdir(parents=True)
+                    (r_cache_test / "result.json").write_text(json.dumps({
+                        "integration": "libero",
+                        "task_id": "libero_spatial/cache_test",
+                        "task_success": True,
+                        "episode_identity": {"environment": {"control_frequency_hz": 20}},
+                    }), encoding="utf-8")
+                    (r_cache_test / "environment" / "images" / "f0.png").write_bytes(b"fake-png-ext-0")
+                    (r_cache_test / "environment" / "images" / "f1.png").write_bytes(b"fake-png-ext-1")
+                    (r_cache_test / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                        {"type": "observation_sampled", "native_step": 0, "captured_at": 1.0,
+                         "image_paths": {"agentview": "environment/images/f0.png"}},
+                        {"type": "observation_sampled", "native_step": 8, "captured_at": 1.4,
+                         "image_paths": {"agentview": "environment/images/f1.png"}},
+                    ]) + "\n", encoding="utf-8")
+                    import shutil as _shutil
+                    vc_dir = studio_dir / "video-cache"
+                    if vc_dir.is_dir():
+                        _shutil.rmtree(vc_dir)
+                    vc_dir.symlink_to(ext_cache)
+                    ext_src = recordings.sources(r_cache_test, runs_root=root.resolve())["agentview"]
+                    ext_mp4 = recordings.video_path(ext_src, ext_cache)
+                    ext_mp4.write_bytes(b"outside-cache-video-data" * 50)
+                    ext_usage = client.get(f"/api/runs/disk-usage?key=run/{r_cache_test.name}").json()["bytes"]
+                    self.assertEqual(ext_usage, runs.tree_size_bytes(r_cache_test))
+                    self.assertEqual(client.delete(f"/api/runs?key=run/{r_cache_test.name}").status_code, 200)
+                    self.assertTrue(ext_mp4.is_file())
 
 
 if __name__ == "__main__":

@@ -28,6 +28,11 @@
         <input class="sb-search" id="sidebarSearch" type="search" placeholder="筛选运行记录…" aria-label="筛选运行记录" />
       </div>
 
+      <div class="sb-filter-row" id="sidebarFilter" role="tablist" aria-label="运行视图切换">
+        <button class="sb-filter-btn active" type="button" role="tab" aria-selected="true" data-filter="active">活跃</button>
+        <button class="sb-filter-btn" type="button" role="tab" aria-selected="false" data-filter="archived">已归档</button>
+      </div>
+
       <div class="sb-scroll" id="runList"></div>
 
       <div class="sb-foot">
