@@ -77,7 +77,15 @@ def _ending(result: dict | None, native: dict, calls: list[dict], policy: dict, 
             "native_outcome": native, "verification": verification, "steps": steps, "step_limit": budget, "chain": chain}
 
 
-def build(run_dir: Path) -> dict[str, Any]:
+_LIVE_CALL_FIELDS = (
+    "index", "phase", "start_step", "observed_steps", "attempt", "max_attempts",
+    "started_at", "attempt_started_at", "api_latency_s", "execution_started_at",
+    "model", "tool", "note", "horizon", "executed_steps", "current_step",
+    "last_error", "updated_at",
+)
+
+
+def build(run_dir: Path, *, live: bool | None = None) -> dict[str, Any]:
     root = run_dir / "direct"
     policy = base._read_json(root / "policy.json") or {}
     events = base._jsonl(run_dir / "trajectory.jsonl")
@@ -90,10 +98,10 @@ def build(run_dir: Path) -> dict[str, Any]:
     frames = [{"step": f["step"], "t": f.get("captured_at"), "proprio": f.get("proprio"),
                "images": f.get("images") or sampled.get(int(f["step"]), {})}
               for f in base._jsonl(root / "frames.jsonl")]
-    live = base._is_live(run_dir, result, monitor)
+    is_live = base._is_live(run_dir, result, monitor) and (live is not False)
     # Read live_state.json BEFORE calls.jsonl (writer appends calls.jsonl first, then clears
     # live_state.json) so a concurrent inference completion never drops the active call.
-    raw_live_call = base._read_json(root / "live_state.json") if live else None
+    raw_live_call = base._read_contained_json(run_dir, "direct/live_state.json") if is_live else None
     calls = []
     groups = _attempt_usage(run_dir)
     for record in base._jsonl(root / "calls.jsonl"):
@@ -125,7 +133,7 @@ def build(run_dir: Path) -> dict[str, Any]:
     t0 = monitor.get("started_at") or deployment.get("started_at") or policy.get("started_at")
     t_end = monitor.get("finished_at") or (result or {}).get("finished_at")
     live_call = (
-        raw_live_call
+        {k: raw_live_call.get(k) for k in _LIVE_CALL_FIELDS if k in raw_live_call}
         if isinstance(raw_live_call, dict) and isinstance(raw_live_call.get("index"), int) and raw_live_call["index"] > len(calls)
         else None
     )
@@ -135,7 +143,7 @@ def build(run_dir: Path) -> dict[str, Any]:
     except OSError:
         accounting = {}
     return {
-        "kind": "direct", "t0": t0, "t_end": t_end, "server_now": time.time(), "live": live,
+        "kind": "direct", "t0": t0, "t_end": t_end, "server_now": time.time(), "live": is_live,
         "instruction": policy.get("instruction") or (result or {}).get("instruction") or monitor.get("instruction"),
         "default_instruction": (
             (identity.get("metadata") or {}).get("instruction")
@@ -145,7 +153,7 @@ def build(run_dir: Path) -> dict[str, Any]:
         "deployment": base._deployment_summary(deployment),
         "stages": base._stages(
             run_dir, events, base._spans(run_dir), frames, first_request, result,
-            live=live, direct=True, policy=policy,
+            live=is_live, direct=True, policy=policy,
         ),
         "live_call": live_call,
         "usage_by_phase": accounting.get("usage_by_phase"),

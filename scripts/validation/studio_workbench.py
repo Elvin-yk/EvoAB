@@ -1496,6 +1496,7 @@ class StudioWorkbenchTests(unittest.TestCase):
             )
 
             # Phase D: Once rounds.jsonl records iteration 0, stale live_state for iteration 0 must NOT duplicate the round.
+            # Also verify a non-robot tool failure recorded only in tool_events marks status="failed".
             (run_dir / "agent" / "rounds.jsonl").write_text(json.dumps({
                 "iteration": 0,
                 "started_at": 1025.2,
@@ -1507,12 +1508,18 @@ class StudioWorkbenchTests(unittest.TestCase):
                 "tool_calls": [
                     {"id": "call_a", "name": "capture_scene", "arguments": {"cameras": ["agentview"]}},
                     {"id": "call_b", "name": "move", "arguments": {"position": [0.1, 0.0, 1.0]}},
+                    {"id": "call_err", "name": "read_note", "arguments": {"path": "missing.txt"}},
                 ],
-                "tool_events": [],
+                "tool_events": [
+                    {"tool_call_id": "call_err", "name": "read_note", "status": "error", "detail": "file not found", "duration_ms": 12},
+                ],
             }) + "\n", encoding="utf-8")
             tr_d = trace.build_trace(run_dir)
             self.assertEqual(len(tr_d["rounds"]), 1)
             self.assertTrue(tr_d["rounds"][0]["complete"])
+            by_name_d = {c["name"]: c for c in tr_d["calls"]}
+            self.assertEqual(by_name_d["read_note"]["status"], "failed")
+            self.assertFalse(by_name_d["read_note"]["success"])
 
             # Phase E: Fallback live executions from trajectory.jsonl without live_state.json are preserved.
             (run_dir / "agent" / "live_state.json").unlink()
@@ -1534,21 +1541,55 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertFalse(tr_f["live"])
             self.assertEqual(len(tr_f["rounds"]), 1)
 
-            # Phase G: External symlinks for service.log / effective_prompt.md are never read by trace previews.
+            # Phase G: External symlinks for service.log / effective_prompt.md / agent/live_state.json are never read.
             outside = root / "outside_secret.txt"
             outside.write_text("TOP_SECRET_OUTSIDE_CONTENT\n", encoding="utf-8")
+            outside_live = root / "outside_live.json"
+            outside_live.write_text(json.dumps({
+                "iteration": 0, "phase": "streaming_reasoning",
+                "streaming_reasoning": "SECRET_LIVE_REASONING", "started_at": 2001.0,
+            }), encoding="utf-8")
             sym_run = root / "libero_1796200902_symlink01"
-            sym_run.mkdir(parents=True)
+            (sym_run / "agent").mkdir(parents=True)
             (sym_run / "monitor.json").write_text(json.dumps({"state": "deploying", "started_at": 2000.0}), encoding="utf-8")
             (sym_run / "deployment.json").write_text(json.dumps({"state": "starting", "runtime": "libero", "started_at": 2000.0}), encoding="utf-8")
             (sym_run / "service.log").symlink_to(outside)
             (sym_run / "effective_prompt.md").symlink_to(outside)
+            (sym_run / "agent" / "live_state.json").symlink_to(outside_live)
             tr_sym = trace.build_trace(sym_run)
             sym_stages = {s["id"]: s for s in tr_sym["stages"]}
             self.assertFalse(sym_stages["deploy"]["detail"]["has_service_log"])
             self.assertIsNone(sym_stages["deploy"]["detail"]["service_log_tail"])
             self.assertIsNone(sym_stages["prompt"]["detail"]["prompt_file"])
             self.assertIsNone(sym_stages["prompt"]["detail"]["prompt_preview"])
+            self.assertEqual(tr_sym["rounds"], [])
+            with self.assertRaises(IndexError):
+                trace.round_detail(sym_run, 0)
+
+            # Phase H: A SIGKILLed managed Studio launch (dead PID in .studio/*.json, no result.json or supervisor.json)
+            # must be reported as live=False by Workbench.trace() and Workbench.round() even with leftover live_state.json.
+            dead_run = root / "libero_1796200903_deadpid01"
+            (dead_run / "agent").mkdir(parents=True)
+            (dead_run / "monitor.json").write_text(json.dumps({"state": "running", "started_at": 3000.0, "model": "gemini-3-8-flash"}), encoding="utf-8")
+            (dead_run / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 0, "phase": "thinking", "started_at": 3001.0,
+            }), encoding="utf-8")
+            studio_dir = root / ".studio"
+            studio_dir.mkdir(exist_ok=True)
+            (studio_dir / "dead_launch_01.json").write_text(json.dumps({
+                "launch_id": "dead_launch_01",
+                "pid": 99999999,
+                "started_at": 3000.0,
+            }), encoding="utf-8")
+            (studio_dir / "dead_launch_01.log").write_text(
+                f"Replay later: evoab replay {dead_run}\n", encoding="utf-8"
+            )
+            wb = service.Workbench(root)
+            tr_dead = wb.trace(dead_run.name)
+            self.assertFalse(tr_dead["live"])
+            self.assertEqual(tr_dead["rounds"], [])
+            with self.assertRaises(service.NotFound):
+                wb.round(dead_run.name, 0)
 
     def test_direct_trace_live_call_and_stages(self):
         with TemporaryDirectory() as tmp:
@@ -1586,6 +1627,7 @@ class StudioWorkbenchTests(unittest.TestCase):
                 "model": "gemini-3-8-flash",
                 "tool": "execute_eef_actions",
                 "updated_at": 525.0,
+                "unexpected_secret": "SHOULD_BE_STRIPPED",
             }), encoding="utf-8")
 
             tr = direct_trace.build(run_dir)
@@ -1594,11 +1636,22 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertIsNotNone(tr["live_call"])
             self.assertEqual(tr["live_call"]["index"], 1)
             self.assertEqual(tr["live_call"]["phase"], "thinking")
+            self.assertNotIn("unexpected_secret", tr["live_call"])
             stages = {s["id"]: s for s in tr["stages"]}
             self.assertEqual(stages["deploy"]["status"], "done")
             self.assertEqual(stages["prompt"]["status"], "done")
             self.assertEqual(stages["prompt"]["detail"]["prompt_file"], "direct/prompt.md")
             self.assertIn("Panda arm", stages["prompt"]["detail"]["prompt_preview"])
+
+            # External symlink for direct/live_state.json must be refused.
+            outside_direct = Path(tmp).resolve() / "outside_direct_live.json"
+            outside_direct.write_text(json.dumps({"index": 1, "phase": "thinking", "note": "OUTSIDE"}), encoding="utf-8")
+            (run_dir / "direct" / "live_state.json").unlink()
+            (run_dir / "direct" / "live_state.json").symlink_to(outside_direct)
+            tr_sym_direct = direct_trace.build(run_dir)
+            self.assertIsNone(tr_sym_direct["live_call"])
+            (run_dir / "direct" / "live_state.json").unlink()
+            (run_dir / "direct" / "live_state.json").write_text(json.dumps({"index": 1, "phase": "thinking"}), encoding="utf-8")
 
             # Once calls.jsonl contains inference #1, stale live_state for index 1 is ignored.
             (run_dir / "direct" / "calls.jsonl").write_text(json.dumps({

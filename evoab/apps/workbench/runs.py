@@ -385,6 +385,18 @@ def _match_launches(
     return by_directory, pending
 
 
+def is_run_live(root: Path, run_dir: Path, directories: dict[str, Path] | None = None) -> bool:
+    """Whether ``run_dir`` is still active according to Studio launch records or recent mtime."""
+    resolved_root = root.resolve()
+    resolved_dir = run_dir.resolve()
+    dirs = directories if directories is not None else run_directories(resolved_root)
+    by_dir, _ = _match_launches(resolved_root, dirs, load_launches(resolved_root))
+    launch = by_dir.get(resolved_dir)
+    if launch is not None:
+        return bool(launch.get("alive"))
+    return time.time() - _last_change(resolved_dir) < RUNNING_WINDOW_S
+
+
 def load_archived(root: Path) -> dict[str, float]:
     """Read run-key -> archived_at unix timestamp map from ``.studio/archived.json``."""
     data = _read_json(root / STUDIO_DIR / ARCHIVED_FILE)

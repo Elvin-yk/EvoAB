@@ -515,6 +515,12 @@ def _contained_file(run_dir: Path, relative: str) -> Path | None:
         return None
 
 
+def _read_contained_json(run_dir: Path, relative: str) -> Any:
+    """Read a JSON artifact only when its resolved target stays inside ``run_dir``."""
+    path = _contained_file(run_dir, relative)
+    return _read_json(path) if path is not None else None
+
+
 def _is_live(run_dir: Path, result: dict[str, Any] | None, monitor: dict[str, Any]) -> bool:
     """True while a run has neither finalized nor recorded a terminal supervisor/monitor state."""
     if result is not None or recording_only(run_dir, result):
@@ -848,7 +854,7 @@ def _native_timeline(
     # Read live_state.json BEFORE rounds.jsonl (writer appends rounds.jsonl first, then
     # updates live_state.json to between_rounds) so a concurrent round transition never
     # drops the newly completed round.
-    live_state = _read_json(run_dir / "agent/live_state.json") if live else None
+    live_state = _read_contained_json(run_dir, "agent/live_state.json") if live else None
     rows = _jsonl(run_dir / "agent/rounds.jsonl")
     llm_calls = _native_model_calls(run_dir)
     registered = {tool["name"] for tool in (_read_json(run_dir / "tools.json") or [])}
@@ -889,14 +895,22 @@ def _native_timeline(
             result = execution.get("output")
             detail = json.dumps(result, ensure_ascii=False) if result is not None else event.get("detail")
             robot = bool(execution) or name in registered
+            exec_success = execution.get("success")
+            event_success = (event["status"] == "ok") if event.get("status") else None
+            if exec_success is False or event_success is False:
+                call_success: bool | None = False
+            elif exec_success is not None:
+                call_success = exec_success
+            else:
+                call_success = event_success
             calls.append({"call_id": key, "provider_call_id": tool.get("id"), "transport_id": match,
                           "round": index, "name": name, "arguments": arguments, "executor": "robot" if robot else "agent",
-                          "status": "failed" if execution.get("success") is False else "completed",
+                          "status": "failed" if call_success is False else "completed",
                           "issued_at": queued_at if queued_at is not None else began, "queued_at": queued_at,
                           "started_at": began, "finished_at": finished,
                           "duration_s": round(duration, 4) if duration is not None else None,
                           "queue_wait_s": queue_wait,
-                          "success": execution.get("success", event["status"] == "ok" if event.get("status") else None),
+                          "success": call_success,
                           "result": describe_item({"type": "function_call_output", "call_id": key, "output": detail}) if detail else None,
                           "robot": _robot_summary(result) if result else None, "nested": [],
                           "service_calls": _service_calls(spans, began, finished), "used_in_round": None})
@@ -1220,7 +1234,7 @@ def verification_chain_line(verdict: bool | None, verification: dict[str, Any] |
     return "环境验证器判定：无判定。"
 
 
-def build_trace(run_dir: Path) -> dict[str, Any]:
+def build_trace(run_dir: Path, *, live: bool | None = None) -> dict[str, Any]:
     events = _jsonl(run_dir / "trajectory.jsonl")
     spans = _spans(run_dir)
     frames = _frames(run_dir, events=events)
@@ -1234,11 +1248,11 @@ def build_trace(run_dir: Path) -> dict[str, Any]:
     except OSError:
         accounting = {}
 
-    live = _is_live(run_dir, result, monitor)
+    is_live = _is_live(run_dir, result, monitor) and (live is not False)
     agent, model = _identity(run_dir, result or {}, monitor)
     executions, links = _robot_executions(events, native=agent == "native")
     if agent == "native":
-        rounds, calls = _native_timeline(run_dir, model, executions, spans, live=live)
+        rounds, calls = _native_timeline(run_dir, model, executions, spans, live=is_live)
     else:
         rounds, calls = _exchange_timeline(run_dir, executions, links, _agent_activity(events), spans)
     t0 = monitor.get("started_at") or deployment.get("started_at") or (rounds[0]["started_at"] if rounds else None)
@@ -1250,7 +1264,7 @@ def build_trace(run_dir: Path) -> dict[str, Any]:
         "t0": t0,
         "t_end": end_at,
         "server_now": time.time(),
-        "live": live,
+        "live": is_live,
         "instruction": (result or {}).get("instruction") or monitor.get("instruction"),
         "default_instruction": (
             (identity.get("metadata") or {}).get("instruction")
@@ -1261,7 +1275,7 @@ def build_trace(run_dir: Path) -> dict[str, Any]:
         "control_hz": (identity.get("environment") or {}).get("control_frequency_hz"),
         "deployment": _deployment_summary(deployment),
         "usage_by_phase": accounting.get("usage_by_phase"),
-        "stages": _stages(run_dir, events, spans, frames, rounds[0]["started_at"] if rounds else None, result, live=live),
+        "stages": _stages(run_dir, events, spans, frames, rounds[0]["started_at"] if rounds else None, result, live=is_live),
         "rounds": rounds,
         "calls": calls,
         "frames": frames,
@@ -1523,16 +1537,16 @@ def _ending(run_dir: Path, result: dict[str, Any] | None, native: dict, rounds: 
     }
 
 
-def round_detail(run_dir: Path, index: int) -> dict[str, Any]:
+def round_detail(run_dir: Path, index: int, *, live: bool | None = None) -> dict[str, Any]:
     """Everything sent and received in one round, untruncated."""
     result_record = read_run_records(run_dir).result
     monitor = _read_json(run_dir / "monitor.json") or {}
-    live = _is_live(run_dir, result_record, monitor)
+    is_live = _is_live(run_dir, result_record, monitor) and (live is not False)
     if _identity(run_dir, result_record or {}, monitor)[0] == "native":
         # Read live_state.json BEFORE rounds.jsonl to stay consistent with writer order.
-        live_state = _read_json(run_dir / "agent/live_state.json") if live else None
+        live_state = _read_contained_json(run_dir, "agent/live_state.json") if is_live else None
         rows = _jsonl(run_dir / "agent/rounds.jsonl")
-        if index == len(rows) and live:
+        if index == len(rows) and is_live:
             if (
                 isinstance(live_state, dict)
                 and live_state.get("iteration") == index

@@ -25,6 +25,8 @@
     launchLog: "",
     traceSeq: 0,
     traceLoadingId: null,
+    traceReloadRequested: false,
+    finalTraceFetchedKey: null,
   };
 
   function clearTracePoll() {
@@ -81,6 +83,8 @@
     clearLiveTick();
     Stage.traceSeq += 1;
     Stage.traceLoadingId = null;
+    Stage.traceReloadRequested = false;
+    Stage.finalTraceFetchedKey = null;
     Stage.run = null;
     Stage.trace = null;
     Stage.videos = null;
@@ -129,12 +133,14 @@
     const same = Stage.run.key === run.key || (Stage.run.launch_id && Stage.run.launch_id === run.launch_id);
     if (!same) return;
     const promoted = !Stage.run.id && Boolean(run.id);
+    const wasLive = isLive(Stage.run);
     Stage.run = run;
     syncLiveTick();
     if (promoted) {
       clearStartPoll();
       if (location.hash !== `#${run.key}`) history.replaceState(null, "", `#${run.key}`);
       Stage.trace = null;
+      Stage.finalTraceFetchedKey = null;
       Stage.follow = true;
       loadTraceForRun(run);
       loadVideosForRun(run);
@@ -144,10 +150,13 @@
       loadLaunchLogText(run);
       scheduleStartPoll(run);
     } else {
+      const becameTerminal = wasLive && !isLive(run);
+      const staleLiveTrace = !isLive(run) && Boolean(Stage.trace?.live) && Stage.finalTraceFetchedKey !== run.key;
       const stalePendingVerif = Stage.trace?.ending?.verification?.status === "pending"
         && run.verification && run.verification.status !== "pending";
-      if (stalePendingVerif) {
-        loadTraceForRun(run);
+      if (becameTerminal || staleLiveTrace || stalePendingVerif) {
+        clearTracePoll();
+        loadTraceForRun(run, { force: true, finalRefresh: !isLive(run) });
       }
       loadVideosForRun(run);
       renderHeaderAndInspector(true);
@@ -200,7 +209,7 @@
     }
   }
 
-  function scheduleTracePoll(run, liveFlag) {
+  function scheduleTracePoll(run) {
     clearTracePoll();
     if (Stage.run?.id !== run.id) return;
     if (isLive(Stage.run)) {
@@ -208,7 +217,7 @@
         Stage.pollTimer = null;
         if (Stage.run?.id !== run.id || !isLive(Stage.run)) return;
         if (document.hidden) {
-          scheduleTracePoll(Stage.run, liveFlag);
+          scheduleTracePoll(Stage.run);
           return;
         }
         loadTraceForRun(Stage.run);
@@ -216,11 +225,15 @@
     }
   }
 
-  async function loadTraceForRun(run) {
-    if (Stage.traceLoadingId === run.id) return;
+  async function loadTraceForRun(run, { force = false, finalRefresh = false } = {}) {
+    if (Stage.traceLoadingId === run.id) {
+      if (force) Stage.traceReloadRequested = true;
+      return;
+    }
     clearTracePoll();
     const seq = ++Stage.traceSeq;
     Stage.traceLoadingId = run.id;
+    Stage.traceReloadRequested = false;
     const first = !Stage.trace;
     let data = null;
     try {
@@ -233,13 +246,21 @@
         put(body, el("div", { class: "run-stage" },
           el("div", { class: "notice error", text: `运行记录读取失败：${err.message}` })));
       }
-      scheduleTracePoll(run, isLive(Stage.run) || Boolean(Stage.trace?.live));
+      if (Stage.traceReloadRequested) {
+        Stage.traceReloadRequested = false;
+        loadTraceForRun(Stage.run, { finalRefresh: !isLive(Stage.run) });
+        return;
+      }
+      scheduleTracePoll(run);
       return;
     }
     if (seq === Stage.traceSeq) Stage.traceLoadingId = null;
     if (seq !== Stage.traceSeq || Stage.run?.id !== run.id) return;
     if (typeof data.server_now === "number") {
       data._clockOffset = Date.now() / 1000 - data.server_now;
+    }
+    if (finalRefresh && !isLive(Stage.run)) {
+      Stage.finalTraceFetchedKey = Stage.run.key;
     }
     Stage.trace = data;
     const frames = data.frames || [];
@@ -260,7 +281,17 @@
     if (!data.live && isLive(Stage.run)) {
       App.refreshRuns().catch(() => {});
     }
-    scheduleTracePoll(run, Boolean(data.live));
+    if (Stage.traceReloadRequested) {
+      Stage.traceReloadRequested = false;
+      loadTraceForRun(Stage.run, { finalRefresh: !isLive(Stage.run) });
+      return;
+    }
+    if (!isLive(Stage.run) && data.live && Stage.finalTraceFetchedKey !== Stage.run.key) {
+      // Request started while live and settled after run turned terminal: fetch final trace once.
+      loadTraceForRun(Stage.run, { finalRefresh: true });
+      return;
+    }
+    scheduleTracePoll(run);
   }
 
   function renderActiveRun(autoFollow = false) {
