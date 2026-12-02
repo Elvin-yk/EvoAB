@@ -21,6 +21,21 @@ NAME = "move_base"
 POLICY = ToolExecutionPolicy(resource_key="episode", return_mode="background", concurrency="exclusive", mutates_world=True)
 
 
+def _move_base_properties() -> dict[str, dict]:
+    """Flatten Pydantic optional union fields so strict function-calling APIs see a top-level type."""
+    properties: dict[str, dict] = {}
+    for key, prop in BaseMoveRequest.model_json_schema()["properties"].items():
+        if "anyOf" in prop and "type" not in prop:
+            non_null = [branch for branch in prop["anyOf"] if branch.get("type") != "null"]
+            merged = {k: v for k, v in prop.items() if k not in ("anyOf", "default")}
+            if len(non_null) == 1:
+                merged.update(non_null[0])
+            properties[key] = merged
+        else:
+            properties[key] = prop
+    return properties
+
+
 class BaseTools(ToolProvider):
     provider_id = "base"
 
@@ -66,7 +81,7 @@ class BaseTools(ToolProvider):
             f"Profiles give speed limits and arrival tolerances: {profiles}. max_steps includes braking and "
             "is capped by remaining episode steps. Inspect feedback.reached, stop_confirmed and measured_displacement. "
             "Returns the measured state and the final scene image when available.",
-            schema(BaseMoveRequest.model_json_schema()["properties"]))
+            schema(_move_base_properties()))
         return bind_tools([spec], provider_id=self.provider_id, handlers={NAME: self.move_base}, invoke=self.episode.invoke)
 
     def move_base(self, dx_m: float = 0, dy_m: float = 0, dyaw_rad: float = 0, profile: Profile = "standard",
