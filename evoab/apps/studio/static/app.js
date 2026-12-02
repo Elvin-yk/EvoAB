@@ -53,8 +53,6 @@ function toast(message, error = false) {
 const ICONS = {
   sidebar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>',
   plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
-  sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
-  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
   cube: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 7l9 5 9-5-9-5z"/><path d="M3 17l9 5 9-5M3 12l9 5 9-5"/></svg>',
   map: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-6 6-3-3-4 4"/></svg>',
   sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="var(--bg)"/><circle cx="15" cy="12" r="2" fill="var(--bg)"/><circle cx="11" cy="18" r="2" fill="var(--bg)"/></svg>',
@@ -62,6 +60,9 @@ const ICONS = {
   chart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h16M7 16v-5M12 16V7M17 16v-8"/></svg>',
   chevDown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
   arrowUp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
+  arrowDown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
   filter: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M7 12h10M10 18h4"/></svg>',
   bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
   bolt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg>',
@@ -250,7 +251,6 @@ async function openFileModal(run, relPath) {
 // ── Application State ───────────────────────────────────────────────────────
 
 const S = {
-  theme: localStorage.getItem("evoab_theme") || "light",
   sidebarCollapsed: false,
   sidebarQuery: "",
   config: null,
@@ -458,11 +458,17 @@ function renderSidebar() {
     put(list, el("div", { class: "sb-empty", text: S.runs.length ? "没有匹配的运行记录" : "还没有运行记录\n点上方「+ 新运行」启动" }));
   } else {
     const nodes = [];
+    const activeRun = S.route.page === "run" ? (findRun(S.route.arg) || Stage.run) : null;
     for (const [label, items] of groups) {
       nodes.push(el("div", { class: "sb-group-label", text: label }));
       for (const r of items) {
-        const isAct = S.route.page === "run" && Stage.run && (Stage.run.key === r.key || (r.launch_id && Stage.run.launch_id === r.launch_id));
-        const sub = [runTarget(r), r.method_id || "—", r.model || "—"].join(" · ");
+        const isAct = Boolean(activeRun && (activeRun.key === r.key || (r.launch_id && activeRun.launch_id === r.launch_id)));
+        const sub = [
+          runTarget(r),
+          r.method_id || "—",
+          r.verdict_source === "vlm" ? "VLM判定" : (r.custom_instruction ? "自定义" : null),
+          r.model || "—",
+        ].filter(Boolean).join(" · ");
         nodes.push(el("button", {
           class: `sb-item${isAct ? " active" : ""}`,
           type: "button",
@@ -478,11 +484,6 @@ function renderSidebar() {
     }
     put(list, ...nodes);
   }
-
-  document.documentElement.dataset.theme = S.theme;
-  $("themeLabel").textContent = S.theme === "dark" ? "深色外观" : "浅色外观";
-  const ti = $("btnTheme").querySelector(".btn-ico");
-  if (ti) ti.innerHTML = S.theme === "dark" ? ICONS.moon : ICONS.sun;
 
   const readyCount = launchableTargets().length;
   $("sidebarMeta").textContent = `${readyCount} 个评测集就绪 · ${S.runs.length} 次运行`;
@@ -748,7 +749,7 @@ async function renderNewRun() {
 
   // Subtle footer row (advanced options & quick shortcuts)
   const foot = el("div", { class: "new-run-foot" },
-    el("span", { text: "Benchmark 仅提供物理场景，指令完全由你决定；启动后进入大视窗 + 完整记录视图。" }),
+    el("span", { text: "Benchmark 仅提供物理场景，指令完全由你决定；自定义指令结束后将自动触发 VLM 视觉判分。" }),
     el("div", { class: "new-run-foot-links" },
       el("button", {
         class: "text-link", type: "button",
@@ -1474,7 +1475,8 @@ function parseHash() {
   const [raw, qs = ""] = full.split("?");
   const params = new URLSearchParams(qs);
   const tab = params.get("tab");
-  if (tab === "steps" || tab === "details") Stage.tab = tab;
+  if (tab === "details") Stage.detailsOpen = true;
+  else if (tab === "steps") Stage.detailsOpen = false;
   const [head, ...rest] = raw.split("/");
   if (head === "run" || head === "launch") {
     return { page: "run", arg: head === "launch" ? raw : rest.join("/") };
@@ -1534,7 +1536,9 @@ function bindShellEvents() {
   $("btnToggleSidebar").innerHTML = ICONS.sidebar;
   $("btnOpenSidebar").innerHTML = ICONS.sidebar;
   $("btnNewRun").querySelector(".btn-ico").innerHTML = ICONS.plus;
-  $("btnFilterKey").innerHTML = ICONS.filter;
+  $("btnFilterKey").querySelector(".chip-ico").innerHTML = ICONS.filter;
+  $("btnToggleDetails").querySelector(".chip-chev").innerHTML = ICONS.chevDown;
+  $("btnToLatest").innerHTML = ICONS.arrowDown;
   $("lightboxClose").innerHTML = ICONS.close;
   for (const elIcon of document.querySelectorAll(".nav-ico[data-icon]")) {
     elIcon.innerHTML = ICONS[elIcon.dataset.icon] || "";
@@ -1545,15 +1549,19 @@ function bindShellEvents() {
   $("btnNewRun").onclick = () => { location.hash = "#new"; };
   $("sidebarSearch").oninput = (e) => { S.sidebarQuery = e.target.value; renderSidebar(); };
 
-  $("btnTheme").onclick = () => {
-    S.theme = S.theme === "dark" ? "light" : "dark";
-    localStorage.setItem("evoab_theme", S.theme);
-    renderSidebar();
-  };
-
-  $("tabSteps").onclick = () => { Stage.tab = "steps"; StageUI.renderInspector(); };
-  $("tabDetails").onclick = () => { Stage.tab = "details"; StageUI.renderInspector(); };
+  $("btnToggleDetails").onclick = () => { Stage.detailsOpen = !Stage.detailsOpen; StageUI.renderInspector(); };
   $("btnFilterKey").onclick = () => { Stage.filterKey = !Stage.filterKey; StageUI.renderInspector(); };
+  $("btnToLatest").onclick = () => {
+    const body = $("inspectorBody");
+    if (body) body.scrollTo({ top: body.scrollHeight, behavior: "smooth" });
+  };
+  $("inspectorBody").addEventListener("scroll", () => {
+    const body = $("inspectorBody");
+    const btn = $("btnToLatest");
+    if (!body || !btn) return;
+    const fromBottom = body.scrollHeight - body.scrollTop - body.clientHeight;
+    btn.hidden = fromBottom < 140;
+  });
 
   $("lightboxClose").onclick = closeLightbox;
   $("lightbox").onclick = (e) => { if (e.target === $("lightbox")) closeLightbox(); };
@@ -1571,7 +1579,6 @@ window.App = { refreshRuns, prefillFromRun };
 
 window.addEventListener("DOMContentLoaded", async () => {
   bindShellEvents();
-  document.documentElement.dataset.theme = S.theme;
   try {
     await loadWorkspace();
   } catch (err) {
