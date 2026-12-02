@@ -1524,6 +1524,32 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertEqual(tr_e["calls"][-1]["name"], "grasp")
             self.assertEqual(tr_e["calls"][-1]["status"], "running")
 
+            # Phase F: Abruptly terminated run (monitor finished_at / supervisor cancelled without result.json)
+            # must report live=False and ignore leftover live_state.json.
+            (run_dir / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 1, "phase": "thinking", "started_at": 1075.0,
+            }), encoding="utf-8")
+            (run_dir / "supervisor.json").write_text(json.dumps({"state": "cancelled"}), encoding="utf-8")
+            tr_f = trace.build_trace(run_dir)
+            self.assertFalse(tr_f["live"])
+            self.assertEqual(len(tr_f["rounds"]), 1)
+
+            # Phase G: External symlinks for service.log / effective_prompt.md are never read by trace previews.
+            outside = root / "outside_secret.txt"
+            outside.write_text("TOP_SECRET_OUTSIDE_CONTENT\n", encoding="utf-8")
+            sym_run = root / "libero_1796200902_symlink01"
+            sym_run.mkdir(parents=True)
+            (sym_run / "monitor.json").write_text(json.dumps({"state": "deploying", "started_at": 2000.0}), encoding="utf-8")
+            (sym_run / "deployment.json").write_text(json.dumps({"state": "starting", "runtime": "libero", "started_at": 2000.0}), encoding="utf-8")
+            (sym_run / "service.log").symlink_to(outside)
+            (sym_run / "effective_prompt.md").symlink_to(outside)
+            tr_sym = trace.build_trace(sym_run)
+            sym_stages = {s["id"]: s for s in tr_sym["stages"]}
+            self.assertFalse(sym_stages["deploy"]["detail"]["has_service_log"])
+            self.assertIsNone(sym_stages["deploy"]["detail"]["service_log_tail"])
+            self.assertIsNone(sym_stages["prompt"]["detail"]["prompt_file"])
+            self.assertIsNone(sym_stages["prompt"]["detail"]["prompt_preview"])
+
     def test_direct_trace_live_call_and_stages(self):
         with TemporaryDirectory() as tmp:
             run_dir = Path(tmp).resolve() / "libero_1796200999_dirlive1"

@@ -90,7 +90,7 @@ def build(run_dir: Path) -> dict[str, Any]:
     frames = [{"step": f["step"], "t": f.get("captured_at"), "proprio": f.get("proprio"),
                "images": f.get("images") or sampled.get(int(f["step"]), {})}
               for f in base._jsonl(root / "frames.jsonl")]
-    live = result is None and not recording_only(run_dir, result)
+    live = base._is_live(run_dir, result, monitor)
     # Read live_state.json BEFORE calls.jsonl (writer appends calls.jsonl first, then clears
     # live_state.json) so a concurrent inference completion never drops the active call.
     raw_live_call = base._read_json(root / "live_state.json") if live else None

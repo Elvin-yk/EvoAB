@@ -501,8 +501,39 @@ def _frames(run_dir: Path, events: list[dict[str, Any]] | None = None) -> list[d
 # -- fixed stages -------------------------------------------------------------
 
 
-def _tail_text(path: Path, *, lines: int = 14, max_chars: int = 2000) -> str:
+def _contained_file(run_dir: Path, relative: str) -> Path | None:
+    """Resolve ``relative`` inside ``run_dir``; refuse symlinks or paths escaping ``run_dir``."""
+    if not relative or ".." in Path(relative).parts:
+        return None
+    try:
+        root = run_dir.resolve()
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            return None
+        return path
+    except OSError:
+        return None
+
+
+def _is_live(run_dir: Path, result: dict[str, Any] | None, monitor: dict[str, Any]) -> bool:
+    """True while a run has neither finalized nor recorded a terminal supervisor/monitor state."""
+    if result is not None or recording_only(run_dir, result):
+        return False
+    if monitor.get("finished_at") is not None:
+        return False
+    supervisor = _read_json(run_dir / "supervisor.json") or {}
+    if supervisor.get("state") in (
+        "finished", "cancelled", "deployment_failed", "environment_failed",
+        "episode_timeout", "evaluator_failed",
+    ):
+        return False
+    return True
+
+
+def _tail_text(path: Path | None, *, lines: int = 14, max_chars: int = 2000) -> str:
     """Read the last lines of a UTF-8 log file without loading huge logs into memory."""
+    if path is None:
+        return ""
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
@@ -536,12 +567,12 @@ def _prompt_metadata(
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Summarize assembled prompt size/excerpt and registered tool names on disk."""
-    prompt_path = run_dir / prompt_file
-    exists = prompt_path.is_file()
+    prompt_path = _contained_file(run_dir, prompt_file)
+    exists = prompt_path is not None
     chars: int | None = None
     lines: int | None = None
     preview: str | None = None
-    if exists:
+    if prompt_path is not None:
         try:
             text = prompt_path.read_text(encoding="utf-8", errors="replace")
             chars = len(text)
@@ -549,7 +580,8 @@ def _prompt_metadata(
             preview = _prompt_preview(text)
         except OSError:
             exists = False
-    raw_tools = (policy or {}).get("tools") if tools_file is None else _read_json(run_dir / tools_file)
+    tools_path = _contained_file(run_dir, tools_file) if tools_file is not None else None
+    raw_tools = (policy or {}).get("tools") if tools_file is None else (_read_json(tools_path) if tools_path else None)
     tool_names: list[str] = []
     if isinstance(raw_tools, list):
         for item in raw_tools:
@@ -558,7 +590,8 @@ def _prompt_metadata(
             name = item.get("name") or (item.get("function") or {}).get("name")
             if isinstance(name, str) and name:
                 tool_names.append(name)
-    initial_obs = _read_json(run_dir / "initial_observation.json")
+    initial_obs_path = _contained_file(run_dir, "initial_observation.json")
+    initial_obs = _read_json(initial_obs_path) if initial_obs_path else None
     initial_cameras = list(initial_obs.get("image_cameras") or []) if isinstance(initial_obs, dict) else []
     return {
         "prompt_file": prompt_file if exists else None,
@@ -606,7 +639,7 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
         ("effective_prompt.md", "codex_base_instructions.md", "codex_user_input.md",
          "tools.json", "initial_observation.json", "robot_resources.json")
     )
-    files = [name for name in candidates if (run_dir / name).exists()]
+    files = [name for name in candidates if _contained_file(run_dir, name) is not None]
     identity = deployment.get("identity") or {}
     deploy_state = deployment.get("state")
     deploy_start = deployment.get("started_at") or started
@@ -620,8 +653,9 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
     else:
         deploy_status = "pending"
 
-    has_service_log = (run_dir / "service.log").is_file()
-    service_log_tail = _tail_text(run_dir / "service.log") if has_service_log and deploy_status in ("running", "failed") else ""
+    service_log_path = _contained_file(run_dir, "service.log")
+    has_service_log = service_log_path is not None
+    service_log_tail = _tail_text(service_log_path) if has_service_log and deploy_status in ("running", "failed") else ""
     runtime_name = deployment.get("runtime") or monitor.get("integration") or "环境"
     image_name = deployment.get("image")
     if image_name:
@@ -657,10 +691,12 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
     prompt_status = "done" if prompt_ready else ("running" if live and observe_status == "done" else "pending")
     prompt_at = opened or ((policy or {}).get("started_at") if direct else None)
     if prompt_at is None and prompt_meta["prompt_file"]:
-        try:
-            prompt_at = (run_dir / prompt_meta["prompt_file"]).stat().st_mtime
-        except OSError:
-            prompt_at = None
+        prompt_path = _contained_file(run_dir, prompt_meta["prompt_file"])
+        if prompt_path is not None:
+            try:
+                prompt_at = prompt_path.stat().st_mtime
+            except OSError:
+                prompt_at = None
 
     agent_at = session or first_request
     agent_status = "done" if agent_at is not None else ("running" if live and prompt_status == "done" else "pending")
@@ -1198,7 +1234,7 @@ def build_trace(run_dir: Path) -> dict[str, Any]:
     except OSError:
         accounting = {}
 
-    live = result is None and not recording_only(run_dir, result)
+    live = _is_live(run_dir, result, monitor)
     agent, model = _identity(run_dir, result or {}, monitor)
     executions, links = _robot_executions(events, native=agent == "native")
     if agent == "native":
@@ -1490,19 +1526,22 @@ def _ending(run_dir: Path, result: dict[str, Any] | None, native: dict, rounds: 
 def round_detail(run_dir: Path, index: int) -> dict[str, Any]:
     """Everything sent and received in one round, untruncated."""
     result_record = read_run_records(run_dir).result
-    if _identity(run_dir, result_record or {}, {})[0] == "native":
+    monitor = _read_json(run_dir / "monitor.json") or {}
+    live = _is_live(run_dir, result_record, monitor)
+    if _identity(run_dir, result_record or {}, monitor)[0] == "native":
         # Read live_state.json BEFORE rounds.jsonl to stay consistent with writer order.
-        live_state = _read_json(run_dir / "agent/live_state.json") if result_record is None else None
+        live_state = _read_json(run_dir / "agent/live_state.json") if live else None
         rows = _jsonl(run_dir / "agent/rounds.jsonl")
-        if index == len(rows) and result_record is None:
+        if index == len(rows) and live:
             if (
                 isinstance(live_state, dict)
                 and live_state.get("iteration") == index
                 and live_state.get("phase") not in (None, "idle", "between_rounds")
             ):
                 incoming: list[dict[str, Any]] = []
-                if index == 0 and (run_dir / "effective_prompt.md").is_file():
-                    prompt_text = (run_dir / "effective_prompt.md").read_text(encoding="utf-8", errors="replace")
+                prompt_path = _contained_file(run_dir, "effective_prompt.md") if index == 0 else None
+                if prompt_path is not None:
+                    prompt_text = prompt_path.read_text(encoding="utf-8", errors="replace")
                     incoming.append(describe_item({"role": "system", "content": prompt_text}, full=True))
                 output: list[dict[str, Any]] = []
                 if live_state.get("streaming_reasoning"):

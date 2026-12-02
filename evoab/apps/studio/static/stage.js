@@ -203,10 +203,10 @@
   function scheduleTracePoll(run, liveFlag) {
     clearTracePoll();
     if (Stage.run?.id !== run.id) return;
-    if (liveFlag || isLive(Stage.run)) {
+    if (isLive(Stage.run)) {
       Stage.pollTimer = setTimeout(() => {
         Stage.pollTimer = null;
-        if (Stage.run?.id !== run.id) return;
+        if (Stage.run?.id !== run.id || !isLive(Stage.run)) return;
         if (document.hidden) {
           scheduleTracePoll(Stage.run, liveFlag);
           return;
@@ -934,8 +934,9 @@
     const cacheWriteTok = u.cache_write_tokens || totals.cache_write_tokens || 0;
     const outputTok = u.output_tokens || totals.output_tokens || 0;
     const reasoningTok = u.reasoning_tokens || totals.reasoning_tokens || 0;
+    const liveNow = isLive(run);
     const completedAgentRounds = direct ? 0 : (tr?.rounds || []).filter((r) => r.complete !== false).length;
-    const hasLiveAgentRound = !direct && Boolean((tr?.rounds || []).some((r) => r.complete === false));
+    const hasLiveAgentRound = !direct && liveNow && Boolean((tr?.rounds || []).some((r) => r.complete === false));
     const requests = u.requests || (direct ? totals.calls : completedAgentRounds) || 0;
 
     // 1. 3 KPI cards
@@ -944,7 +945,7 @@
       : (maxSteps ? `上限 ${maxSteps} 步` : "环境控制步");
     const kpiTokSub = run.usage_complete === false ? "记录不完整" : `${requests} 次调用`;
     const kpiTimeSub = direct
-      ? `${totals.calls || 0} 轮推理${tr?.live_call ? ` · 进行中 #${tr.live_call.index}` : ""}`
+      ? `${totals.calls || 0} 轮推理${liveNow && tr?.live_call ? ` · 进行中 #${tr.live_call.index}` : ""}`
       : `${completedAgentRounds} 轮模型${hasLiveAgentRound ? ` · 第 ${completedAgentRounds + 1} 轮进行中` : ""}`;
 
     const kpiGrid = el("div", { class: "kpi-grid" },
