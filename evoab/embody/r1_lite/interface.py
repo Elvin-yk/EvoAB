@@ -45,7 +45,8 @@ def select_cameras(description: EnvironmentDescription, requested: list[str] | N
 
 
 def robot_description(*, frame: str, period_s: float, max_steps: int, max_step_m: float,
-                      max_step_rad: float, physical_hardware: bool, cameras: Collection[str]) -> EnvironmentDescription:
+                      max_step_rad: float, physical_hardware: bool, cameras: Collection[str],
+                      depth: bool = False) -> EnvironmentDescription:
     # The planner uses the same bounds as the hardware adapter for individual waypoints.
     radius = max(0.1, max_step_m / max_step_rad)
     return EnvironmentDescription(
@@ -61,7 +62,7 @@ def robot_description(*, frame: str, period_s: float, max_steps: int, max_step_m
             for side in ARMS
         ],
         cameras=[CameraDescription(name=name, role="scene" if name == "scene" else "wrist",
-                                   has_depth=False, has_calibration=False)
+                                   has_depth=depth, has_calibration=depth)
                  for name in RGB_CAMERAS if name in cameras],
         control_frequency_hz=1 / period_s,
         max_episode_steps=max_steps,

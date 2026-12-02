@@ -14,7 +14,7 @@ roles:
   main:
     description: Plans and acts with the shared scene, motion, skill and episode tools.
     act: [tools]
-    capabilities: [skills, scene, gripper, {id: base, optional: true}, episode]
+    capabilities: [skills, scene, gripper, {id: base, optional: true}, {id: navigation, optional: true}, episode]
     # A VLA or world-action policy is a tool too: add `hybrid` (actor_act); your own: {id: user_tools, options: {file: my_tools.py}}
     style: full                    # compact: short results for minimal-harness baselines (act: [tools] only)
     initial_observation: false     # put an RGB observation in the first message (needs scene)

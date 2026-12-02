@@ -32,8 +32,13 @@ INSTRUCTION = "Stack the red block on top of the blue block and release it."
 TASK_INSTRUCTIONS = {TASK: INSTRUCTION, MOBILE_TASK: "Approach the table, stack the red block on top of the blue block, and release it."}
 CAMERA_WIDTH, CAMERA_HEIGHT = 1280, 720
 SUBSTEPS = 50
+FLOOR_Z = -0.1
 TABLE_HEIGHT = 0.79
 HALF_BLOCK = 0.023
+MAX_VALID_DEPTH_M = 20.0
+BASE_RADIUS_M = 0.30
+SELF_FILTER_RADIUS_M = 0.42
+_MUJOCO_FROM_OPTICAL = np.diag([1.0, -1.0, -1.0])
 FINGER_TRAVEL = np.array([0.05, -0.05])
 HOME = {
     "left": (0.0, 1.0, -1.4, 0.0, 0.4, 0.0),
@@ -130,9 +135,29 @@ class Arm(KinematicArm):
                    np.array([model.actuator(name).id for name in finger_joints(side)]))
 
 
+def _camera_calibration(model: mujoco.MjModel, data: mujoco.MjData, camera: str) -> tuple[np.ndarray, np.ndarray]:
+    """Return pinhole intrinsics and optical-to-base_link extrinsics for a MuJoCo camera."""
+    cam_id = model.camera(camera).id
+    fovy_rad = math.radians(float(model.cam_fovy[cam_id]))
+    focal = 0.5 * CAMERA_HEIGHT / math.tan(0.5 * fovy_rad)
+    intrinsic = np.array(
+        [[focal, 0.0, 0.5 * CAMERA_WIDTH], [0.0, focal, 0.5 * CAMERA_HEIGHT], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    root = data.body("base_link")
+    base_from_world = root.xmat.reshape(3, 3).T
+    world_from_cam = data.cam_xmat[cam_id].reshape(3, 3)
+    extrinsic = np.eye(4, dtype=np.float64)
+    extrinsic[:3, :3] = base_from_world @ world_from_cam @ _MUJOCO_FROM_OPTICAL
+    extrinsic[:3, 3] = base_from_world @ (data.cam_xpos[cam_id] - root.xpos)
+    return intrinsic, extrinsic
+
+
 class R1Lite:
-    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, task: str = TASK):
+    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, task: str = TASK,
+                 depth: bool = False, start_x: float = -0.55, start_y: float = 0.0, start_yaw: float = 0.0):
         self.task = task
+        self.depth = depth
         self.instruction = TASK_INSTRUCTIONS[task]
         self.model = build_model(asset_dir, seed, mobile=task == MOBILE_TASK)
         self.model.vis.global_.offwidth = CAMERA_WIDTH
@@ -141,7 +166,9 @@ class R1Lite:
         self.base = None
         if task == MOBILE_TASK:
             # Move the start behind the arm workspace while keeping qpos0 in the IK frame.
-            self.data.joint("chassis_x").qpos[0] = -0.55
+            self.data.joint("chassis_x").qpos[0] = start_x
+            self.data.joint("chassis_y").qpos[0] = start_y
+            self.data.joint("chassis_yaw").qpos[0] = start_yaw
             self.base = PlanarBase(self.model, self.data)
         self.arms = {side: Arm.from_model(self.model, side) for side in ARMS}
         self.ik = PosePathIK(self.model, self.arms)
@@ -159,11 +186,24 @@ class R1Lite:
         mujoco.mj_forward(self.model, self.data)
         self.description = robot_description(
             frame="base_link", period_s=CONTROL_PERIOD_S, max_steps=max_steps,
-            max_step_m=MAX_STEP_M, max_step_rad=MAX_STEP_RAD, physical_hardware=False, cameras=RGB_CAMERAS,
+            max_step_m=MAX_STEP_M, max_step_rad=MAX_STEP_RAD, physical_hardware=False,
+            cameras=RGB_CAMERAS, depth=depth,
         )
         self.description.metadata.update(robot=MUJOCO.robot, backend=MUJOCO.backend, observation_source="mujoco")
         if self.base is not None:
             self.description.metadata[BASE_VELOCITY] = LIMITS.model_dump()
+            if self.depth:
+                floor_z_base = round(FLOOR_Z - float(self.data.body("base_link").xpos[2]), 4)
+                self.description.metadata["base_navigation"] = {
+                    "camera": "scene",
+                    "base_radius_m": BASE_RADIUS_M,
+                    "self_filter_radius_m": SELF_FILTER_RADIUS_M,
+                    "floor_z_base_m": floor_z_base,
+                    "min_obstacle_height_m": 0.06,
+                    "max_obstacle_height_m": 0.90,
+                    "default_safety_margin_m": 0.06,
+                    "max_range_m": 4.0,
+                }
 
     def episode_identity(self):
         return self.instruction, {"robot": MUJOCO.robot, "backend": MUJOCO.backend, "task_id": self.task, "seed": self.seed,
@@ -288,8 +328,20 @@ class R1Lite:
             self.renderer = mujoco.Renderer(self.model, height=CAMERA_HEIGHT, width=CAMERA_WIDTH)
         frames = {}
         for name in names:
+            self.renderer.disable_depth_rendering()
             self.renderer.update_scene(self.data, camera=name)
-            frames[name] = CameraFrame(self.renderer.render())
+            rgb = self.renderer.render()
+            if self.depth:
+                self.renderer.enable_depth_rendering()
+                self.renderer.update_scene(self.data, camera=name)
+                raw_depth = self.renderer.render().astype(np.float32, copy=False)
+                self.renderer.disable_depth_rendering()
+                depth_m = np.where(np.isfinite(raw_depth) & (raw_depth > 0.05) & (raw_depth < MAX_VALID_DEPTH_M),
+                                   raw_depth, np.nan).astype(np.float32)
+                intrinsic, extrinsic = _camera_calibration(self.model, self.data, name)
+                frames[name] = CameraFrame(rgb, depth_m, intrinsic, extrinsic, {"frame": "base_link"})
+            else:
+                frames[name] = CameraFrame(rgb)
         state = self.read_state()
         return CapturedObservation(self.episode_id, self.steps, time.time(), state.model_dump(mode="json"),
                                    frames, terminated=self.outcome is not None and self.steps < self.max_steps,
@@ -323,13 +375,20 @@ def main():
     parser = server_parser(__doc__, 18790)
     parser.add_argument("--max-steps", type=int, default=1200)
     parser.add_argument("--pose-path-ik", action="store_true", help="Enable the same read-only path IK check as hardware with configured kinematics")
+    parser.add_argument("--start-x", type=float, default=-0.55, help="Initial chassis_x offset (m) for mobile_stack_blocks")
+    parser.add_argument("--start-y", type=float, default=0.0, help="Initial chassis_y offset (m) for mobile_stack_blocks")
+    parser.add_argument("--start-yaw", type=float, default=0.0, help="Initial chassis_yaw (rad) for mobile_stack_blocks")
     args = parser.parse_args()
-    if args.task not in TASK_INSTRUCTIONS or args.seed < 0 or args.max_steps < 1 or args.depth:
-        parser.error(f"Use task {' or '.join(TASK_INSTRUCTIONS)}, a nonnegative seed, a positive step limit and RGB observations")
+    if args.task not in TASK_INSTRUCTIONS or args.seed < 0 or args.max_steps < 1:
+        parser.error(f"Use task {' or '.join(TASK_INSTRUCTIONS)}, a nonnegative seed and a positive step limit")
     root = source_root(args.native_root, GALAXEA_REVISION)
     assets = root / "galaxea_sim" / "assets" / "r1_lite"
     backend = R1LiteWithPoseCheck if args.pose_path_ik else R1Lite
-    serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps, task=args.task), args, MUJOCO.integration)
+    serve_episode(
+        lambda: backend(assets, args.run_id, args.seed, args.max_steps, task=args.task,
+                        depth=args.depth, start_x=args.start_x, start_y=args.start_y, start_yaw=args.start_yaw),
+        args, MUJOCO.integration,
+    )
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from evoab.tools import episode, skills
 from evoab.tools.base import provider as base
 from evoab.tools.episode import EpisodeTools
 from evoab.tools.gripper.provider import CHECK_MOVE_FEASIBILITY, supports_move_check
+from evoab.tools.navigation import provider as navigation
 from evoab.tools.scene import provider as scene
 from evoab.tools.scene.provider import SceneTools
 from evoab.tools.skills import SkillTools
@@ -31,6 +32,8 @@ def unavailable_sensor_and_motion_tools(info: EpisodeInfo) -> list[str]:
     specs = scene.camera_tool_specs(info.environment, segmentation_enabled=False)
     optional = {"get_robot_status": LIVE_ROBOT_STATE in info.capabilities,
                 base.NAME: BASE_VELOCITY in info.capabilities,
+                navigation.GET_BASE_CLEARANCE: navigation.supports_navigation(info),
+                navigation.NAVIGATE_TO: navigation.supports_navigation(info),
                 "locate": any(spec.name == "locate" for spec in specs),
                 CHECK_MOVE_FEASIBILITY: supports_move_check(info.capabilities)}
     return [name for name, available in optional.items() if not available]
@@ -58,6 +61,14 @@ EPISODE_MODULE = ToolModule("episode", lambda session, selection: EpisodeTools(s
     episode.tool_policies(), tools=episode.NAMES, label="Episode", description="Submit a completion claim; the environment decides success.")
 BASE_MODULE = ToolModule("base", lambda session, selection: base.BaseTools(session.episode),
     {base.NAME: base.POLICY}, tools=(base.NAME,), label="Mobile base", description="Relative planar chassis motion with odometry feedback.")
+NAVIGATION_MODULE = ToolModule(
+    "navigation",
+    lambda session, selection: navigation.NavigationTools(session.episode, names=selection.tools or navigation.NAMES),
+    navigation.tool_policies(),
+    tools=navigation.NAMES,
+    label="Base navigation",
+    description="Depth-backed base clearance sensing and obstacle-aware relative navigation.",
+)
 
 
 class UserToolsOptions(BaseModel):
