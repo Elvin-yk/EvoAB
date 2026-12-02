@@ -784,14 +784,21 @@ def _match_execution(
 
 
 def _live_call_status(tool: dict[str, Any], execution: dict[str, Any]) -> str:
-    if execution:
-        if execution.get("finished_at") is not None or execution.get("result_at") is not None:
-            return "failed" if execution.get("success") is False else "completed"
-        if execution.get("started_at") is not None:
-            return "running"
-        if execution.get("queued_at") is not None:
-            return "queued"
-    return str(tool.get("status") or "pending")
+    """Merge terminal evidence from both ``trajectory.jsonl`` and ``live_state.json`` before falling back to active states."""
+    exec_done = bool(execution) and (
+        execution.get("finished_at") is not None or execution.get("result_at") is not None
+    )
+    tool_status = str(tool.get("status") or "")
+    tool_done = tool_status in ("completed", "failed") or tool.get("finished_at") is not None
+    if exec_done or tool_done:
+        if (execution and execution.get("success") is False) or tool_status == "failed" or tool.get("error"):
+            return "failed"
+        return "completed"
+    if (execution and execution.get("started_at") is not None) or tool_status == "running" or tool.get("started_at") is not None:
+        return "running"
+    if (execution and execution.get("queued_at") is not None) or tool_status == "queued":
+        return "queued"
+    return tool_status or "pending"
 
 
 def _native_timeline(
@@ -802,6 +809,10 @@ def _native_timeline(
     *,
     live: bool = False,
 ) -> tuple[list[dict], list[dict]]:
+    # Read live_state.json BEFORE rounds.jsonl (writer appends rounds.jsonl first, then
+    # updates live_state.json to between_rounds) so a concurrent round transition never
+    # drops the newly completed round.
+    live_state = _read_json(run_dir / "agent/live_state.json") if live else None
     rows = _jsonl(run_dir / "agent/rounds.jsonl")
     llm_calls = _native_model_calls(run_dir)
     registered = {tool["name"] for tool in (_read_json(run_dir / "tools.json") or [])}
@@ -887,7 +898,6 @@ def _native_timeline(
 
     # Synthesize the active in-progress round (from agent/live_state.json or live trajectory executions).
     live_round: dict[str, Any] | None = None
-    live_state = _read_json(run_dir / "agent/live_state.json") if live else None
     if (
         isinstance(live_state, dict)
         and live_state.get("phase") not in (None, "idle", "between_rounds")
@@ -1481,9 +1491,10 @@ def round_detail(run_dir: Path, index: int) -> dict[str, Any]:
     """Everything sent and received in one round, untruncated."""
     result_record = read_run_records(run_dir).result
     if _identity(run_dir, result_record or {}, {})[0] == "native":
+        # Read live_state.json BEFORE rounds.jsonl to stay consistent with writer order.
+        live_state = _read_json(run_dir / "agent/live_state.json") if result_record is None else None
         rows = _jsonl(run_dir / "agent/rounds.jsonl")
         if index == len(rows) and result_record is None:
-            live_state = _read_json(run_dir / "agent/live_state.json")
             if (
                 isinstance(live_state, dict)
                 and live_state.get("iteration") == index

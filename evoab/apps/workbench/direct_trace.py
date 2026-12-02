@@ -90,6 +90,10 @@ def build(run_dir: Path) -> dict[str, Any]:
     frames = [{"step": f["step"], "t": f.get("captured_at"), "proprio": f.get("proprio"),
                "images": f.get("images") or sampled.get(int(f["step"]), {})}
               for f in base._jsonl(root / "frames.jsonl")]
+    live = result is None and not recording_only(run_dir, result)
+    # Read live_state.json BEFORE calls.jsonl (writer appends calls.jsonl first, then clears
+    # live_state.json) so a concurrent inference completion never drops the active call.
+    raw_live_call = base._read_json(root / "live_state.json") if live else None
     calls = []
     groups = _attempt_usage(run_dir)
     for record in base._jsonl(root / "calls.jsonl"):
@@ -120,10 +124,11 @@ def build(run_dir: Path) -> dict[str, Any]:
     }
     t0 = monitor.get("started_at") or deployment.get("started_at") or policy.get("started_at")
     t_end = monitor.get("finished_at") or (result or {}).get("finished_at")
-    live = result is None and not recording_only(run_dir, result)
-    live_call = base._read_json(root / "live_state.json") if live else None
-    if not (isinstance(live_call, dict) and isinstance(live_call.get("index"), int) and live_call["index"] > len(calls)):
-        live_call = None
+    live_call = (
+        raw_live_call
+        if isinstance(raw_live_call, dict) and isinstance(raw_live_call.get("index"), int) and raw_live_call["index"] > len(calls)
+        else None
+    )
     first_request = calls[0]["requested_at"] if calls else (live_call.get("started_at") if live_call else None)
     try:
         accounting = collect_run_accounting(run_dir)

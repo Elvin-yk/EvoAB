@@ -141,9 +141,13 @@
   }
 
   function clockOffsetFor(trace) {
-    return trace && typeof trace.server_now === "number"
-      ? (Date.now() / 1000 - trace.server_now)
-      : 0;
+    if (!trace || typeof trace.server_now !== "number") return 0;
+    // Pin client-vs-server offset once per trace snapshot so 1s ticks keep advancing
+    // smoothly even between trace fetches or if a poll is slow.
+    if (typeof trace._clockOffset !== "number") {
+      trace._clockOffset = Date.now() / 1000 - trace.server_now;
+    }
+    return trace._clockOffset;
   }
 
   function liveElapsedSec(sinceEpoch, clockOffset = 0) {

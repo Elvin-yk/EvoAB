@@ -139,6 +139,8 @@
       loadTraceForRun(run);
       loadVideosForRun(run);
     } else if (!run.id && run.launch_id) {
+      // Always re-render on status changes (e.g. starting -> failed) even if launchLog text is unchanged.
+      renderActiveRun(true);
       loadLaunchLogText(run);
       scheduleStartPoll(run);
     } else {
@@ -236,6 +238,9 @@
     }
     if (seq === Stage.traceSeq) Stage.traceLoadingId = null;
     if (seq !== Stage.traceSeq || Stage.run?.id !== run.id) return;
+    if (typeof data.server_now === "number") {
+      data._clockOffset = Date.now() / 1000 - data.server_now;
+    }
     Stage.trace = data;
     const frames = data.frames || [];
     if (data.kind === "direct") {

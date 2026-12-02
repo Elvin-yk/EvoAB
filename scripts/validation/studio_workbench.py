@@ -1359,7 +1359,14 @@ class StudioWorkbenchTests(unittest.TestCase):
                         scope = {**scope, "client": ("127.0.0.1", 50000)}
                     await self._inner(scope, receive, send)
 
+            with TestClient(app, base_url="http://127.0.0.1:8770") as unauth_client:
+                # Non-loopback clients must be rejected by operator auth on trace, round and file routes.
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}").status_code, 403)
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}/rounds/0").status_code, 403)
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}/files/service.log").status_code, 403)
+
             with TestClient(_LoopbackApp(app), base_url="http://127.0.0.1:8770") as client:
+                self.assertEqual(client.get(f"/api/trace/{run_dir.name}").status_code, 200)
                 res_log = client.get(f"/api/trace/{run_dir.name}/files/service.log")
                 self.assertEqual(res_log.status_code, 200)
                 self.assertIn("Booting MuJoCo EGL", res_log.text)
@@ -1471,6 +1478,22 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertTrue(by_name["capture_scene"]["success"])
             self.assertEqual(by_name["move"]["status"], "running")
             self.assertTrue(by_name["move"]["live"])
+
+            # Terminal state from live_state.json must not be downgraded to running by an earlier trajectory snapshot.
+            self.assertEqual(
+                trace._live_call_status(
+                    {"status": "completed", "finished_at": 1061.0},
+                    {"started_at": 1060.5},
+                ),
+                "completed",
+            )
+            self.assertEqual(
+                trace._live_call_status(
+                    {"status": "failed", "finished_at": 1061.0, "error": "boom"},
+                    {"started_at": 1060.5},
+                ),
+                "failed",
+            )
 
             # Phase D: Once rounds.jsonl records iteration 0, stale live_state for iteration 0 must NOT duplicate the round.
             (run_dir / "agent" / "rounds.jsonl").write_text(json.dumps({

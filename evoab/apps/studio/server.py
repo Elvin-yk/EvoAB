@@ -288,11 +288,13 @@ def create_app(runs_root: Path) -> FastAPI:
     # -- trace: step-by-step reconstruction of one run ------------------------
 
     @app.get("/api/trace/{run_id}")
-    def run_trace(run_id: str) -> dict[str, Any]:
+    def run_trace(run_id: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.trace(run_id)
 
     @app.get("/api/trace/{run_id}/rounds/{index}")
-    def run_round(run_id: str, index: int) -> dict[str, Any]:
+    def run_round(run_id: str, index: int, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.round(run_id, index)
 
     @app.get("/api/trace/{run_id}/videos")
