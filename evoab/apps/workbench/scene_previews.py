@@ -337,8 +337,8 @@ class ScenePreviewManager:
                 timed_out = threading.Event()
                 timeout_s = self._batch_timeout_s(runtime, len(batch))
 
-                def _on_timeout(p=proc, cname=container_name) -> None:
-                    timed_out.set()
+                def _on_timeout(p=proc, cname=container_name, evt=timed_out) -> None:
+                    evt.set()
                     try:
                         container.remove(cname)
                     except Exception:  # noqa: BLE001 - best-effort container termination on timeout
