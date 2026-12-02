@@ -97,29 +97,63 @@ editing them changes method behavior.
 
 ## Components
 
-`evoab methods components --benchmark X` prints the catalog that recipes are
-checked against:
+`evoab methods components --benchmark X` prints the catalog for a benchmark.
+The tables below use the same catalog and link components to the built-in
+methods that use them by default. Regenerate them with
+`python scripts/component_catalog.py`.
 
-- **Ways of acting** (`act`): `tools`, `code`, `action`, in any combination ([guide](guide.md#methods-and-recipes)).
-- **Capabilities** (tool modules published by integrations):
+<!-- component-catalog:start -->
 
-  | Module | Tools | Options |
-  |---|---|---|
-  | `gripper` | `move`, `check_move_feasibility` where supported | Pose goals, grasp, release, hold, and kinematic checks |
-  | `scene` | `view_env_state`, `capture_scene`, `locate` | `segmentation` (SAM3) |
-  | `skills` | `list_skills`, `read_skill`, optional `write_skill` | `write` |
-  | `episode` | `finish` | |
-  | `hybrid` | `actor_act`: run a policy (VLA/WAM or Direct) from the actor service | `binding`, `review` |
-  | `user_tools` | your `@tool` functions (every environment) | `file` |
-  | `delegate` | `delegate_<role>` (harness) | `roles` |
-  | `observation` | observation sidecar profile (harness) | |
+### Agent runtime
 
-- **Action representations** (`act: [... action]`): `abs_eef`, `delta_eef` (through
-  the environment's IK), `joint_abs`.
-- **Context**: agent sessions keep their transcript (the built-in agent
-  consolidates long histories); a role acting only through `action` sees a
-  stateless window of frames.
-- **Loops**: single episode, or an episode sequence that carries skills or programs.
+| Component | Purpose and availability | Channels | Requirements, tools and options | Built-in methods |
+| --- | --- | --- | --- | --- |
+| `native` (EvoAB built-in agent) | Model presets from evoab models. | `tools`, `code`, `action` | **Options** `model: str \| None`, `model_preset: str \| None`, `reasoning_effort: Optional[Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']]` | [action](../evoab/methods/action/CARD.md), [code](../evoab/methods/code/CARD.md), [tools](../evoab/methods/tools/CARD.md) |
+
+### Ways of acting
+
+| Component | Purpose and availability | Channels | Requirements, tools and options | Built-in methods |
+| --- | --- | --- | --- | --- |
+| `action` (Action chunks) | The agent emits action chunks that the environment controller executes row by row. Alone, every inference is one stateless request; next to tools or code, the chunk is one more call in the agent's session. | `action` | **Options** `blocks: list[str] \| None`, `custom_prompt: str`, `history: tuple[int, int]`, `horizon: tuple[int, int]`, `joint_step_limit_rad: float`, `max_calls: int`, `repair_attempts: int`, `representation: str`, `robot_prompt_file: str \| None`, `step_limits: tuple[float, float]` | [action](../evoab/methods/action/CARD.md) |
+| `code` (Code) | The agent writes Python programs that call the same tools, runs them with run_program, inspects receipts and images, and writes the next program. | `code` | — | [code](../evoab/methods/code/CARD.md) |
+| `tools` (Tool calls) | The agent calls registered tools and reads each result before deciding. | `tools` | — | [tools](../evoab/methods/tools/CARD.md) |
+
+### Capabilities
+
+| Component | Purpose and availability | Channels | Requirements, tools and options | Built-in methods |
+| --- | --- | --- | --- | --- |
+| `delegate` (Delegate to role) | Expose other roles as tools: the caller hands a sub-goal to a role, which runs with its own brain, ways of acting and capabilities against the same episode and returns a report. | `tools`, `code` | **Options** `roles: list of role names` | No built-in method yet |
+| `episode` (Episode) | Submit a completion claim; the environment decides success. **Targets** `calvin`, `custom`, `libero`, `libero_pro`, `r1_lite`, `r1_lite_mujoco`. | `tools`, `code` | **Tools** `finish` | [code](../evoab/methods/code/CARD.md), [tools](../evoab/methods/tools/CARD.md) |
+| `gripper` (Gripper motion) | Use move for pose goals, grasp, release and hold. **Targets** `calvin`, `custom`, `libero`, `libero_pro`.<br>Use move for pose goals, grasp, release and hold. **Targets** `r1_lite`, `r1_lite_mujoco`. | `tools`, `code` | `calvin`, `custom`, `libero`, `libero_pro`: **Tools** `move`<br>`r1_lite`, `r1_lite_mujoco`: **Tools** `move`, `check_move_feasibility` | [code](../evoab/methods/code/CARD.md), [tools](../evoab/methods/tools/CARD.md) |
+| `hybrid` (Action model (Hybrid)) | Ask a VLA / world-action model for bounded, reviewed action chunks. **Targets** `calvin`, `libero`, `libero_pro`. | `tools`, `code` | **Tools** `actor_act`, **Options** `binding: str \| None`, `review: bool \| None` | No built-in method yet |
+| `observation` (Observation sidecar) | Integration observation profile: snapshots, freshness and observer insights. | `tools` | **Options** `profile: integration name` | No built-in method yet |
+| `scene` (Scene perception) | Measured state, calibrated multi-view capture and 2D segmentation. **Targets** `calvin`, `custom`, `libero`, `libero_pro`, `r1_lite`, `r1_lite_mujoco`. | `tools`, `code` | **Tools** `view_env_state`, `capture_scene`, `locate`, `get_robot_status`, **Options** `segmentation: bool` | [code](../evoab/methods/code/CARD.md), [tools](../evoab/methods/tools/CARD.md) |
+| `skills` (Skill library) | List and read Markdown skills; optionally write environment-local experience. **Targets** `calvin`, `custom`, `libero`, `libero_pro`, `r1_lite`, `r1_lite_mujoco`. | `tools`, `code` | **Tools** `list_skills`, `read_skill`, `write_skill`, **Options** `write: bool` | [code](../evoab/methods/code/CARD.md), [tools](../evoab/methods/tools/CARD.md) |
+| `user_tools` (Your tools) | Python functions marked with @tool, from the file in options.file. **Targets** `calvin`, `custom`, `libero`, `libero_pro`, `r1_lite`, `r1_lite_mujoco`. | `tools`, `code` | **Options** `file: str` | No built-in method yet |
+
+### Action representations
+
+| Component | Purpose and availability | Channels | Requirements, tools and options | Built-in methods |
+| --- | --- | --- | --- | --- |
+| `abs_eef` (Absolute EEF) | Absolute grasp-site poses [x, y, z, qw, qx, qy, qz, gripper], solved by the environment's IK. | `action` | **Requires** pose control | [action](../evoab/methods/action/CARD.md) |
+| `delta_eef` (Delta EEF) | Stepwise world-frame grasp-site deltas [dx, dy, dz, drx, dry, drz, gripper]. | `action` | **Requires** pose control | No built-in method yet |
+| `joint_abs` (Absolute joints) | Absolute joint positions per arm plus gripper closure; bypasses IK. | `action` | **Requires** joint control | No built-in method yet |
+
+### Context policies
+
+| Component | Purpose and availability | Channels | Requirements, tools and options | Built-in methods |
+| --- | --- | --- | --- | --- |
+| `identity` (Full history) | Keep the complete transcript, text and images. | `tools`, `code`, `action` | — | [code](../evoab/methods/code/CARD.md), [tools](../evoab/methods/tools/CARD.md) |
+| `stateless_window` (Stateless frames) | No transcript; each request carries a sampled window of recent frames (act: [action] only). | `action` | — | [action](../evoab/methods/action/CARD.md) |
+
+### Episode loops
+
+| Component | Purpose and availability | Channels | Requirements, tools and options | Built-in methods |
+| --- | --- | --- | --- | --- |
+| `episodes` (Episode sequence) | Repeat episodes and carry skills or programs forward between them. | — | **Options** `carry: list[typing.Literal['skills', 'programs']]`, `keep: Literal['success', 'always']`, `repeat: int`, `stop_on_success: bool` | No built-in method yet |
+| `single` (Single episode) | The entry role runs one episode. | — | — | [action](../evoab/methods/action/CARD.md), [code](../evoab/methods/code/CARD.md), [tools](../evoab/methods/tools/CARD.md) |
+
+<!-- component-catalog:end -->
 
 Perception: `locate` uses SAM3 when the recipe enables `segmentation` (the run
 passes `--sam3-url`), and depth or
@@ -239,6 +273,7 @@ python scripts/validation/tool_composition.py       # tool schemas, visibility, 
 python scripts/validation/calvin_actor.py           # CALVIN Hybrid execution against fixture services
 python scripts/validation/libero_actor.py           # LIBERO policy observation and native action binding
 python scripts/validation/observation_toolpackage.py
+python scripts/component_catalog.py --check           # generated Components section
 evoab methods validate METHOD --benchmark X
 ```
 

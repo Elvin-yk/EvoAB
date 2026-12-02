@@ -11,7 +11,10 @@ recipes against. Register additional harness components with
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from inspect import formatannotation
 from typing import Literal
+
+from evoab.recipe.schema import ActionSpec, Brain, Experience
 
 Slot = Literal["brain", "act", "capability", "action", "context", "loop"]
 
@@ -44,6 +47,10 @@ def register_component(component: Component) -> Component:
     return component
 
 
+def _options(schema) -> dict[str, str]:
+    return {name: formatannotation(field.annotation) for name, field in schema.model_fields.items()}
+
+
 for _component in (
     Component("tools", "act", "Tool calls",
               "The agent calls registered tools and reads each result before deciding.",
@@ -54,7 +61,7 @@ for _component in (
     Component("action", "act", "Action chunks",
               "The agent emits action chunks that the environment controller executes row by row. "
               "Alone, every inference is one stateless request; next to tools or code, the chunk is one "
-              "more call in the agent's session.", channels=("action",)),
+              "more call in the agent's session.", channels=("action",), options=_options(ActionSpec)),
     Component("abs_eef", "action", "Absolute EEF",
               "Absolute grasp-site poses [x, y, z, qw, qx, qy, qz, gripper], solved by the environment's IK.",
               requires=("pose control",), channels=("action",)),
@@ -78,7 +85,7 @@ for _component in (
               channels=("tools",), options={"profile": "integration name"}),
     Component("single", "loop", "Single episode", "The entry role runs one episode."),
     Component("episodes", "loop", "Episode sequence",
-              "Repeat episodes and carry skills or programs forward between them."),
+              "Repeat episodes and carry skills or programs forward between them.", options=_options(Experience)),
 ):
     register_component(_component)
 
@@ -98,19 +105,20 @@ def components(slot: Slot | None = None, *, integration: str | None = None) -> l
 
 def integration_capabilities(integration: str) -> list[Component]:
     from evoab.envs import load_integration
+    from evoab.envs.composition import module_catalog
+
     spec = load_integration(integration).get_integration_spec()
-    return [module_component(module) for module in spec.tool_modules]
+    return [module_component(module) for module in module_catalog(spec).values()]
 
 
 def module_component(module) -> Component:
-    options = {name: str(field.annotation) for name, field in module.options.model_fields.items()}
     return Component(module.name, "capability", module.label or module.name, module.description,
-                     channels=("tools", "code"), tools=module.tools, options=options, owner="integration")
+                     channels=("tools", "code"), tools=module.tools, options=_options(module.options), owner="integration")
 
 
 def _brains() -> list[Component]:
     return [Component("native", "brain", "EvoAB built-in agent", "Model presets from evoab models.",
-                      channels=("tools", "code", "action"), owner="agent")]
+                      channels=("tools", "code", "action"), options=_options(Brain), owner="agent")]
 
 
 def catalog(integration: str | None = None) -> dict[str, list[dict]]:
