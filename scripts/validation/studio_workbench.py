@@ -854,6 +854,38 @@ class StudioWorkbenchTests(unittest.TestCase):
                     self.assertEqual(client.delete(f"/api/runs?key=run/{link_run.name}").status_code, 404)
                     self.assertTrue((external / "important.txt").is_file())
 
+                    # An external symlink for .studio/video-cache must never be sized or deleted.
+                    ext_cache = Path(tmp) / "external_video_cache"
+                    ext_cache.mkdir()
+                    r_cache_test = root / "libero_1796000400_5555eeee"
+                    (r_cache_test / "environment" / "images").mkdir(parents=True)
+                    (r_cache_test / "result.json").write_text(json.dumps({
+                        "integration": "libero",
+                        "task_id": "libero_spatial/cache_test",
+                        "task_success": True,
+                        "episode_identity": {"environment": {"control_frequency_hz": 20}},
+                    }), encoding="utf-8")
+                    (r_cache_test / "environment" / "images" / "f0.png").write_bytes(b"fake-png-ext-0")
+                    (r_cache_test / "environment" / "images" / "f1.png").write_bytes(b"fake-png-ext-1")
+                    (r_cache_test / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                        {"type": "observation_sampled", "native_step": 0, "captured_at": 1.0,
+                         "image_paths": {"agentview": "environment/images/f0.png"}},
+                        {"type": "observation_sampled", "native_step": 8, "captured_at": 1.4,
+                         "image_paths": {"agentview": "environment/images/f1.png"}},
+                    ]) + "\n", encoding="utf-8")
+                    import shutil as _shutil
+                    vc_dir = studio_dir / "video-cache"
+                    if vc_dir.is_dir():
+                        _shutil.rmtree(vc_dir)
+                    vc_dir.symlink_to(ext_cache)
+                    ext_src = recordings.sources(r_cache_test, runs_root=root.resolve())["agentview"]
+                    ext_mp4 = recordings.video_path(ext_src, ext_cache)
+                    ext_mp4.write_bytes(b"outside-cache-video-data" * 50)
+                    ext_usage = client.get(f"/api/runs/disk-usage?key=run/{r_cache_test.name}").json()["bytes"]
+                    self.assertEqual(ext_usage, runs.tree_size_bytes(r_cache_test))
+                    self.assertEqual(client.delete(f"/api/runs?key=run/{r_cache_test.name}").status_code, 200)
+                    self.assertTrue(ext_mp4.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

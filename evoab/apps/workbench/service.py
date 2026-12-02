@@ -483,7 +483,7 @@ class Workbench:
             return []
         root_resolved = self.runs_root.resolve()
         cache_dir = (root_resolved / STUDIO_DIR / "video-cache").resolve()
-        if not cache_dir.is_dir():
+        if not cache_dir.is_dir() or cache_dir == root_resolved or not cache_dir.is_relative_to(root_resolved):
             return []
         found: list[Path] = []
         seen: set[Path] = set()
