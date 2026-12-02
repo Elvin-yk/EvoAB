@@ -45,7 +45,16 @@ def collect_usage(run_dir: Path) -> dict[str, int]:
 
 def _last_change(run_dir: Path) -> float:
     latest = run_dir.stat().st_mtime
-    for name in (LLM_CALLS_FILE, "trajectory.jsonl", "monitor_frames.jsonl", "service.log", "agent/rounds.jsonl", "direct/calls.jsonl"):
+    for name in (
+        LLM_CALLS_FILE,
+        "trajectory.jsonl",
+        "monitor_frames.jsonl",
+        "service.log",
+        "agent/rounds.jsonl",
+        "agent/live_state.json",
+        "direct/calls.jsonl",
+        "direct/live_state.json",
+    ):
         try:
             latest = max(latest, (run_dir / name).stat().st_mtime)
         except OSError:
@@ -374,6 +383,56 @@ def _match_launches(
         if len(candidates) == 1:
             by_directory[path] = candidates[0]
     return by_directory, pending
+
+
+def _launch_run_dir_from_log(log_path: Path, max_bytes: int = 65_536) -> str | None:
+    """Extract the announced run directory from the head of a Studio launch log."""
+    try:
+        with log_path.open("rb") as handle:
+            head = handle.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _RUN_DIR_LINE.search(head)
+    if not match:
+        return None
+    try:
+        return str(Path(match.group(1).strip()).expanduser().resolve())
+    except OSError:
+        return None
+
+
+def _load_launch_headers(root: Path) -> list[dict[str, Any]]:
+    """Lightweight Studio launch descriptors for matching a run without full log reads or PID probes."""
+    studio_dir = root / STUDIO_DIR
+    try:
+        entries = sorted(studio_dir.glob("*.json"))
+    except OSError:
+        return []
+    launches: list[dict[str, Any]] = []
+    for record_path in entries:
+        if record_path.name == ARCHIVED_FILE:
+            continue
+        record = _read_json(record_path)
+        if record is None or not isinstance(record.get("launch_id"), str):
+            continue
+        record["run_dir"] = _launch_run_dir_from_log(record_path.with_suffix(".log"))
+        # _match_launches skips unmatched records with alive=False; keep False here since
+        # we only look up launches that matched ``run_dir`` and probe PID liveness on the match.
+        record["alive"] = False
+        launches.append(record)
+    return launches
+
+
+def is_run_live(root: Path, run_dir: Path, directories: dict[str, Path] | None = None) -> bool:
+    """Whether ``run_dir`` is still active according to Studio launch records or recent mtime."""
+    resolved_root = root.resolve()
+    resolved_dir = run_dir.resolve()
+    dirs = directories if directories is not None else run_directories(resolved_root)
+    by_dir, _ = _match_launches(resolved_root, dirs, _load_launch_headers(resolved_root))
+    launch = by_dir.get(resolved_dir)
+    if launch is not None:
+        return jobs.is_running(launch)
+    return time.time() - _last_change(resolved_dir) < RUNNING_WINDOW_S
 
 
 def load_archived(root: Path) -> dict[str, float]:

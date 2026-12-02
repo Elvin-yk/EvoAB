@@ -28,7 +28,7 @@ from evoab.apps.workbench.launcher import (
     REASONING_EFFORTS, LaunchRequest, launch, methods, resolve_selection, tool_groups, validate,
 )
 from evoab.apps.workbench.runs import (
-    STUDIO_DIR, launch_artifact_paths, load_launches, remove_archived_keys,
+    STUDIO_DIR, is_run_live, launch_artifact_paths, load_launches, remove_archived_keys,
     run_directories, scan_runs, set_archived, tree_size_bytes, usage_totals,
 )
 from evoab.records import default_runs_root
@@ -736,7 +736,12 @@ class Workbench:
 
     def trace(self, run_id: str) -> dict[str, Any]:
         run_dir = self.run_dir(run_id)
-        return direct_trace.build(run_dir) if direct_trace.is_direct(run_dir) else trace.build_trace(run_dir)
+        live_check = lambda: is_run_live(self.runs_root, run_dir, self._run_dirs)
+        return (
+            direct_trace.build(run_dir, live=live_check)
+            if direct_trace.is_direct(run_dir)
+            else trace.build_trace(run_dir, live=live_check)
+        )
 
     def round(self, run_id: str, index: int) -> dict[str, Any]:
         """One model round (agent runs) or one inference (Direct runs), 0-based."""
@@ -744,7 +749,11 @@ class Workbench:
         try:
             if direct_trace.is_direct(run_dir):
                 return direct_trace.call_detail(run_dir, index + 1)
-            return trace.round_detail(run_dir, index)
+            return trace.round_detail(
+                run_dir,
+                index,
+                live=lambda: is_run_live(self.runs_root, run_dir, self._run_dirs),
+            )
         except IndexError as error:
             raise NotFound("unknown round") from error
 

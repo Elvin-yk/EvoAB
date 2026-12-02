@@ -103,6 +103,8 @@ const ICONS = {
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
   expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>',
+  terminal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7 10 3 2.5L7 15M13 15h4"/></svg>',
+  doc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>',
 };
 
 function ico(name) {
@@ -131,6 +133,12 @@ function fmtTokens(n) {
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
   return fmtInt(n);
+}
+
+function fmtChars(n) {
+  if (n == null) return "—";
+  if (n >= 1e4) return `${(n / 1e3).toFixed(1)}K 字`;
+  return `${fmtInt(n)} 字`;
 }
 
 function fmtBytes(bytes) {
@@ -2338,6 +2346,11 @@ function parseHash() {
 async function route() {
   const prev = S.route;
   S.route = parseHash();
+  const mr = $("modalRoot");
+  if (mr && !mr.hidden && (prev.page !== S.route.page || prev.arg !== S.route.arg)) {
+    mr.hidden = true;
+    put(mr);
+  }
   const leavingModels = prev.page === "settings" && prev.arg === "models"
     && !(S.route.page === "settings" && S.route.arg === "models");
   if (leavingModels) {

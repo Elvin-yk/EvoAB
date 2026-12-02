@@ -117,6 +117,7 @@ class NativeAgent:
 
         from nanobot.agent.runner import AgentRunner, AgentRunSpec
         from nanobot.agent.tools.registry import ToolRegistry
+        from nanobot.events import EventSink
         from nanobot.llm_usage.context import llm_usage_source
         from nanobot.utils.llm_runtime import LLMRuntime
 
@@ -131,7 +132,13 @@ class NativeAgent:
         registry = ToolRegistry()
         inbox = ImageInbox()
         root = Path(session_dir or ".") / "agent"
-        hook = RecordingHook(root, role=resolved_role, role_run=role_run)
+        hook = RecordingHook(
+            root,
+            role=resolved_role,
+            role_run=role_run,
+            model=client.model,
+            reasoning_effort=client.reasoning_effort,
+        )
         for tool in robot_tools(executor, inbox, hook=hook):
             registry.register(tool)
         runtime = LLMRuntime.capture(client._provider, client.model, context_window_tokens=200_000,
@@ -150,6 +157,7 @@ class NativeAgent:
             max_iterations=max_turns or 1000, max_tool_result_chars=16_000, hook=hook,
             finalize_on_max_iterations=False, error_message=None, llm_usage_source="api", session_key=session_key,
             injection_callback=inbox.drain,
+            events=EventSink(publish=hook.observe_runner_event, accepts_type=hook.accepts_runner_event),
             # Summarize the accepted transcript when it outgrows the context window.
             consolidate_history=_scoped_compaction(
                 partial(consolidator.summarize_transcript, runtime=runtime, session_key=session_key,
@@ -174,6 +182,7 @@ class NativeAgent:
         try:
             outcome = client._loop.run_until_complete(go())
         finally:
+            hook.clear_live_state()
             if event_bus is not None:
                 event_bus.unsubscribe(observer)
             client.close()

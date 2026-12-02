@@ -1215,6 +1215,486 @@ class StudioWorkbenchTests(unittest.TestCase):
                     self.assertEqual(client.get("/api/benchmarks/calvin/default/previews/open_drawer").status_code, 404)
                     self.assertFalse(client.get("/api/benchmarks/calvin/default/previews/status").json()["supported"])
 
+    def test_recording_hook_live_state_and_streaming(self):
+        import asyncio
+        from nanobot.events import ContextCompactionEvent, RetryStatusEvent
+        from evoab.agent.calls import RecordingHook
+
+        with TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp) / "agent"
+            hook = RecordingHook(agent_dir, model="gemini-3-8-flash", reasoning_effort="low")
+            self.assertTrue(hook.wants_streaming())
+            # Must not trigger nanobot's expensive full-transcript deepcopy snapshots.
+            self.assertFalse(hook.has_run_hooks())
+
+            async def exercise():
+                ctx = SimpleNamespace(
+                    iteration=0,
+                    messages=[
+                        {"role": "system", "content": "Robot rules"},
+                        {"role": "user", "content": [{"type": "text", "text": "Close microwave"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]},
+                    ],
+                    response=None,
+                    tool_calls=[],
+                    tool_events=[],
+                    stop_reason=None,
+                    error=None,
+                )
+                await hook.before_iteration(ctx)
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "preparing")
+                self.assertEqual(snap["iteration"], 0)
+                self.assertEqual(snap["input_summary"]["images"], 1)
+                self.assertFalse(hook.path.exists())
+
+                await hook.before_model_request()
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "thinking")
+                self.assertIsNotNone(snap["model_started_at"])
+
+                await hook.observe_runner_event(RetryStatusEvent(state="waiting", attempt=2, max_attempts=4, error_kind="rate_limit"))
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["retry"]["state"], "waiting")
+                self.assertEqual(snap["retry"]["attempt"], 2)
+
+                await hook.observe_runner_event(RetryStatusEvent(state="recovered", attempt=2, max_attempts=4, error_kind="rate_limit"))
+                await hook.observe_runner_event(ContextCompactionEvent(compaction_id="c1", phase="started"))
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "compacting")
+                await hook.observe_runner_event(ContextCompactionEvent(compaction_id="c1", phase="succeeded"))
+
+                await hook.emit_reasoning("Step 1: inspect the microwave door handle.")
+                await hook.emit_reasoning_end()
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "streaming_reasoning")
+                self.assertIn("microwave door handle", snap["streaming_reasoning"])
+                self.assertGreater(snap["streaming_reasoning_chars"], 20)
+
+                tc1 = SimpleNamespace(id="call_1", name="capture_scene", arguments={"cameras": ["agentview"]})
+                tc2 = SimpleNamespace(id="call_2", name="move", arguments={"position": [0.1, 0.2, 0.9]})
+                ctx.tool_calls = [tc1, tc2]
+                ctx.response = SimpleNamespace(
+                    content="",
+                    reasoning_content="Step 1: inspect the microwave door handle.",
+                    finish_reason="tool_calls",
+                )
+                await hook.before_execute_tools(ctx)
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "executing_tools")
+                self.assertEqual([t["status"] for t in snap["tool_calls"]], ["pending", "pending"])
+
+                await hook.before_execute_tool(ctx, tc1, None, tc1.arguments)
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["tool_calls"][0]["status"], "running")
+
+                await hook.after_execute_tool(ctx, tc1, None, tc1.arguments, SimpleNamespace(content='{"success": true}', is_error=False))
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["tool_calls"][0]["status"], "completed")
+
+                await hook.before_execute_tool(ctx, tc2, None, tc2.arguments)
+                await hook.on_execute_tool_error(ctx, tc2, None, tc2.arguments, RuntimeError("joint limit"))
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["tool_calls"][1]["status"], "failed")
+                self.assertIn("joint limit", snap["tool_calls"][1]["error"])
+
+                await hook.after_iteration(ctx)
+                self.assertTrue(hook.path.is_file())
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "between_rounds")
+                self.assertEqual(snap["completed_iteration"], 0)
+
+            asyncio.run(exercise())
+            hook.clear_live_state()
+            self.assertFalse(hook.live_path.exists())
+
+    def test_live_trace_alignment_stages_prompt_and_inflight_round(self):
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            run_dir = root / "libero_1796200901_live0001"
+            run_dir.mkdir(parents=True)
+            (run_dir / "monitor.json").write_text(json.dumps({
+                "state": "deploying",
+                "started_at": 1000.0,
+                "integration": "libero",
+                "model": "gemini-3-8-flash",
+                "instruction": "Close microwave",
+                "default_instruction": "put mug in microwave and close it",
+            }), encoding="utf-8")
+            (run_dir / "deployment.json").write_text(json.dumps({
+                "run_id": "libero_live0001",
+                "state": "starting",
+                "runtime": "libero",
+                "image": "evoab/libero:env-test123",
+                "container": "evoab-libero_live0001",
+                "url": "http://127.0.0.1:51853",
+                "started_at": 1000.0,
+                "expected": {"metadata.suite": "libero_10", "metadata.task_id": "KITCHEN_SCENE6", "metadata.seed": 0},
+            }), encoding="utf-8")
+            (run_dir / "service.log").write_text("Booting MuJoCo EGL...\nLoading LIBERO task KITCHEN_SCENE6\n", encoding="utf-8")
+
+            # Phase A: Container starting — deploy stage must be running with live service.log tail.
+            tr_a = trace.build_trace(run_dir)
+            self.assertTrue(tr_a["live"])
+            self.assertIsInstance(tr_a["server_now"], float)
+            stages_a = {s["id"]: s for s in tr_a["stages"]}
+            self.assertEqual(stages_a["deploy"]["status"], "running")
+            self.assertEqual(stages_a["deploy"]["detail"]["image"], "evoab/libero:env-test123")
+            self.assertTrue(stages_a["deploy"]["detail"]["has_service_log"])
+            self.assertIn("Loading LIBERO task", stages_a["deploy"]["detail"]["service_log_tail"])
+            self.assertEqual(stages_a["observe"]["status"], "pending")
+            self.assertEqual(stages_a["prompt"]["status"], "pending")
+
+            # Verify Studio HTTP serves service.log safely as plain text.
+            app = create_app(root)
+
+            class _LoopbackApp:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope["type"] in ("http", "websocket"):
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await self._inner(scope, receive, send)
+
+            with TestClient(app, base_url="http://127.0.0.1:8770") as unauth_client:
+                # Non-loopback clients must be rejected by operator auth on trace, round and file routes.
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}").status_code, 403)
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}/rounds/0").status_code, 403)
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}/files/service.log").status_code, 403)
+
+            with TestClient(_LoopbackApp(app), base_url="http://127.0.0.1:8770") as client:
+                self.assertEqual(client.get(f"/api/trace/{run_dir.name}").status_code, 200)
+                res_log = client.get(f"/api/trace/{run_dir.name}/files/service.log")
+                self.assertEqual(res_log.status_code, 200)
+                self.assertIn("Booting MuJoCo EGL", res_log.text)
+                self.assertEqual(client.get(f"/api/trace/{run_dir.name}/files/../service.log").status_code, 404)
+
+            # Phase B: Container ready + Step 0 observation + Prompt/tools on disk + Round 0 streaming (NO rounds.jsonl yet!).
+            (run_dir / "deployment.json").write_text(json.dumps({
+                "run_id": "libero_live0001",
+                "state": "ready",
+                "runtime": "libero",
+                "image": "evoab/libero:env-test123",
+                "container": "evoab-libero_live0001",
+                "url": "http://127.0.0.1:51853",
+                "started_at": 1000.0,
+                "ready_at": 1024.5,
+            }), encoding="utf-8")
+            (run_dir / "recipe.json").write_text(json.dumps({"id": "tools"}), encoding="utf-8")
+            (run_dir / "effective_prompt.md").write_text(
+                "Use the registered robot tools.\n\nGoal: Close microwave.\n",
+                encoding="utf-8",
+            )
+            (run_dir / "tools.json").write_text(json.dumps([
+                {"name": "capture_scene"},
+                {"name": "locate"},
+                {"name": "move"},
+                {"name": "finish"},
+            ]), encoding="utf-8")
+            (run_dir / "environment" / "images").mkdir(parents=True)
+            img = run_dir / "environment" / "images" / "cam0.png"
+            Image.new("RGB", (16, 16), (30, 50, 70)).save(img)
+            (run_dir / "trajectory.jsonl").write_text(
+                json.dumps({"type": "SessionOpened", "timestamp": 1025.0, "instruction": "Close microwave"}) + "\n"
+                + json.dumps({
+                    "type": "observation_sampled",
+                    "native_step": 0,
+                    "captured_at": 1024.8,
+                    "image_paths": {"agentview": str(img)},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            (run_dir / "agent").mkdir()
+            (run_dir / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 0,
+                "phase": "streaming_reasoning",
+                "model": "gemini-3-8-flash",
+                "reasoning_effort": "low",
+                "started_at": 1025.2,
+                "model_started_at": 1025.3,
+                "updated_at": 1045.0,
+                "input_summary": {"messages": 2, "images": 1, "tool_results": 0},
+                "streaming_reasoning": "Looking at the microwave door on the left side.",
+                "streaming_reasoning_chars": 46,
+                "streaming_content": "",
+                "streaming_content_chars": 0,
+                "tool_calls": [],
+                "retry": None,
+            }), encoding="utf-8")
+
+            tr_b = trace.build_trace(run_dir)
+            self.assertEqual(tr_b["agent"], "native")
+            stages_b = {s["id"]: s for s in tr_b["stages"]}
+            self.assertEqual(stages_b["deploy"]["status"], "done")
+            self.assertEqual(stages_b["deploy"]["end"], 1024.5)
+            self.assertEqual(stages_b["observe"]["status"], "done")
+            self.assertEqual(stages_b["prompt"]["status"], "done")
+            self.assertEqual(stages_b["prompt"]["detail"]["prompt_file"], "effective_prompt.md")
+            self.assertEqual(stages_b["prompt"]["detail"]["tool_names"], ["capture_scene", "locate", "move", "finish"])
+            self.assertIn("registered robot tools", stages_b["prompt"]["detail"]["prompt_preview"])
+            self.assertEqual(len(tr_b["rounds"]), 1)
+            r0 = tr_b["rounds"][0]
+            self.assertFalse(r0["complete"])
+            self.assertTrue(r0["live"])
+            self.assertEqual(r0["phase"], "streaming_reasoning")
+            self.assertIn("microwave door", r0["streaming_reasoning"])
+
+            # Live round detail must be readable via /api/trace/<id>/rounds/0 before rounds.jsonl exists.
+            rd0 = trace.round_detail(run_dir, 0)
+            self.assertTrue(rd0["live"])
+            self.assertEqual(len(rd0["tools"]), 4)
+            self.assertIn("Close microwave", rd0["input"][0]["text"])
+
+            # Phase C: Executing tools in Round 0 (one completed, one running) reconciled with trajectory.jsonl.
+            (run_dir / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 0,
+                "phase": "executing_tools",
+                "model": "gemini-3-8-flash",
+                "started_at": 1025.2,
+                "model_started_at": 1025.3,
+                "tools_started_at": 1060.0,
+                "updated_at": 1062.0,
+                "streaming_reasoning": "First inspect scene, then move toward handle.",
+                "streaming_reasoning_chars": 46,
+                "tool_calls": [
+                    {"id": "call_a", "name": "capture_scene", "arguments": {"cameras": ["agentview"]}, "status": "completed", "started_at": 1060.1, "finished_at": 1060.4, "duration_s": 0.3},
+                    {"id": "call_b", "name": "move", "arguments": {"position": [0.1, 0.0, 1.0]}, "status": "running", "started_at": 1060.5},
+                ],
+            }), encoding="utf-8")
+            with (run_dir / "trajectory.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_a", "tool_name": "capture_scene", "phase": "started", "timestamp": 1060.1}) + "\n")
+                fh.write(json.dumps({"type": "ToolResult", "call_id": "call_a", "tool_name": "capture_scene", "success": True, "output": {"success": True, "state": {"native_steps": 0}}, "timestamp": 1060.35}) + "\n")
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_a", "tool_name": "capture_scene", "phase": "finished", "success": True, "timestamp": 1060.4}) + "\n")
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_b", "tool_name": "move", "arguments": {"position": [0.1, 0.0, 1.0]}, "phase": "started", "timestamp": 1060.5}) + "\n")
+
+            tr_c = trace.build_trace(run_dir)
+            self.assertEqual(len(tr_c["rounds"]), 1)
+            self.assertEqual(tr_c["rounds"][0]["phase"], "executing_tools")
+            by_name = {c["name"]: c for c in tr_c["calls"]}
+            self.assertEqual(by_name["capture_scene"]["status"], "completed")
+            self.assertTrue(by_name["capture_scene"]["success"])
+            self.assertEqual(by_name["move"]["status"], "running")
+            self.assertTrue(by_name["move"]["live"])
+
+            # Terminal state from live_state.json must not be downgraded to running by an earlier trajectory snapshot.
+            self.assertEqual(
+                trace._live_call_status(
+                    {"status": "completed", "finished_at": 1061.0},
+                    {"started_at": 1060.5},
+                ),
+                "completed",
+            )
+            self.assertEqual(
+                trace._live_call_status(
+                    {"status": "failed", "finished_at": 1061.0, "error": "boom"},
+                    {"started_at": 1060.5},
+                ),
+                "failed",
+            )
+
+            # Phase D: Once rounds.jsonl records iteration 0, stale live_state for iteration 0 must NOT duplicate the round.
+            # Also verify a non-robot tool failure recorded only in tool_events marks status="failed".
+            (run_dir / "agent" / "rounds.jsonl").write_text(json.dumps({
+                "iteration": 0,
+                "started_at": 1025.2,
+                "finished_at": 1065.0,
+                "timing": {"round_s": 39.8, "llm_s": 34.7, "tool_s": 5.0, "queue_wait_s": 0.0},
+                "input": [{"role": "user", "content": "Close microwave"}],
+                "content": "",
+                "reasoning": "First inspect scene, then move toward handle.",
+                "tool_calls": [
+                    {"id": "call_a", "name": "capture_scene", "arguments": {"cameras": ["agentview"]}},
+                    {"id": "call_b", "name": "move", "arguments": {"position": [0.1, 0.0, 1.0]}},
+                    {"id": "call_err", "name": "read_note", "arguments": {"path": "missing.txt"}},
+                ],
+                "tool_events": [
+                    {"tool_call_id": "call_err", "name": "read_note", "status": "error", "detail": "file not found", "duration_ms": 12},
+                ],
+            }) + "\n", encoding="utf-8")
+            tr_d = trace.build_trace(run_dir)
+            self.assertEqual(len(tr_d["rounds"]), 1)
+            self.assertTrue(tr_d["rounds"][0]["complete"])
+            by_name_d = {c["name"]: c for c in tr_d["calls"]}
+            self.assertEqual(by_name_d["read_note"]["status"], "failed")
+            self.assertFalse(by_name_d["read_note"]["success"])
+
+            # Phase E: Fallback live executions from trajectory.jsonl without live_state.json are preserved
+            # in both build_trace() and round_detail(), while out-of-range indices still raise IndexError.
+            (run_dir / "agent" / "live_state.json").unlink()
+            with (run_dir / "trajectory.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_c", "tool_name": "grasp", "arguments": {"width": 0.02}, "phase": "started", "timestamp": 1070.0}) + "\n")
+            tr_e = trace.build_trace(run_dir)
+            self.assertEqual(len(tr_e["rounds"]), 2)
+            self.assertFalse(tr_e["rounds"][1]["complete"])
+            self.assertEqual(tr_e["calls"][-1]["name"], "grasp")
+            self.assertEqual(tr_e["calls"][-1]["status"], "running")
+            rd_e = trace.round_detail(run_dir, 1)
+            self.assertTrue(rd_e["live"])
+            self.assertEqual(rd_e["index"], 1)
+            self.assertEqual(rd_e["meta"]["phase"], "executing_tools")
+            self.assertEqual(len(rd_e["output"]), 1)
+            self.assertEqual(rd_e["output"][0]["name"], "grasp")
+            with self.assertRaises(IndexError):
+                trace.round_detail(run_dir, 2)
+
+            # Phase F: Abruptly terminated run (monitor finished_at / supervisor cancelled without result.json)
+            # must report live=False and ignore leftover live_state.json.
+            (run_dir / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 1, "phase": "thinking", "started_at": 1075.0,
+            }), encoding="utf-8")
+            (run_dir / "supervisor.json").write_text(json.dumps({"state": "cancelled"}), encoding="utf-8")
+            tr_f = trace.build_trace(run_dir)
+            self.assertFalse(tr_f["live"])
+            self.assertEqual(len(tr_f["rounds"]), 1)
+
+            # Phase G: External symlinks for service.log / effective_prompt.md / agent/live_state.json are never read.
+            outside = root / "outside_secret.txt"
+            outside.write_text("TOP_SECRET_OUTSIDE_CONTENT\n", encoding="utf-8")
+            outside_live = root / "outside_live.json"
+            outside_live.write_text(json.dumps({
+                "iteration": 0, "phase": "streaming_reasoning",
+                "streaming_reasoning": "SECRET_LIVE_REASONING", "started_at": 2001.0,
+            }), encoding="utf-8")
+            sym_run = root / "libero_1796200902_symlink01"
+            (sym_run / "agent").mkdir(parents=True)
+            (sym_run / "monitor.json").write_text(json.dumps({"state": "deploying", "started_at": 2000.0}), encoding="utf-8")
+            (sym_run / "deployment.json").write_text(json.dumps({"state": "starting", "runtime": "libero", "started_at": 2000.0}), encoding="utf-8")
+            (sym_run / "service.log").symlink_to(outside)
+            (sym_run / "effective_prompt.md").symlink_to(outside)
+            (sym_run / "agent" / "live_state.json").symlink_to(outside_live)
+            tr_sym = trace.build_trace(sym_run)
+            sym_stages = {s["id"]: s for s in tr_sym["stages"]}
+            self.assertFalse(sym_stages["deploy"]["detail"]["has_service_log"])
+            self.assertIsNone(sym_stages["deploy"]["detail"]["service_log_tail"])
+            self.assertIsNone(sym_stages["prompt"]["detail"]["prompt_file"])
+            self.assertIsNone(sym_stages["prompt"]["detail"]["prompt_preview"])
+            self.assertEqual(tr_sym["rounds"], [])
+            with self.assertRaises(IndexError):
+                trace.round_detail(sym_run, 0)
+
+            # Phase H: A SIGKILLed managed Studio launch (dead PID in .studio/*.json, no result.json or supervisor.json)
+            # must be reported as live=False by Workbench.trace() and Workbench.round() even with leftover live_state.json,
+            # and a stranded deployment.json in state="starting" must NOT be reported as deploy status="running".
+            dead_run = root / "libero_1796200903_deadpid01"
+            (dead_run / "agent").mkdir(parents=True)
+            (dead_run / "monitor.json").write_text(json.dumps({"state": "running", "started_at": 3000.0, "model": "gemini-3-8-flash"}), encoding="utf-8")
+            (dead_run / "deployment.json").write_text(json.dumps({
+                "state": "starting", "runtime": "libero", "image": "evoab/libero:env-test123", "started_at": 3000.0,
+            }), encoding="utf-8")
+            (dead_run / "service.log").write_text("Starting EGL context...\n", encoding="utf-8")
+            (dead_run / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 0, "phase": "thinking", "started_at": 3001.0,
+            }), encoding="utf-8")
+            studio_dir = root / ".studio"
+            studio_dir.mkdir(exist_ok=True)
+            (studio_dir / "dead_launch_01.json").write_text(json.dumps({
+                "launch_id": "dead_launch_01",
+                "pid": 99999999,
+                "started_at": 3000.0,
+            }), encoding="utf-8")
+            (studio_dir / "dead_launch_01.log").write_text(
+                f"Replay later: evoab replay {dead_run}\n", encoding="utf-8"
+            )
+            wb = service.Workbench(root)
+            tr_dead = wb.trace(dead_run.name)
+            self.assertFalse(tr_dead["live"])
+            self.assertEqual(tr_dead["rounds"], [])
+            dead_deploy = {s["id"]: s for s in tr_dead["stages"]}["deploy"]
+            self.assertEqual(dead_deploy["status"], "interrupted")
+            self.assertIn("Starting EGL context", dead_deploy["detail"]["service_log_tail"])
+            with self.assertRaises(service.NotFound):
+                wb.round(dead_run.name, 0)
+
+            # Phase I: Finalized runs and already-recorded rounds must NOT scan .studio launch records at all.
+            done_run = root / "libero_1796200904_finished01"
+            (done_run / "agent").mkdir(parents=True)
+            (done_run / "result.json").write_text(json.dumps({
+                "integration": "libero", "task_id": "libero_10/t", "task_success": True, "agent_backend": "native",
+            }), encoding="utf-8")
+            (done_run / "agent" / "rounds.jsonl").write_text(json.dumps({
+                "iteration": 0, "started_at": 4000.0, "finished_at": 4002.0,
+                "input": [{"role": "user", "content": "Done"}], "content": "ok", "tool_calls": [], "tool_events": [],
+            }) + "\n", encoding="utf-8")
+            with patch.object(service, "is_run_live", side_effect=AssertionError("must not scan .studio for finalized run")):
+                tr_done = wb.trace(done_run.name)
+                self.assertFalse(tr_done["live"])
+                rd_done = wb.round(done_run.name, 0)
+                self.assertEqual(rd_done["index"], 0)
+
+    def test_direct_trace_live_call_and_stages(self):
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp).resolve() / "libero_1796200999_dirlive1"
+            (run_dir / "direct").mkdir(parents=True)
+            (run_dir / "deployment.json").write_text(json.dumps({
+                "state": "ready",
+                "runtime": "libero",
+                "image": "evoab/libero:env-abc",
+                "started_at": 500.0,
+                "ready_at": 518.0,
+            }), encoding="utf-8")
+            (run_dir / "direct" / "prompt.md").write_text("Direct control system prompt for Panda arm.\n", encoding="utf-8")
+            (run_dir / "direct" / "policy.json").write_text(json.dumps({
+                "instruction": "Push the button",
+                "control_hz": 20.0,
+                "max_episode_steps": 200,
+                "cameras": ["agentview"],
+                "tools": [{"type": "function", "function": {"name": "execute_eef_actions"}}],
+                "started_at": 518.5,
+            }), encoding="utf-8")
+            (run_dir / "direct" / "frames.jsonl").write_text(
+                json.dumps({"step": 0, "captured_at": 518.2, "proprio": {"ee_pos": [0.0, 0.0, 1.0]}, "images": {}}) + "\n",
+                encoding="utf-8",
+            )
+            (run_dir / "direct" / "live_state.json").write_text(json.dumps({
+                "index": 1,
+                "phase": "thinking",
+                "start_step": 0,
+                "observed_steps": [0],
+                "attempt": 1,
+                "max_attempts": 3,
+                "started_at": 519.0,
+                "attempt_started_at": 519.0,
+                "model": "gemini-3-8-flash",
+                "tool": "execute_eef_actions",
+                "updated_at": 525.0,
+                "unexpected_secret": "SHOULD_BE_STRIPPED",
+            }), encoding="utf-8")
+
+            tr = direct_trace.build(run_dir)
+            self.assertTrue(tr["live"])
+            self.assertIsInstance(tr["server_now"], float)
+            self.assertIsNotNone(tr["live_call"])
+            self.assertEqual(tr["live_call"]["index"], 1)
+            self.assertEqual(tr["live_call"]["phase"], "thinking")
+            self.assertNotIn("unexpected_secret", tr["live_call"])
+            stages = {s["id"]: s for s in tr["stages"]}
+            self.assertEqual(stages["deploy"]["status"], "done")
+            self.assertEqual(stages["prompt"]["status"], "done")
+            self.assertEqual(stages["prompt"]["detail"]["prompt_file"], "direct/prompt.md")
+            self.assertIn("Panda arm", stages["prompt"]["detail"]["prompt_preview"])
+
+            # External symlink for direct/live_state.json must be refused.
+            outside_direct = Path(tmp).resolve() / "outside_direct_live.json"
+            outside_direct.write_text(json.dumps({"index": 1, "phase": "thinking", "note": "OUTSIDE"}), encoding="utf-8")
+            (run_dir / "direct" / "live_state.json").unlink()
+            (run_dir / "direct" / "live_state.json").symlink_to(outside_direct)
+            tr_sym_direct = direct_trace.build(run_dir)
+            self.assertIsNone(tr_sym_direct["live_call"])
+            (run_dir / "direct" / "live_state.json").unlink()
+            (run_dir / "direct" / "live_state.json").write_text(json.dumps({"index": 1, "phase": "thinking"}), encoding="utf-8")
+
+            # Once calls.jsonl contains inference #1, stale live_state for index 1 is ignored.
+            (run_dir / "direct" / "calls.jsonl").write_text(json.dumps({
+                "index": 1, "start_step": 0, "observed_steps": [0], "requested_at": 519.0,
+                "api_latency_s": 8.0, "execution_s": 0.5, "output_attempts": 1,
+                "horizon": 3, "executed": [{"row": 0, "step": 1}], "attempts": [],
+            }) + "\n", encoding="utf-8")
+            tr2 = direct_trace.build(run_dir)
+            self.assertIsNone(tr2["live_call"])
+
 
 if __name__ == "__main__":
     unittest.main()
