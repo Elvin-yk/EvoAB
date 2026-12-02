@@ -42,6 +42,20 @@ class BaseTools(ToolProvider):
         if BASE_VELOCITY not in self.episode.description.capabilities:
             return ()
         limits = self.limits
+        ruler = self.episode.description.environment.metadata.get("visual_ruler")
+        ruler_note = ""
+        if isinstance(ruler, dict):
+            cam = ruler.get("camera", "scene")
+            rx = ruler.get("reach_zone_x_m")
+            reach_text = f" (x={rx[0]:g}..{rx[1]:g} m)" if isinstance(rx, list) and len(rx) == 2 else ""
+            ruler_note = (
+                f" The {cam} image overlays a ground-plane metric grid in base_link coordinates "
+                "(+X forward in meters, +Y left / -Y right) and a green REACH ZONE"
+                f"{reach_text} marking comfortable arm-reach docking. Read where the table legs or "
+                "object base touch the floor on this grid to estimate dx_m and dy_m. The grid is "
+                "shown during base positioning and hides automatically once arm motion begins so "
+                "the tabletop remains unobstructed."
+            )
         return (PromptContribution(system=(
             "move_base uses base_link at the start of each call. +X is forward, +Y is left and positive yaw "
             f"is counterclockwise. The chassis limits are {limits.max_linear_mps:g} m/s and "
@@ -51,6 +65,7 @@ class BaseTools(ToolProvider):
             "view to estimate object positions and recompute arm targets in the new base frame. "
             "artifact_error describes an observation or archive failure. Use capture_scene to recover an image. "
             "Never repeat a chassis motion to recover its image."
+            f"{ruler_note}"
         ), source="tools/base"),)
 
     def get_tools(self) -> list[ToolDef]:
@@ -60,13 +75,23 @@ class BaseTools(ToolProvider):
             f"{name} ({p.speed_scale:.0%} speed, {p.position_tolerance_m:g} m / {p.yaw_tolerance_rad:g} rad)"
             for name, p in self.profiles.items()
         )
+        properties = {}
+        for key, prop in BaseMoveRequest.model_json_schema()["properties"].items():
+            if "anyOf" in prop and "type" not in prop:
+                non_null = [branch for branch in prop["anyOf"] if branch.get("type") != "null"]
+                merged = {k: v for k, v in prop.items() if k not in ("anyOf", "default")}
+                if len(non_null) == 1:
+                    merged.update(non_null[0])
+                properties[key] = merged
+            else:
+                properties[key] = prop
         spec = ToolSpec(NAME,
             "Move the chassis relative to its starting pose. Combine forward, left and counterclockwise displacement. "
             "Arms and grippers hold their targets. Omit all displacements or set them to zero to brake in place. "
             f"Profiles give speed limits and arrival tolerances: {profiles}. max_steps includes braking and "
             "is capped by remaining episode steps. Inspect feedback.reached, stop_confirmed and measured_displacement. "
             "Returns the measured state and the final scene image when available.",
-            schema(BaseMoveRequest.model_json_schema()["properties"]))
+            schema(properties))
         return bind_tools([spec], provider_id=self.provider_id, handlers={NAME: self.move_base}, invoke=self.episode.invoke)
 
     def move_base(self, dx_m: float = 0, dy_m: float = 0, dyaw_rad: float = 0, profile: Profile = "standard",

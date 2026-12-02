@@ -10,6 +10,7 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 from evoab.envs.protocol.contracts import (
     BASE_VELOCITY, ActionCommand, ArmState, BaseVelocityCommand, EnvironmentState, HoldTarget, JointCommand, Pose, PoseCommand,
@@ -32,13 +33,127 @@ INSTRUCTION = "Stack the red block on top of the blue block and release it."
 TASK_INSTRUCTIONS = {TASK: INSTRUCTION, MOBILE_TASK: "Approach the table, stack the red block on top of the blue block, and release it."}
 CAMERA_WIDTH, CAMERA_HEIGHT = 1280, 720
 SUBSTEPS = 50
+FLOOR_Z = -0.1
 TABLE_HEIGHT = 0.79
 HALF_BLOCK = 0.023
+RULER_DISTANCES_M = (0.4, 0.6, 0.8, 1.0, 1.2, 1.5)
+RULER_LATERAL_M = (-0.5, -0.25, 0.0, 0.25, 0.5)
+REACH_ZONE_X_M = (0.38, 0.58)
+REACH_ZONE_Y_M = (-0.30, 0.30)
 FINGER_TRAVEL = np.array([0.05, -0.05])
 HOME = {
     "left": (0.0, 1.0, -1.4, 0.0, 0.4, 0.0),
     "right": (0.0, 1.0, -1.4, 0.0, 0.4, 0.0),
 }
+
+
+def _load_ruler_font(size: int = 18):
+    for path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def draw_visual_ruler(image: np.ndarray, model: mujoco.MjModel, data: mujoco.MjData,
+                      camera: str = "scene") -> np.ndarray:
+    """Overlay a ground-plane metric grid in base_link coordinates onto a rendered RGB frame.
+
+    Uses only the robot's own camera mount geometry and known floor height; reads no object poses.
+    """
+    h, w = image.shape[:2]
+    cam_id = model.camera(camera).id
+    cam_pos = data.cam_xpos[cam_id]
+    cam_rot = data.cam_xmat[cam_id].reshape(3, 3)
+    fovy_rad = math.radians(float(model.cam_fovy[cam_id]))
+    focal = 0.5 * h / math.tan(0.5 * fovy_rad)
+    cx, cy = 0.5 * w, 0.5 * h
+
+    root = data.body("base_link")
+    base_pos = root.xpos
+    base_rot = root.xmat.reshape(3, 3)
+    floor_z_base = FLOOR_Z - float(base_pos[2])
+
+    def project(x_m: float, y_m: float) -> tuple[float, float] | None:
+        p_world = base_pos + base_rot @ np.array([x_m, y_m, floor_z_base], dtype=np.float64)
+        p_cam = cam_rot.T @ (p_world - cam_pos)
+        depth = -float(p_cam[2])
+        if depth <= 0.05:
+            return None
+        u = cx + focal * (float(p_cam[0]) / depth)
+        v = cy - focal * (float(p_cam[1]) / depth)
+        return (u, v)
+
+    def draw_ground_segment(draw: ImageDraw.ImageDraw, p0: tuple[float, float], p1: tuple[float, float],
+                            fill: tuple[int, int, int, int], width: int = 2, samples: int = 24) -> None:
+        pts: list[tuple[float, float]] = []
+        for i in range(samples + 1):
+            t = i / samples
+            pt = project(p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]))
+            if pt is not None and -w <= pt[0] <= 2 * w and -h <= pt[1] <= 2 * h:
+                pts.append(pt)
+            else:
+                if len(pts) >= 2:
+                    draw.line(pts, fill=fill, width=width)
+                pts = []
+        if len(pts) >= 2:
+            draw.line(pts, fill=fill, width=width)
+
+    def draw_label(draw: ImageDraw.ImageDraw, text: str, pt: tuple[float, float] | None,
+                   fg: tuple[int, int, int, int], bg: tuple[int, int, int, int] = (0, 0, 0, 165),
+                   anchor: str = "lm") -> None:
+        if pt is None:
+            return
+        u, v = pt
+        if not (10 <= u <= w - 10 and 10 <= v <= h - 10):
+            return
+        bbox = draw.textbbox((u, v), text, font=font, anchor=anchor)
+        pad = 2
+        draw.rectangle((bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad), fill=bg)
+        draw.text((u, v), text, fill=fg, font=font, anchor=anchor)
+
+    base_img = Image.fromarray(image).convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = _load_ruler_font(14)
+
+    # 1. Highlight the comfortable docking / reach zone on the floor.
+    rx0, rx1 = REACH_ZONE_X_M
+    ry0, ry1 = REACH_ZONE_Y_M
+    corners = [project(rx0, ry0), project(rx0, ry1), project(rx1, ry1), project(rx1, ry0)]
+    if all(c is not None for c in corners):
+        draw.polygon(corners, fill=(46, 204, 113, 50), outline=(46, 204, 113, 230))
+    for a, b in (((rx0, ry0), (rx0, ry1)), ((rx0, ry1), (rx1, ry1)),
+                 ((rx1, ry1), (rx1, ry0)), ((rx1, ry0), (rx0, ry0))):
+        draw_ground_segment(draw, a, b, fill=(46, 204, 113, 235), width=3)
+    draw_label(draw, "REACH ZONE", project(0.5 * (rx0 + rx1), 0.0), fg=(140, 255, 180, 255), anchor="mm")
+
+    # 2. Longitudinal guide lines (+Y left, -Y right in base_link).
+    x_min, x_max = 0.25, RULER_DISTANCES_M[-1]
+    for y_m in RULER_LATERAL_M:
+        is_center = abs(y_m) < 1e-6
+        color = (0, 230, 255, 190) if is_center else (255, 255, 255, 120)
+        draw_ground_segment(draw, (x_min, y_m), (x_max, y_m), fill=color, width=2 if is_center else 1)
+        if not is_center:
+            tag = f"+{y_m:g}L" if y_m > 0 else f"{y_m:g}R"
+            draw_label(draw, tag, project(0.32, y_m), fg=(220, 240, 255, 255), anchor="mm")
+
+    # 3. Transverse forward-distance lines with metric labels placed cleanly outside the lane.
+    y_span = max(abs(y) for y in RULER_LATERAL_M)
+    for x_m in RULER_DISTANCES_M:
+        draw_ground_segment(draw, (x_m, -y_span), (x_m, y_span), fill=(255, 215, 0, 210), width=2)
+        right_pt = project(x_m, -y_span)
+        if right_pt is not None:
+            draw_label(draw, f"{x_m:.1f}m", (right_pt[0] + 6, right_pt[1]), fg=(255, 230, 90, 255), anchor="lm")
+        left_pt = project(x_m, y_span)
+        if left_pt is not None:
+            draw_label(draw, f"{x_m:.1f}m", (left_pt[0] - 6, left_pt[1]), fg=(255, 230, 90, 255), anchor="rm")
+
+    return np.asarray(Image.alpha_composite(base_img, overlay).convert("RGB"))
 
 
 def finger_joints(side: str) -> list[str]:
@@ -131,8 +246,12 @@ class Arm(KinematicArm):
 
 
 class R1Lite:
-    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, task: str = TASK):
+    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, task: str = TASK,
+                 visual_ruler: bool = False, start_x: float = -0.55, start_y: float = 0.0,
+                 start_yaw: float = 0.0):
         self.task = task
+        self.visual_ruler = visual_ruler
+        self._ruler_active = visual_ruler
         self.instruction = TASK_INSTRUCTIONS[task]
         self.model = build_model(asset_dir, seed, mobile=task == MOBILE_TASK)
         self.model.vis.global_.offwidth = CAMERA_WIDTH
@@ -141,7 +260,9 @@ class R1Lite:
         self.base = None
         if task == MOBILE_TASK:
             # Move the start behind the arm workspace while keeping qpos0 in the IK frame.
-            self.data.joint("chassis_x").qpos[0] = -0.55
+            self.data.joint("chassis_x").qpos[0] = start_x
+            self.data.joint("chassis_y").qpos[0] = start_y
+            self.data.joint("chassis_yaw").qpos[0] = start_yaw
             self.base = PlanarBase(self.model, self.data)
         self.arms = {side: Arm.from_model(self.model, side) for side in ARMS}
         self.ik = PosePathIK(self.model, self.arms)
@@ -164,6 +285,15 @@ class R1Lite:
         self.description.metadata.update(robot=MUJOCO.robot, backend=MUJOCO.backend, observation_source="mujoco")
         if self.base is not None:
             self.description.metadata[BASE_VELOCITY] = LIMITS.model_dump()
+        if self.visual_ruler:
+            self.description.metadata["visual_ruler"] = {
+                "camera": "scene",
+                "frame": "base_link",
+                "plane": "floor",
+                "distances_m": list(RULER_DISTANCES_M),
+                "reach_zone_x_m": list(REACH_ZONE_X_M),
+                "reach_zone_y_m": list(REACH_ZONE_Y_M),
+            }
 
     def episode_identity(self):
         return self.instruction, {"robot": MUJOCO.robot, "backend": MUJOCO.backend, "task_id": self.task, "seed": self.seed,
@@ -219,6 +349,8 @@ class R1Lite:
             targets[side] = (q, target.gripper)
         if self.base is not None:
             self.base.park()
+        if self.visual_ruler:
+            self._ruler_active = False
         for side, (joints, opening) in targets.items():
             arm = self.arms[side]
             self.data.ctrl[arm.drives] = joints
@@ -235,6 +367,8 @@ class R1Lite:
         if (speed or command.wz_radps) and self.max_steps - self.steps <= LIMITS.braking_steps:
             raise RequestRejected("Remaining chassis steps are reserved for braking")
         self.base.release()
+        if self.visual_ruler:
+            self._ruler_active = True
         self._advance(command)
         return StepReceipt(accepted=True, state=self.read_state(), stop_confirmed=self.base.odometry().stationary,
                            diagnostics={"executed_steps": 1})
@@ -289,7 +423,10 @@ class R1Lite:
         frames = {}
         for name in names:
             self.renderer.update_scene(self.data, camera=name)
-            frames[name] = CameraFrame(self.renderer.render())
+            rgb = self.renderer.render()
+            if self._ruler_active and name == "scene":
+                rgb = draw_visual_ruler(rgb, self.model, self.data, camera=name)
+            frames[name] = CameraFrame(rgb)
         state = self.read_state()
         return CapturedObservation(self.episode_id, self.steps, time.time(), state.model_dump(mode="json"),
                                    frames, terminated=self.outcome is not None and self.steps < self.max_steps,
@@ -323,13 +460,22 @@ def main():
     parser = server_parser(__doc__, 18790)
     parser.add_argument("--max-steps", type=int, default=1200)
     parser.add_argument("--pose-path-ik", action="store_true", help="Enable the same read-only path IK check as hardware with configured kinematics")
+    parser.add_argument("--visual-ruler", action="store_true", help="Overlay a ground-plane metric distance grid and reach zone on the scene camera RGB")
+    parser.add_argument("--start-x", type=float, default=-0.55, help="Initial chassis_x offset (m) for mobile_stack_blocks")
+    parser.add_argument("--start-y", type=float, default=0.0, help="Initial chassis_y offset (m) for mobile_stack_blocks")
+    parser.add_argument("--start-yaw", type=float, default=0.0, help="Initial chassis_yaw (rad) for mobile_stack_blocks")
     args = parser.parse_args()
     if args.task not in TASK_INSTRUCTIONS or args.seed < 0 or args.max_steps < 1 or args.depth:
         parser.error(f"Use task {' or '.join(TASK_INSTRUCTIONS)}, a nonnegative seed, a positive step limit and RGB observations")
     root = source_root(args.native_root, GALAXEA_REVISION)
     assets = root / "galaxea_sim" / "assets" / "r1_lite"
     backend = R1LiteWithPoseCheck if args.pose_path_ik else R1Lite
-    serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps, task=args.task), args, MUJOCO.integration)
+    serve_episode(
+        lambda: backend(assets, args.run_id, args.seed, args.max_steps, task=args.task,
+                        visual_ruler=args.visual_ruler, start_x=args.start_x,
+                        start_y=args.start_y, start_yaw=args.start_yaw),
+        args, MUJOCO.integration,
+    )
 
 
 if __name__ == "__main__":
