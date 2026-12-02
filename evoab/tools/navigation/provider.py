@@ -106,14 +106,16 @@ class NavigationTools(ToolProvider):
                     f"Obstacle-aware base navigation is available using calibrated {cfg.camera} RGB-D depth "
                     f"(chassis radius {cfg.base_radius_m:g} m, default safety margin {cfg.default_safety_margin_m:g} m). "
                     "Call get_base_clearance to read measured chassis-edge clearances in base_link for visible forward "
-                    "sectors (front, front_left, front_right); side and rear sectors are blind_sectors (null) because "
-                    "the head camera faces forward. Prefer navigate_to over blind move_base when approaching tables or "
-                    "obstacles: navigate_to brakes automatically with stop_reason='obstacle_blocked' and "
-                    "stop_confirmed=True before contact. For tabletop manipulation, dock close enough (typically front "
-                    "clearance 0.05-0.10 m and yaw aligned with the table) so target objects sit comfortably inside "
-                    "arm reach rather than stopping far back. Confirm stop_confirmed=True before starting arm "
-                    "manipulation. If an arm move is rejected as unreachable, inspect get_base_clearance and "
-                    "reposition closer with navigate_to before retrying."
+                    "sectors (front, front_left, front_right) and front_surface_yaw_rad (the dyaw_rad needed to square "
+                    "up perpendicular to a planar front table/workbench); side and rear sectors are blind_sectors (null) "
+                    "because the head camera faces forward. Prefer navigate_to over blind move_base when approaching "
+                    "tables or obstacles: navigate_to brakes automatically with stop_reason='obstacle_blocked' and "
+                    "stop_confirmed=True before contact. For tabletop manipulation, pass dyaw_rad=front_surface_yaw_rad "
+                    "(when non-null and |yaw| > 0.04 rad) to square up with the table and dock close enough (typically "
+                    "front clearance 0.05-0.12 m) so target objects sit symmetrically inside arm reach without "
+                    "cross-body IK limits. Confirm stop_confirmed=True before starting arm manipulation. If an arm move "
+                    "is rejected as unreachable, inspect get_base_clearance and reposition closer with navigate_to "
+                    "before retrying."
                 ),
                 source="tools/navigation",
             ),
@@ -129,8 +131,9 @@ class NavigationTools(ToolProvider):
                 ToolSpec(
                     GET_BASE_CLEARANCE,
                     "Read chassis-edge obstacle clearances in base_link from the calibrated head RGB-D depth image. "
-                    "Returns front, front_left, front_right clearances in metres, min_clearance_m, explicit "
-                    "blind_sectors (left, right, rear) and the current scene RGB image.",
+                    "Returns front, front_left, front_right clearances in metres, min_clearance_m, "
+                    "front_surface_yaw_rad (exact dyaw_rad to align perpendicular to a front table/workbench when "
+                    "detected), explicit blind_sectors (left, right, rear) and the current scene RGB image.",
                     schema(_flatten_optional_schema(ClearanceRequest.model_json_schema()["properties"])),
                 )
             )
