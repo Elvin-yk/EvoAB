@@ -15,6 +15,7 @@ from evoab.embody.r1_lite import HARDWARE
 from evoab.envs.protocol.hosting import serve_episode
 
 from .adapter import DispatchRefused, HardwareConfig, R1LiteHardware
+from .kinematics import resolve_kinematics_path
 
 
 class RosProcess:
@@ -95,9 +96,9 @@ def main():
         parser.error("--enable-motion requires --run-id, --output-dir and --instruction")
     config = HardwareConfig.model_validate(tomllib.loads(args.hardware_config.read_text(encoding="utf-8")))
     if config.kinematics is not None:
-        paths = {"urdf": args.hardware_config.parent / config.kinematics.urdf.expanduser()}
+        paths = {"urdf": resolve_kinematics_path(config.kinematics.urdf, args.hardware_config)}
         if config.kinematics.srdf is not None:
-            paths["srdf"] = args.hardware_config.parent / config.kinematics.srdf.expanduser()
+            paths["srdf"] = resolve_kinematics_path(config.kinematics.srdf, args.hardware_config)
         config = config.model_copy(update={"kinematics": config.kinematics.model_copy(update=paths)})
 
     def factory():

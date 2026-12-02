@@ -8,11 +8,13 @@ import math
 import os
 from pathlib import Path
 import struct
+from typing import Literal
 import xml.etree.ElementTree as ET
 
 import numpy as np
 from numpy.typing import ArrayLike
 
+from evoab.envs.protocol.contracts import RequestRejected
 from evoab.tools.gripper.pose import rpy_to_quaternion
 
 _EPS = 1e-12
@@ -20,6 +22,8 @@ _RAY_DIR = np.array([1.0, 1.37e-4, 2.71e-4], dtype=np.float64)
 _RAY_DIR /= np.linalg.norm(_RAY_DIR)
 _CYLINDER_SEGMENTS = 24
 _LEAF_TRIANGLES = 16
+_PRISMATIC_STEP_M = 0.01
+_MAX_SEGMENT_SAMPLES = 256
 
 
 def _rotation_matrix(quat: np.ndarray) -> np.ndarray:
@@ -107,31 +111,10 @@ def _cylinder_triangles(radius: float, length: float) -> np.ndarray:
     return np.asarray(tris, dtype=np.float64)
 
 
-def _sphere_triangles(radius: float) -> np.ndarray:
-    phi = (1.0 + math.sqrt(5.0)) * 0.5
-    verts = np.array([
-        [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
-        [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
-        [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
-    ], dtype=np.float64)
-    verts /= np.linalg.norm(verts, axis=1, keepdims=True)
-    faces = np.array([
-        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
-    ], dtype=int)
-    # One midpoint subdivision yields an 80-triangle closed icosphere.
-    subdivided = []
-    for a, b, c in verts[faces]:
-        ab = a + b
-        bc = b + c
-        ca = c + a
-        ab /= np.linalg.norm(ab)
-        bc /= np.linalg.norm(bc)
-        ca /= np.linalg.norm(ca)
-        subdivided.extend(((a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)))
-    return np.asarray(subdivided, dtype=np.float64) * radius
+@dataclass(frozen=True)
+class _SphereSolid:
+    center: np.ndarray
+    radius: float
 
 
 def _resolve_mesh_path(urdf_path: Path, filename: str, link_name: str) -> Path:
@@ -249,14 +232,24 @@ def _load_mesh_triangles(mesh_el: ET.Element, urdf_path: Path, link_name: str) -
         raise ValueError(f"Unsupported collision mesh format {suffix!r} for link {link_name!r}: {mesh_path}")
     if tris.size == 0 or not np.isfinite(tris).all():
         raise ValueError(f"Collision mesh for link {link_name!r} has empty or non-finite vertices: {mesh_path}")
-    return tris * scale
+    scaled = tris * scale
+    areas = np.linalg.norm(np.cross(scaled[:, 1] - scaled[:, 0], scaled[:, 2] - scaled[:, 0]), axis=1)
+    valid = scaled[areas > _EPS]
+    if valid.size == 0:
+        raise ValueError(f"Collision mesh for link {link_name!r} contains only degenerate triangles: {mesh_path}")
+    return valid
 
 
-def _collision_element_triangles(collision_el: ET.Element, urdf_path: Path, link_name: str) -> np.ndarray:
+def _collision_element_shape(
+    collision_el: ET.Element, urdf_path: Path, link_name: str,
+) -> tuple[np.ndarray | None, _SphereSolid | None]:
     geometry = collision_el.find("geometry")
     if geometry is None or len(geometry) != 1:
         raise ValueError(f"Malformed <collision> geometry for link {link_name!r}")
     shape = geometry[0]
+    rot, pos = _origin_rt(collision_el.find("origin"))
+    if shape.tag == "sphere":
+        return None, _SphereSolid(center=pos, radius=_parse_positive(shape, "radius", link_name))
     if shape.tag == "box":
         size = _parse_vector(shape, "size", "")
         if np.any(size <= 0.0):
@@ -267,14 +260,11 @@ def _collision_element_triangles(collision_el: ET.Element, urdf_path: Path, link
             _parse_positive(shape, "radius", link_name),
             _parse_positive(shape, "length", link_name),
         )
-    elif shape.tag == "sphere":
-        tris = _sphere_triangles(_parse_positive(shape, "radius", link_name))
     elif shape.tag == "mesh":
         tris = _load_mesh_triangles(shape, urdf_path, link_name)
     else:
         raise ValueError(f"Unsupported URDF collision geometry {shape.tag!r} for link {link_name!r}")
-    rot, pos = _origin_rt(collision_el.find("origin"))
-    return tris @ rot.T + pos
+    return tris @ rot.T + pos, None
 
 
 @dataclass(frozen=True)
@@ -315,7 +305,9 @@ def _build_bvh(triangles: np.ndarray) -> _BVHNode:
 @dataclass(frozen=True)
 class _LinkMesh:
     name: str
-    bvh: _BVHNode
+    bvh: _BVHNode | None
+    solids: tuple[_BVHNode, ...]
+    spheres: tuple[_SphereSolid, ...]
     sample_points: np.ndarray
 
 
@@ -484,10 +476,28 @@ def _tri_tri_intersect(t1: np.ndarray, t2: np.ndarray) -> bool:
     return max(lo1, lo2) <= min(hi1, hi2) + _EPS
 
 
+def _point_segment_dist_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    ab = b - a
+    denom = float(ab @ ab)
+    if denom <= _EPS:
+        diff = p - a
+        return float(diff @ diff)
+    t = min(1.0, max(0.0, float((p - a) @ ab) / denom))
+    diff = a + t * ab - p
+    return float(diff @ diff)
+
+
 def _point_triangle_dist_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
     """Exact squared distance from point p to 3D triangle (a, b, c) (Ericson §5.1.5)."""
     ab = b - a
     ac = c - a
+    cross = np.cross(ab, ac)
+    if float(cross @ cross) <= _EPS * _EPS:
+        return min(
+            _point_segment_dist_sq(p, a, b),
+            _point_segment_dist_sq(p, b, c),
+            _point_segment_dist_sq(p, c, a),
+        )
     ap = p - a
     d1 = float(ab @ ap)
     d2 = float(ac @ ap)
@@ -653,6 +663,47 @@ def _leaves_collide(
     return False
 
 
+def _point_aabb_dist_sq(point: np.ndarray, bmin: np.ndarray, bmax: np.ndarray) -> float:
+    clamped = np.minimum(np.maximum(point, bmin), bmax)
+    diff = point - clamped
+    return float(diff @ diff)
+
+
+def _sphere_hits_mesh(center: np.ndarray, radius: float, mesh: _LinkMesh, margin: float) -> bool:
+    """Exact collision test between an analytical sphere (in mesh's local frame) and a link mesh."""
+    if mesh.bvh is None:
+        return False
+    reach = radius + margin
+    reach_sq = reach * reach
+    if _point_aabb_dist_sq(center, mesh.bvh.bmin, mesh.bvh.bmax) > reach_sq:
+        return False
+    stack = [mesh.bvh]
+    while stack:
+        node = stack.pop()
+        if _point_aabb_dist_sq(center, node.bmin, node.bmax) > reach_sq:
+            continue
+        if node.triangles is not None:
+            assert node.tri_min is not None and node.tri_max is not None
+            clamped = np.minimum(np.maximum(center[None, :], node.tri_min), node.tri_max)
+            d2 = np.einsum("ij,ij->i", clamped - center[None, :], clamped - center[None, :])
+            for idx in np.flatnonzero(d2 <= reach_sq).tolist():
+                tri = node.triangles[idx]
+                if _point_triangle_dist_sq(center, tri[0], tri[1], tri[2]) <= reach_sq:
+                    return True
+        else:
+            assert node.left is not None and node.right is not None
+            stack.append(node.left)
+            stack.append(node.right)
+    # Catch sphere center completely inside one of the link's closed solids, or mesh solid inside sphere.
+    if any(_point_in_bvh(center, solid) for solid in mesh.solids):
+        return True
+    for pt in mesh.sample_points:
+        diff = pt - center
+        if float(diff @ diff) <= reach_sq:
+            return True
+    return False
+
+
 def _meshes_collide(
     mesh_a: _LinkMesh,
     mesh_b: _LinkMesh,
@@ -660,6 +711,31 @@ def _meshes_collide(
     pos_ab: np.ndarray,
     margin: float,
 ) -> bool:
+    rot_ba = rot_ab.T
+    pos_ba = -(rot_ba @ pos_ab)
+
+    # 1. Exact analytical sphere-vs-sphere checks.
+    for sa in mesh_a.spheres:
+        for sb in mesh_b.spheres:
+            cb_in_a = rot_ab @ sb.center + pos_ab
+            diff = sa.center - cb_in_a
+            reach = sa.radius + sb.radius + margin
+            if float(diff @ diff) <= reach * reach:
+                return True
+
+    # 2. Exact analytical sphere-vs-triangle-mesh checks.
+    if mesh_a.bvh is not None:
+        for sb in mesh_b.spheres:
+            if _sphere_hits_mesh(rot_ab @ sb.center + pos_ab, sb.radius, mesh_a, margin):
+                return True
+    if mesh_b.bvh is not None:
+        for sa in mesh_a.spheres:
+            if _sphere_hits_mesh(rot_ba @ sa.center + pos_ba, sa.radius, mesh_b, margin):
+                return True
+
+    # 3. Triangle-mesh vs triangle-mesh checks (merged BVH for surface crossings, per-solid union for containment).
+    if mesh_a.bvh is None or mesh_b.bvh is None:
+        return False
     if not _obb_aabb_overlap(
         mesh_a.bvh.center, mesh_a.bvh.half, mesh_b.bvh.center, mesh_b.bvh.half, rot_ab, pos_ab, margin,
     ):
@@ -684,14 +760,14 @@ def _meshes_collide(
             stack.append((na.left, nb))
             stack.append((na.right, nb))
 
-    # Catch complete containment of one solid inside another when no surface triangles cross.
+    # Catch complete containment of any <collision> solid inside another when no surface triangles cross.
     for pt_b in mesh_b.sample_points:
-        if _point_in_bvh(rot_ab @ pt_b + pos_ab, mesh_a.bvh):
+        pt_b_in_a = rot_ab @ pt_b + pos_ab
+        if any(_point_in_bvh(pt_b_in_a, solid) for solid in mesh_a.solids):
             return True
-    rot_ba = rot_ab.T
-    pos_ba = -(rot_ba @ pos_ab)
     for pt_a in mesh_a.sample_points:
-        if _point_in_bvh(rot_ba @ pt_a + pos_ba, mesh_b.bvh):
+        pt_a_in_b = rot_ba @ pt_a + pos_ba
+        if any(_point_in_bvh(pt_a_in_b, solid) for solid in mesh_b.solids):
             return True
     return False
 
@@ -702,6 +778,7 @@ class _TreeJoint:
     child_idx: int
     origin_rot: np.ndarray
     origin_pos: np.ndarray
+    joint_type: Literal["fixed", "revolute", "prismatic"]
     axis: np.ndarray | None
     qpos_idx: int | None
 
@@ -726,13 +803,15 @@ class SelfCollisionModel:
         meshes: dict[int, _LinkMesh],
         pairs: tuple[_CandidatePair, ...],
         arm_qpos: dict[str, np.ndarray],
+        prismatic_qpos: np.ndarray,
     ) -> None:
         self._num_links = num_links
         self._joints = joints
         self._meshes = meshes
         self._pairs = pairs
         self._arm_qpos = {side: np.asarray(indices, dtype=int) for side, indices in arm_qpos.items()}
-        self._all_qpos = np.concatenate(list(self._arm_qpos.values()))
+        self._all_arm_qpos = np.concatenate(list(self._arm_qpos.values()))
+        self._prismatic_qpos = np.asarray(prismatic_qpos, dtype=int)
 
     @property
     def pair_names(self) -> set[tuple[str, str]]:
@@ -747,7 +826,11 @@ class SelfCollisionModel:
             child_p = parent_p + parent_r @ joint.origin_pos
             child_r = parent_r @ joint.origin_rot
             if joint.qpos_idx is not None and joint.axis is not None:
-                child_r = child_r @ _axis_angle_matrix(joint.axis, float(seed[joint.qpos_idx]))
+                val = float(seed[joint.qpos_idx])
+                if joint.joint_type == "revolute":
+                    child_r = child_r @ _axis_angle_matrix(joint.axis, val)
+                elif joint.joint_type == "prismatic":
+                    child_p = child_p + child_r @ (joint.axis * val)
             rots[joint.child_idx] = child_r
             poss[joint.child_idx] = child_p
         return rots, poss
@@ -767,8 +850,24 @@ class SelfCollisionModel:
         active_pairs = [pair for pair in self._pairs if pair.arms & moving]
         if not active_pairs:
             return None
-        max_delta = float(np.max(np.abs(end_seed[self._all_qpos] - start_seed[self._all_qpos])))
-        steps = max(1, math.ceil(max_delta / step_rad)) if max_delta > 0.0 else 1
+        max_arm_delta = float(np.max(np.abs(end_seed[self._all_arm_qpos] - start_seed[self._all_arm_qpos])))
+        max_prism_delta = (
+            float(np.max(np.abs(end_seed[self._prismatic_qpos] - start_seed[self._prismatic_qpos])))
+            if self._prismatic_qpos.size
+            else 0.0
+        )
+        if max_arm_delta > 0.0 or max_prism_delta > 0.0:
+            arm_steps = math.ceil(max_arm_delta / step_rad) if max_arm_delta > 0.0 else 0
+            prism_steps = math.ceil(max_prism_delta / _PRISMATIC_STEP_M) if max_prism_delta > 0.0 else 0
+            # Always sample at least the midpoint on any non-zero segment so contacts strictly between
+            # endpoints are not skipped when max_delta <= step_rad.
+            steps = max(2, arm_steps, prism_steps)
+        else:
+            steps = 1
+        if steps > _MAX_SEGMENT_SAMPLES:
+            raise RequestRejected(
+                f"Self-collision segment check requires {steps} samples, exceeding budget {_MAX_SEGMENT_SAMPLES}"
+            )
         blamed_default = next(iter(moving)) if len(moving) == 1 else None
         for step_index in range(steps + 1):
             fraction = step_index / steps
@@ -794,6 +893,8 @@ def _parse_srdf_exclusions(srdf: Path) -> set[frozenset[str]]:
         root = ET.parse(srdf).getroot()
     except (ET.ParseError, OSError) as error:
         raise ValueError(f"Cannot parse SRDF file {srdf}: {error}") from error
+    if root.tag != "robot":
+        raise ValueError(f"Expected <robot> root element in SRDF {srdf}, got <{root.tag}>")
     excluded: set[frozenset[str]] = set()
     for elem in root.findall("disable_collisions"):
         link1, link2 = elem.get("link1"), elem.get("link2")
@@ -803,12 +904,34 @@ def _parse_srdf_exclusions(srdf: Path) -> set[frozenset[str]]:
     return excluded
 
 
+def _lowest_common_ancestor(parent_of: Mapping[str, str], links: Collection[str]) -> str | None:
+    chains: list[list[str]] = []
+    for link in links:
+        chain = [link]
+        cur = link
+        while cur in parent_of:
+            cur = parent_of[cur]
+            chain.append(cur)
+        chains.append(list(reversed(chain)))
+    if not chains:
+        return None
+    lca = None
+    for level in zip(*chains):
+        if len(set(level)) == 1:
+            lca = level[0]
+        else:
+            break
+    return lca
+
+
 def load_self_collision_model(
     urdf: Path,
     arm_qpos: Mapping[str, ArrayLike],
     joint_names: Mapping[str, list[str]],
     *,
     srdf: Path | None = None,
+    extra_joint_qpos: Mapping[str, int] | None = None,
+    required_links: Collection[str] = (),
 ) -> SelfCollisionModel:
     """Build a self-collision model from a URDF's <collision> elements and optional SRDF."""
     if not urdf.is_file():
@@ -825,16 +948,22 @@ def load_self_collision_model(
         raise ValueError(f"URDF {urdf} defines no links for self-collision checking")
 
     arm_joint_to_qpos: dict[str, tuple[str, int]] = {}
+    first_arm_joints: dict[str, str] = {}
     for side, names in joint_names.items():
         qpos = np.asarray(arm_qpos[side], dtype=int)
         if len(qpos) != len(names):
             raise ValueError(f"Arm {side!r} qpos length does not match configured joint names")
+        if names:
+            first_arm_joints[side] = names[0]
         for name, q_idx in zip(names, qpos.tolist(), strict=True):
             arm_joint_to_qpos[name] = (side, q_idx)
 
+    extra_qpos = dict(extra_joint_qpos or {})
     children_by_parent: dict[str, list[ET.Element]] = {}
+    parent_of: dict[str, str] = {}
     child_links: set[str] = set()
     active_child_links: dict[str, str] = {}
+    arm_mount_parents: list[str] = []
     for joint in robot.findall("joint"):
         parent_el, child_el = joint.find("parent"), joint.find("child")
         if parent_el is None or child_el is None:
@@ -842,14 +971,18 @@ def load_self_collision_model(
         parent = parent_el.attrib["link"]
         child = child_el.attrib["link"]
         children_by_parent.setdefault(parent, []).append(joint)
+        parent_of[child] = parent
         child_links.add(child)
         jname = joint.attrib.get("name", "")
         if jname in arm_joint_to_qpos:
             active_child_links[child] = arm_joint_to_qpos[jname][0]
+        if jname in first_arm_joints.values():
+            arm_mount_parents.append(parent)
 
-    missing_joints = set(arm_joint_to_qpos) - {j.attrib.get("name", "") for j in robot.findall("joint")}
+    all_urdf_joints = {j.attrib.get("name", "") for j in robot.findall("joint")}
+    missing_joints = (set(arm_joint_to_qpos) | set(extra_qpos)) - all_urdf_joints
     if missing_joints:
-        raise ValueError(f"URDF {urdf} is missing arm joints for self-collision checking: {sorted(missing_joints)}")
+        raise ValueError(f"URDF {urdf} is missing joints for self-collision checking: {sorted(missing_joints)}")
 
     roots = sorted(link_elements.keys() - child_links)
     if len(roots) != 1:
@@ -861,6 +994,7 @@ def load_self_collision_model(
     arm_chain: dict[str, tuple[str, ...]] = {roots[0]: ()}
     arm_side: dict[str, str | None] = {roots[0]: None}
     tree_joints: list[_TreeJoint] = []
+    prismatic_qpos: list[int] = []
     queue = [roots[0]]
     while queue:
         parent = queue.pop(0)
@@ -871,19 +1005,34 @@ def load_self_collision_model(
             link_index[child] = len(link_names)
             link_names.append(child)
             jname = joint.attrib["name"]
+            urdf_type = joint.attrib.get("type", "fixed")
             origin_rot, origin_pos = _origin_rt(joint.find("origin"))
+            joint_type: Literal["fixed", "revolute", "prismatic"] = "fixed"
             axis = None
             qpos_idx = None
             side = arm_side[parent]
             chain = arm_chain[parent]
             if jname in arm_joint_to_qpos:
                 side, qpos_idx = arm_joint_to_qpos[jname]
+                joint_type = "revolute"
                 raw_axis = _parse_vector(joint.find("axis"), "xyz", "1 0 0")
                 norm = float(np.linalg.norm(raw_axis))
                 if norm == 0.0:
                     raise ValueError(f"Joint {jname!r} has a zero axis in {urdf}")
                 axis = raw_axis / norm
                 chain = (*chain, jname)
+            elif jname in extra_qpos:
+                qpos_idx = int(extra_qpos[jname])
+                if urdf_type not in ("prismatic", "revolute"):
+                    raise ValueError(f"Extra collision joint {jname!r} must be prismatic or revolute, got {urdf_type!r}")
+                joint_type = urdf_type
+                raw_axis = _parse_vector(joint.find("axis"), "xyz", "1 0 0")
+                norm = float(np.linalg.norm(raw_axis))
+                if norm == 0.0:
+                    raise ValueError(f"Joint {jname!r} has a zero axis in {urdf}")
+                axis = raw_axis / norm
+                if joint_type == "prismatic":
+                    prismatic_qpos.append(qpos_idx)
             arm_chain[child] = chain
             arm_side[child] = side
             tree_joints.append(_TreeJoint(
@@ -891,6 +1040,7 @@ def load_self_collision_model(
                 child_idx=link_index[child],
                 origin_rot=origin_rot,
                 origin_pos=origin_pos,
+                joint_type=joint_type,
                 axis=axis,
                 qpos_idx=qpos_idx,
             ))
@@ -901,18 +1051,36 @@ def load_self_collision_model(
         collisions = link_elements[name].findall("collision")
         if not collisions:
             continue
-        tri_blocks = [_collision_element_triangles(el, urdf, name) for el in collisions]
-        all_tris = np.concatenate(tri_blocks, axis=0)
-        samples = np.asarray([block[0, 0] for block in tri_blocks], dtype=np.float64)
-        meshes[idx] = _LinkMesh(name=name, bvh=_build_bvh(all_tris), sample_points=samples)
+        tri_blocks: list[np.ndarray] = []
+        spheres: list[_SphereSolid] = []
+        for el in collisions:
+            tris, sphere = _collision_element_shape(el, urdf, name)
+            if tris is not None:
+                tri_blocks.append(tris)
+            if sphere is not None:
+                spheres.append(sphere)
+        solids = tuple(_build_bvh(block) for block in tri_blocks)
+        merged_bvh = _build_bvh(np.concatenate(tri_blocks, axis=0)) if tri_blocks else None
+        samples = (
+            np.asarray([block[0, 0] for block in tri_blocks], dtype=np.float64)
+            if tri_blocks
+            else np.empty((0, 3), dtype=np.float64)
+        )
+        meshes[idx] = _LinkMesh(
+            name=name, bvh=merged_bvh, solids=solids, spheres=tuple(spheres), sample_points=samples,
+        )
 
-    missing_arm_collision = sorted(
-        link for link in active_child_links if link not in link_index or link_index[link] not in meshes
+    torso_lca = _lowest_common_ancestor(parent_of, arm_mount_parents)
+    required: set[str] = set(active_child_links) | set(required_links)
+    if torso_lca is not None:
+        required.add(torso_lca)
+    missing_collision = sorted(
+        link for link in required if link not in link_index or link_index[link] not in meshes
     )
-    if missing_arm_collision:
+    if missing_collision:
         raise ValueError(
-            "URDF is missing <collision> geometry required for self-collision checking on arm links: "
-            + ", ".join(missing_arm_collision)
+            "URDF is missing <collision> geometry required for self-collision checking on links: "
+            + ", ".join(missing_collision)
         )
     has_torso_collision = any(arm_side[name] is None and link_index[name] in meshes for name in link_index)
     if not has_torso_collision:
@@ -950,4 +1118,5 @@ def load_self_collision_model(
         meshes=meshes,
         pairs=tuple(pairs),
         arm_qpos=arm_qpos,
+        prismatic_qpos=np.asarray(prismatic_qpos, dtype=int),
     )

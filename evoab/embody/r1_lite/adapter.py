@@ -189,7 +189,10 @@ class R1LiteHardware:
         return StateMeasurement(state=self._state(feedback), measured_at=feedback.captured_at)
 
     def _kinematics_seed(self, feedback: Feedback) -> np.ndarray:
-        seed = self._ik.seed_from_joints({side: arm.joints for side, arm in feedback.arms.items()})
+        seed = self._ik.seed_from_joints(
+            {side: arm.joints for side, arm in feedback.arms.items()},
+            grippers={side: arm.gripper_mm / 100.0 for side, arm in feedback.arms.items()},
+        )
         for side, pose in self._ik.poses(seed).items():
             measured = feedback.arms[side].pose
             if not within_pose_step(pose, measured, 0.005, 0.05):
@@ -250,9 +253,12 @@ class R1LiteHardware:
         if self.config.kinematics is not None:
             seed = self._kinematics_seed(self.feedback)
             measured_poses = {side: arm.pose for side, arm in self.feedback.arms.items()}
-            failure = self._ik.check_path([waypoint], seed, measured_poses)
-            if failure is not None:
-                return rejected_ik_step(failure, self._state())
+            solved = self._ik.solve_waypoint(
+                waypoint, seed, measured_poses,
+                target_grippers={side: target["gripper"] for side, target in payload.items()},
+            )
+            if isinstance(solved, PosePathFailure):
+                return rejected_ik_step(solved, self._state())
 
         try:
             feedback = self._decode(self.transport.request("step", targets=payload, frame_id=self.config.frame_id))

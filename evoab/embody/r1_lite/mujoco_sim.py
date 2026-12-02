@@ -20,10 +20,12 @@ from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
 from evoab.embody.r1_lite import MUJOCO
 from evoab.embody.r1_lite.interface import (
     ARMS, CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, RGB_CAMERAS, arm_joints, rejected_ik_step, robot_description,
-    same_pose, select_cameras, validate_path_start, validate_pose_commands, within_pose_step,
+    select_cameras, validate_path_start, validate_pose_commands, within_pose_step,
 )
 from evoab.embody.r1_lite.collision import load_self_collision_model
-from evoab.embody.r1_lite.kinematics import IKGuards, KinematicArm, KinematicsConfig, PosePathIK
+from evoab.embody.r1_lite.kinematics import (
+    FingerJoints, IKGuards, KinematicArm, KinematicsConfig, PosePathIK, resolve_kinematics_path,
+)
 from evoab.envs.simulation import serve_episode, server_parser, source_root
 
 GALAXEA_REVISION = "abe7f5161eeaa150e6eaffdf443af5df7f23f356"
@@ -163,15 +165,26 @@ class R1Lite:
         self.data = mujoco.MjData(self.model)
         self.arms = {side: Arm.from_model(self.model, side) for side in ARMS}
         mujoco.mj_kinematics(self.model, self.data)
+        finger_qpos_map = {
+            name: int(q_idx)
+            for side, arm in self.arms.items()
+            for name, q_idx in zip(finger_joints(side), arm.finger_qpos.tolist(), strict=True)
+        }
         collision = load_self_collision_model(
             asset_dir / "robot.urdf",
             {side: arm.qpos for side, arm in self.arms.items()},
             {side: arm_joints(side) for side in ARMS},
             srdf=srdf,
+            extra_joint_qpos=finger_qpos_map,
+            required_links=tuple(f"{side}_gripper_link" for side in ARMS),
         )
+        finger_map = {
+            side: FingerJoints(qpos=arm.finger_qpos, closed=np.zeros(2), open=FINGER_TRAVEL)
+            for side, arm in self.arms.items()
+        }
         self.ik = PosePathIK(self.model.qpos0, {
             side: arm.chain_at_reference(self.model, self.data) for side, arm in self.arms.items()
-        }, guards, collision=collision)
+        }, guards, collision=collision, finger_joints=finger_map)
         self.episode_id = episode_id
         self.seed = seed
         self.max_steps = max_steps
@@ -220,39 +233,38 @@ class R1Lite:
     def validate_commands(self, commands: list[ActionCommand], mode: str) -> None:
         validate_pose_commands(commands, mode)
 
+    def _current_seed(self, state: EnvironmentState) -> np.ndarray:
+        seed = self.ik.seed_from_joints({side: arm.joints for side, arm in state.arms.items()})
+        for arm in self.arms.values():
+            seed[arm.finger_qpos] = self.data.qpos[arm.finger_qpos]
+        return seed
+
     def step_pose(self, command: PoseCommand) -> StepReceipt:
         if self.ended:
             raise RequestRejected("Episode has ended")
         self.validate_commands([command], "pose")
         state = self.read_state()
-        seed = self.ik.seed_from_joints({side: arm.joints for side, arm in state.arms.items()})
-        targets = {}
-        next_seed = seed.copy()
-        moving_arms: list[str] = []
+        seed = self._current_seed(state)
+        measured_poses = {side: arm.control_pose for side, arm in state.arms.items()}
+        waypoint: dict[str, Pose] = {}
+        openings: dict[str, float] = {}
         for side, target in command.arms.items():
             if isinstance(target, HoldTarget):
-                opening = state.arms[side].gripper_command if target.gripper is None else target.gripper
-                pose = None
+                openings[side] = state.arms[side].gripper_command if target.gripper is None else target.gripper
+                waypoint[side] = measured_poses[side]
             else:
-                measured = state.arms[side].control_pose
+                measured = measured_poses[side]
                 if not within_pose_step(measured, target.pose, MAX_STEP_M, MAX_STEP_RAD):
                     raise RequestRejected(f"{side} requested pose exceeds the control limits")
-                pose = None if same_pose(target.pose, measured) else target.pose
-                opening = target.gripper
-            if pose is not None:
-                moving_arms.append(side)
-            q = self.ik.solve(side, pose, seed=seed)
-            if isinstance(q, PosePathFailure):
-                return rejected_ik_step(q, state)
-            next_seed[self.arms[side].qpos] = q
-            targets[side] = (q, opening)
-        collision_failure = self.ik.check_segment(seed, next_seed, waypoint_index=0, moving_arms=moving_arms)
-        if collision_failure is not None:
-            return rejected_ik_step(collision_failure, state)
-        for side, (joints, opening) in targets.items():
+                waypoint[side] = target.pose
+                openings[side] = target.gripper
+        solved = self.ik.solve_waypoint(waypoint, seed, measured_poses, target_grippers=openings)
+        if isinstance(solved, PosePathFailure):
+            return rejected_ik_step(solved, state)
+        for side in ARMS:
             arm = self.arms[side]
-            self.data.ctrl[arm.drives] = joints
-            self.data.ctrl[arm.finger_drives] = opening * FINGER_TRAVEL
+            self.data.ctrl[arm.drives] = solved[arm.qpos]
+            self.data.ctrl[arm.finger_drives] = openings[side] * FINGER_TRAVEL
         for _ in range(SUBSTEPS):
             for arm in self.arms.values():
                 self.data.qfrc_applied[arm.dofs] = self.data.qfrc_bias[arm.dofs]
@@ -326,7 +338,7 @@ class R1LiteWithPoseCheck(R1Lite):
     def check_pose_path(self, request: PosePathCheckRequest) -> PosePathFailure | None:
         measured = self.read_state()
         validate_path_start(request.start.state, measured)
-        seed = self.ik.seed_from_joints({side: arm.joints for side, arm in measured.arms.items()})
+        seed = self._current_seed(measured)
         start_poses = {side: arm.control_pose for side, arm in measured.arms.items()}
         return self.ik.check_path(request.waypoints, seed, start_poses)
 
@@ -387,7 +399,7 @@ def main():
         kinematics = KinematicsConfig.model_validate(config["kinematics"])
         guards = kinematics.guards
         if kinematics.srdf is not None:
-            srdf = kinematics.srdf if kinematics.srdf.is_absolute() else (args.hardware_config.parent / kinematics.srdf).resolve()
+            srdf = resolve_kinematics_path(kinematics.srdf, args.hardware_config)
     serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps, guards=guards, srdf=srdf), args,
                   MUJOCO.integration, capabilities=capabilities)
 

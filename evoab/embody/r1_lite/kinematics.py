@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -26,7 +26,7 @@ class IKGuards(BaseModel):
     max_joint_delta_rad: float = Field(default=0.35, gt=0, allow_inf_nan=False)
     min_jacobian_ratio: float = Field(default=0.01, gt=0, lt=1, allow_inf_nan=False)
     controller_joint_limits_rad: dict[str, tuple[FiniteFloat, FiniteFloat]] = Field(default_factory=dict)
-    collision_step_rad: float = Field(default=0.05, gt=0, le=0.5, allow_inf_nan=False)
+    collision_step_rad: float = Field(default=0.05, ge=0.005, le=0.5, allow_inf_nan=False)
     collision_margin_m: float = Field(default=0.0, ge=0.0, le=0.05, allow_inf_nan=False)
 
     @field_validator("controller_joint_limits_rad")
@@ -52,6 +52,23 @@ class KinematicsConfig(BaseModel):
         if set(self.tip_links) != set(ARMS) or len({self.base_link, *self.tip_links.values()}) != 3:
             raise ValueError("Configure a distinct SDK tip link for each arm and a common base link")
         return self
+
+
+def resolve_kinematics_path(path: Path, config_path: Path) -> Path:
+    """Resolve a URDF/SRDF path with ~ expansion and relative paths anchored to the hardware TOML."""
+    expanded = path.expanduser()
+    return expanded if expanded.is_absolute() else (config_path.parent / expanded)
+
+
+@dataclass(frozen=True)
+class FingerJoints:
+    qpos: np.ndarray
+    closed: np.ndarray
+    open: np.ndarray
+
+    def positions(self, opening: float) -> np.ndarray:
+        clamped = min(1.0, max(0.0, float(opening)))
+        return self.closed + clamped * (self.open - self.closed)
 
 
 def _rotation_matrix(quat: np.ndarray) -> np.ndarray:
@@ -105,11 +122,13 @@ class PosePathIK:
         guards: IKGuards | None = None,
         *,
         collision: SelfCollisionModel | None = None,
+        finger_joints: Mapping[str, FingerJoints] | None = None,
     ):
         self.reference = reference.copy()
         self.arms = arms
         self.guards = guards or IKGuards()
         self.collision = collision
+        self.finger_joints = dict(finger_joints or {})
         self.limits = {side: arm.limits.copy() for side, arm in arms.items()}
         self.controller_limits = {side: np.tile([-np.inf, np.inf], (len(arm.qpos), 1))
                                   for side, arm in arms.items()}
@@ -124,10 +143,18 @@ class PosePathIK:
             self.controller_limits[side][i] = (lower, upper)
             self.limits[side][i] = (max(lo, lower), min(hi, upper))
 
-    def seed_from_joints(self, joints: dict[str, list[float]]) -> np.ndarray:
+    def seed_from_joints(
+        self,
+        joints: dict[str, list[float]],
+        *,
+        grippers: Mapping[str, float] | None = None,
+    ) -> np.ndarray:
         seed = self.reference.copy()
         for side, arm in self.arms.items():
             seed[arm.qpos] = joints[side]
+            if grippers is not None and side in grippers and side in self.finger_joints:
+                fingers = self.finger_joints[side]
+                seed[fingers.qpos] = fingers.positions(grippers[side])
         return seed
 
     def poses(self, seed: np.ndarray) -> dict[str, Pose]:
@@ -239,26 +266,47 @@ class PosePathIK:
             segment_fraction=fraction,
         )
 
+    def solve_waypoint(
+        self,
+        waypoint: dict[str, Pose],
+        seed: np.ndarray,
+        previous: dict[str, Pose],
+        *,
+        waypoint_index: int = 0,
+        target_grippers: Mapping[str, float] | None = None,
+    ) -> np.ndarray | PosePathFailure:
+        if waypoint.keys() != self.arms.keys():
+            raise RequestRejected("Each pose waypoint must include both arms")
+        next_seed = seed.copy()
+        moving_arms: list[str] = []
+        for side, arm in self.arms.items():
+            target = None if same_pose(waypoint[side], previous[side]) else waypoint[side]
+            joints = self.solve(side, target, seed=seed, waypoint_index=waypoint_index)
+            if isinstance(joints, PosePathFailure):
+                return joints
+            next_seed[arm.qpos] = joints
+            finger_moved = False
+            if target_grippers is not None and side in target_grippers and side in self.finger_joints:
+                fingers = self.finger_joints[side]
+                next_fingers = fingers.positions(target_grippers[side])
+                finger_moved = bool(np.any(np.abs(next_fingers - seed[fingers.qpos]) > 1e-9))
+                next_seed[fingers.qpos] = next_fingers
+            arm_moved = bool(np.any(np.abs(joints - seed[arm.qpos]) > 1e-9))
+            if target is not None or arm_moved or finger_moved:
+                moving_arms.append(side)
+        collision_failure = self.check_segment(seed, next_seed, waypoint_index=waypoint_index, moving_arms=moving_arms)
+        if collision_failure is not None:
+            return collision_failure
+        return next_seed
+
     def check_path(self, waypoints: list[dict[str, Pose]], seed: np.ndarray,
                    start_poses: dict[str, Pose]) -> PosePathFailure | None:
         previous = start_poses
         for index, waypoint in enumerate(waypoints):
-            if waypoint.keys() != self.arms.keys():
-                raise RequestRejected("Each pose waypoint must include both arms")
-            next_seed = seed.copy()
-            moving_arms: list[str] = []
-            for side, arm in self.arms.items():
-                target = None if same_pose(waypoint[side], previous[side]) else waypoint[side]
-                if target is not None:
-                    moving_arms.append(side)
-                joints = self.solve(side, target, seed=seed, waypoint_index=index)
-                if isinstance(joints, PosePathFailure):
-                    return joints
-                next_seed[arm.qpos] = joints
-            collision_failure = self.check_segment(seed, next_seed, waypoint_index=index, moving_arms=moving_arms)
-            if collision_failure is not None:
-                return collision_failure
-            seed = next_seed
+            solved = self.solve_waypoint(waypoint, seed, previous, waypoint_index=index)
+            if isinstance(solved, PosePathFailure):
+                return solved
+            seed = solved
             previous = waypoint
         return None
 
@@ -327,7 +375,62 @@ def load_hardware_kinematics(
         qpos = np.arange(offset, offset + len(active))
         arms[side] = KinematicArm.from_reference(qpos, limits, anchors, axes, position, orientation)
         offset += len(active)
+
+    # Bind any prismatic gripper finger joints descending from each arm's tip link for collision checking.
+    children_by_parent: dict[str, list[ET.Element]] = {}
+    for joint in robot.findall("joint"):
+        parent_el = joint.find("parent")
+        if parent_el is not None:
+            children_by_parent.setdefault(parent_el.attrib["link"], []).append(joint)
+    extra_joint_qpos: dict[str, int] = {}
+    finger_joints: dict[str, FingerJoints] = {}
+    for side, tip_link in tip_links.items():
+        q_indices: list[int] = []
+        closed_vals: list[float] = []
+        open_vals: list[float] = []
+        queue = [tip_link]
+        seen = {tip_link}
+        while queue:
+            parent_link = queue.pop(0)
+            for joint in children_by_parent.get(parent_link, ()):
+                child_el = joint.find("child")
+                if child_el is None:
+                    continue
+                child_link = child_el.attrib["link"]
+                if child_link in seen:
+                    continue
+                seen.add(child_link)
+                queue.append(child_link)
+                if joint.attrib.get("type") != "prismatic":
+                    continue
+                limit = joint.find("limit")
+                if limit is None or not {"lower", "upper"} <= limit.attrib.keys():
+                    raise ValueError(f"Prismatic finger joint {joint.attrib['name']} requires finite limits in {urdf}")
+                lo, hi = float(limit.attrib["lower"]), float(limit.attrib["upper"])
+                if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+                    raise ValueError(f"Prismatic finger joint {joint.attrib['name']} requires finite limits in {urdf}")
+                extra_joint_qpos[joint.attrib["name"]] = offset
+                q_indices.append(offset)
+                if lo <= 0.0 <= hi:
+                    closed_vals.append(0.0)
+                    open_vals.append(hi if abs(hi) >= abs(lo) else lo)
+                else:
+                    closed_vals.append(lo)
+                    open_vals.append(hi)
+                offset += 1
+        if q_indices:
+            finger_joints[side] = FingerJoints(
+                qpos=np.asarray(q_indices, dtype=int),
+                closed=np.asarray(closed_vals, dtype=float),
+                open=np.asarray(open_vals, dtype=float),
+            )
+
     collision = load_self_collision_model(
-        urdf, {side: arm.qpos for side, arm in arms.items()}, joint_names, srdf=srdf,
+        urdf,
+        {side: arm.qpos for side, arm in arms.items()},
+        joint_names,
+        srdf=srdf,
+        extra_joint_qpos=extra_joint_qpos,
+        required_links=tip_links.values(),
     )
-    return PosePathIK(np.zeros(offset), arms, guards, collision=collision)
+    return PosePathIK(np.zeros(offset), arms, guards, collision=collision, finger_joints=finger_joints)

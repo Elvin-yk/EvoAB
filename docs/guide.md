@@ -322,7 +322,7 @@ The path is relative to the TOML file unless absolute.
 ```toml
 [kinematics]
 urdf = "r1-installed.urdf"
-srdf = "r1-installed.srdf" # optional <disable_collisions> exclusions
+# srdf = "r1-installed.srdf"  # optional; enable only when a readable SRDF file is present
 base_link = "sdk_reference_link"
 tip_links = { left = "left_sdk_tip", right = "right_sdk_tip" }
 
@@ -337,9 +337,10 @@ Use the URDF link aligned with `frame_id` and the two links at the origins
 reported by the SDK's end-effector pose topics. Each chain from that base
 must contain the six SDK arm joints in feedback order, named
 `left_arm_joint1` through `left_arm_joint6` and their right-arm counterparts,
-with calibrated joint limits and `<collision>` geometry on all arm links and
-the torso. Model shared mounts as fixed at their measured deployment pose.
-Missing or unreadable collision geometry or meshes reject probes and launches
+with calibrated joint limits and `<collision>` geometry on all arm links, the
+configured tip links, and the torso link mounting the arms. Model shared mounts
+as fixed at their measured deployment pose. Missing or unreadable collision
+geometry, meshes, or configured SRDF files reject probes and launches
 immediately rather than skipping self-collision checks. The hardware probe
 checks that forward kinematics agrees with measured SDK poses to within 5 mm
 and 0.05 rad. The service repeats that comparison before each check and rejects
@@ -360,12 +361,18 @@ seed on every joint. The solver checks the smallest-to-largest singular-value
 ratio of its Jacobian at the start and solution, with angular rows scaled by
 0.2 m/rad. A ratio below `min_jacobian_ratio`, or a change of determinant
 sign between the two configurations, rejects the transition. Each moving joint
-segment is interpolated every `collision_step_rad` and checked against the
-URDF `<collision>` geometry across both arms (including held arms) and the
-torso, honoring kinematic adjacency and optional SRDF `disable_collisions`
-exclusions. A collision returns `reason="self_collision"` with `colliding_links`
-and `segment_fraction`. A stationary hold can retain its pose without triggering
-singularity or moving-segment collision checks.
+segment (including holds clamped to joint limits or prismatic gripper finger
+motion) is checked by discrete linear joint interpolation at
+`collision_step_rad` spacing (`>= 0.005 rad`, always checking at least the
+midpoint in addition to both endpoints, within a 256-sample budget per segment)
+against the URDF `<collision>` geometry across both arms (including held arms
+at their measured gripper opening) and the torso, honoring kinematic adjacency
+and optional SRDF `<robot>` `disable_collisions` exclusions. Contacts narrower
+than one sample interval can be guarded by tightening `collision_step_rad` and
+`collision_margin_m`. A collision returns `reason="self_collision"` with
+`colliding_links` and `segment_fraction`. A truly stationary hold whose joints
+and fingers do not change can retain its pose without triggering singularity or
+moving-segment collision checks.
 
 With calibrated kinematics, hardware `move` also checks each individual step
 from fresh measured joints before publishing either arm or gripper target.
