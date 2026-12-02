@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add run archiving and permanent deletion across Studio, the Workbench API, and
+  CLI (`POST /api/runs/archive`, `GET /api/runs/disk-usage`, `DELETE /api/runs`,
+  `evoab runs archive|unarchive|delete --yes`, and `evoab runs list --archived|--all`):
+  archiving hides finished runs from the active sidebar via `.studio/archived.json`
+  with one-click undo while preserving files and usage totals; permanent deletion
+  shows exact disk space to be freed behind a confirmation dialog, blocks active
+  runs, enforces loopback operator authorization and symlink containment, and
+  removes the run directory, launcher records and cached preview videos.
 - Add independent VLM visual verification for custom-instruction and robot runs
   through the shared verifier (`evoab/servers/verifier/`): `Episode.finalize`
   forwards overridden benchmark instructions so fixed native detectors do not

@@ -90,8 +90,14 @@ Studio's stop action interrupts the local run process. Use the robot's hardware
 controls to stop physical motion and confirm it has stopped.
 Studio and `evoab runs list` read runs throughout the configured runs root,
 including sessions inside experiment folders. Filter the sidebar run list by
-instruction, task, run ID, or relative directory. The CLI accepts that directory
-as a run reference even when several experiments use the same run folder name.
+instruction, task, run ID, or relative directory, switch between active and
+archived runs (`活跃 / 已归档`), archive or restore finished runs with one click
+(metadata recorded under `.studio/archived.json` without moving files or
+dropping usage history), or permanently delete finished runs after reviewing
+their disk footprint to remove the run directory, launcher logs and cached
+preview videos (`evoab runs archive|unarchive|delete --yes`). The CLI accepts
+that directory as a run reference even when several experiments use the same
+run folder name.
 Selecting a run opens the center scene stage (user task instruction banner,
 synchronized multi-camera live/replay viewport with physical end-effector
 telemetry, and outcome card, plus **同场景重跑** to relaunch in the same scene)

@@ -211,9 +211,11 @@
       sceneLabel ? el("span", { class: "ch-badge", text: sceneLabel }) : null,
       methodBadge ? el("span", { class: "ch-badge", text: methodBadge }) : null,
       run.custom_instruction ? el("span", { class: "ch-badge custom", text: "自定义指令" }) : null,
+      run.archived ? el("span", { class: "ch-badge archived", text: "已归档" }) : null,
     );
 
     const canRerun = Boolean(run.integration && run.task && !run.robot);
+    const live = isLive(run);
     put(headRight,
       canRerun ? el("button", {
         class: "chip-btn",
@@ -224,6 +226,20 @@
           App.prefillFromRun(run);
         },
       }, ico("repeat"), el("span", { text: "同场景重跑" })) : null,
+      !live ? el("button", {
+        class: "icon-btn",
+        type: "button",
+        title: run.archived ? "取消归档（恢复到活跃列表）" : "归档该运行（保留磁盘文件）",
+        "aria-label": run.archived ? "取消归档" : "归档",
+        onclick: () => App.archiveRun(run, !run.archived),
+      }, ico(run.archived ? "unarchive" : "archive")) : null,
+      !live ? el("button", {
+        class: "icon-btn danger",
+        type: "button",
+        title: "彻底删除该运行（释放磁盘空间）",
+        "aria-label": "彻底删除",
+        onclick: () => App.openDeleteRunModal(run),
+      }, ico("trash")) : null,
       el("button", {
         class: `chip-btn${Stage.inspectorOpen ? " active" : ""}`,
         type: "button",
