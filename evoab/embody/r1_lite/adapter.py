@@ -32,9 +32,11 @@ from evoab.envs.protocol.contracts import (
 )
 from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
 
+from evoab.embody.pose_control import (
+    CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, rejected_ik_step, within_pose_step,
+)
 from .interface import (
-    ARMS, CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, rejected_ik_step, robot_description, select_cameras,
-    validate_path_start, validate_pose_commands, within_pose_step,
+    ARMS, robot_description, select_cameras, validate_path_start, validate_pose_commands,
 )
 from .kinematics import KinematicsConfig, load_hardware_kinematics
 

@@ -20,10 +20,12 @@ from evoab.envs.protocol.contracts import ArmDescription, CameraDescription, Env
 from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
 from evoab.embody.r1_lite import MUJOCO
 from evoab.embody.r1_lite.interface import (
-    ARMS, CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, RGB_CAMERAS, arm_joints, rejected_ik_step, robot_description,
-    same_pose, select_cameras, validate_path_start, validate_pose_commands, within_pose_step,
+    ARMS, RGB_CAMERAS, arm_joints, robot_description, select_cameras, validate_path_start, validate_pose_commands,
 )
-from evoab.embody.r1_lite.kinematics import IKGuards, KinematicArm, KinematicsConfig, PosePathIK
+from evoab.embody.kinematics import IKGuards, PosePathIK
+from evoab.embody.pose_control import CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, rejected_ik_step, same_pose, within_pose_step
+from evoab.embody.r1_lite.kinematics import KinematicsConfig
+from evoab.envs.mujoco_kinematics import arm_chain
 from evoab.envs.simulation import serve_episode, server_parser, source_root
 
 GALAXEA_REVISION = "abe7f5161eeaa150e6eaffdf443af5df7f23f356"
@@ -132,13 +134,6 @@ class Arm:
                    model.jnt_qposadr[fingers],
                    np.array([model.actuator(name).id for name in finger_joints(side)]))
 
-    def chain_at_reference(self, model: mujoco.MjModel, data: mujoco.MjData) -> KinematicArm:
-        joints = model.dof_jntid[self.dofs]
-        quaternion = np.empty(4)
-        mujoco.mju_mat2Quat(quaternion, data.site_xmat[self.site])
-        return KinematicArm.from_reference(self.qpos, self.limits, data.xanchor[joints],
-                                           data.xaxis[joints], data.site_xpos[self.site], quaternion)
-
 
 class R1Lite:
     tabletop = True
@@ -152,7 +147,8 @@ class R1Lite:
         self.arms = {side: Arm.from_model(self.model, side) for side in ARMS}
         mujoco.mj_kinematics(self.model, self.data)
         self.ik = PosePathIK(self.model.qpos0, {
-            side: arm.chain_at_reference(self.model, self.data) for side, arm in self.arms.items()
+            side: arm_chain(self.model, self.data, site=arm.site, dofs=arm.dofs, qpos=arm.qpos, limits=arm.limits)
+            for side, arm in self.arms.items()
         }, guards)
         self.episode_id = episode_id
         self.seed = seed

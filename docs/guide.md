@@ -201,31 +201,31 @@ MUJOCO_GL=egl python -m evoab.embody.openarm.mujoco_sim \
   --output-dir runs/openarm-stack-001-env --port 18792
 ```
 
-From another terminal on that host, inspect the prepared service and run your
-configured model.
+From another terminal on that host, inspect the prepared service and run the
+same built-in vision-and-tools agent used for R1 Lite. Set `MODEL` to your
+configured vision model preset (for example, `mac-astra` for an Astra relay).
 In Studio, add the service URL to `EVOAB_STUDIO_ROBOT_URLS` and select
 `openarm / mujoco` under **连接机器人**.
 
 ```bash
 evoab robots probe --robot openarm --backend mujoco --env-url http://127.0.0.1:18792
 evoab run --robot openarm --backend mujoco --env-url http://127.0.0.1:18792 \
-  --recipe tools --model MY_PRESET
+  --recipe tools --model "$MODEL" --set roles.main.initial_observation=true
 ```
 
 With `stack_blocks`, the pedestal is fixed and the two 46 mm cubes rest on a
 0.38 m table. The seed varies their initial positions. The OpenArm and R1 Lite
 tasks share the same evaluator: the red cube must touch only the blue cube,
 both cubes must be upright and nearly still, and the blue cube must rest at
-table height. Success requires 10 consecutive stable control steps. OpenArm
+table height. Both simulations require 10 consecutive stable control steps at
+10 Hz (one simulated second). OpenArm
 defaults to 1200 steps for stacking and 160 for the wrist reach tasks.
 
-The deterministic stacking example uses the calibrated head RGB image to locate
-both cubes and calls the regular wrist and gripper tools. Run it against a fresh
-`stack_blocks` episode on the simulation host:
-
-```bash
-python examples/sdk/openarm_stack.py --env-url http://127.0.0.1:18792
-```
+The first agent turn receives the head and both wrist images. The model uses
+the shared observation and motion tools to select targets, operate the gripper
+and inspect the result. The native environment supplies camera measurements,
+executes commands and scores the released stack independently. Both robots
+use the same pose-step limits, motion profiles and guarded serial-arm IK.
 
 The `reach_left` and `reach_right` tasks ask the selected wrist to rise 4 cm along world +Z while
 keeping its orientation. At finish the native evaluator checks the measured

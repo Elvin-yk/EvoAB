@@ -4,7 +4,10 @@
 
 - OpenArm MuJoCo now accepts `--task stack_blocks` on the fixed pedestal. The
   seeded tabletop task uses the same contact, release and stability criteria as
-  R1 Lite. Run `examples/sdk/openarm_stack.py` against a fresh stacking episode.
+  R1 Lite at 10 Hz. Use `evoab run --robot openarm --backend mujoco` with
+  the configured vision model, `--recipe tools --set roles.main.initial_observation=true`
+  and the prepared episode URL. This replaces the scripted stacking example.
+  OpenArm uses the same native pose-step bounds and guarded serial-arm IK as R1 Lite.
 
 - Run OpenArm 2.0 with `--robot openarm --backend mujoco` and a prepared
   episode URL. The official fixed-pedestal robot supports wrist pose control, measured

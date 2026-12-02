@@ -11,9 +11,14 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from evoab.embody.kinematics import PosePathIK
 from evoab.embody.openarm import MUJOCO
 from evoab.embody.openarm.stack import TABLE_HEIGHT, build_stack_model
+from evoab.embody.pose_control import (
+    CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, bounded_motion_profiles, rejected_ik_step, same_pose, within_pose_step,
+)
 from evoab.envs import mujoco_stack
+from evoab.envs.mujoco_kinematics import arm_chain
 from evoab.envs.protocol.contracts import (
     ActionCommand, ArmCommand, ArmControlCapabilities, ArmDescription, ArmState, CameraDescription,
     EnvironmentDescription, EnvironmentState, HoldTarget, JointCommand, NativeCommand, Pose, PoseCommand, PosePathCheckRequest,
@@ -21,7 +26,7 @@ from evoab.envs.protocol.contracts import (
 )
 from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation, image_recording_stride
 from evoab.envs.simulation import serve_episode, server_parser, source_root
-from evoab.tools.gripper.pose import quaternion_distance, quaternion_multiply
+from evoab.tools.gripper.pose import quaternion_distance
 
 REVISION = "d06b67e74840637e1024dbeaf84336eba79aa547"
 SCENE = "v2/pedestal/pedestal.xml"
@@ -29,7 +34,7 @@ SIDES = ("left", "right")
 REACH_SIDES = {"reach_left": "left", "reach_right": "right"}
 TASKS = (*REACH_SIDES, mujoco_stack.TASK)
 CAMERAS = {"scene": "camera_head_left", "left_wrist": "camera_wrist_left", "right_wrist": "camera_wrist_right"}
-CONTROL_HZ = 20
+REACH_CONTROL_HZ = 20
 LIFT_M = 0.04
 POSITION_TOLERANCE_M = 0.005
 ORIENTATION_TOLERANCE_RAD = 0.05
@@ -54,7 +59,7 @@ class Arm:
         drives = np.array([model.actuator(f"{side}_joint{i}_ctrl").id for i in range(1, 8)])
         bounds = model.jnt_range[joints]
         motor = model.actuator_ctrlrange[drives]
-        limits = np.stack((np.maximum(bounds[:, 0], motor[:, 0]), np.minimum(bounds[:, 1], motor[:, 1])))
+        limits = np.column_stack((np.maximum(bounds[:, 0], motor[:, 0]), np.minimum(bounds[:, 1], motor[:, 1])))
         fingers = [model.joint(f"openarm_{side}_finger_joint{i}").id for i in (1, 2)]
         finger_range = model.jnt_range[fingers[0]]
         return cls(names, model.site(f"{side}_ee_control_point").id, model.jnt_qposadr[joints],
@@ -66,40 +71,23 @@ class Arm:
         mujoco.mju_mat2Quat(quat, data.site_xmat[self.site])
         return Pose(position=data.site_xpos[self.site], quaternion=quat)
 
-    def solve(self, model: mujoco.MjModel, scratch: mujoco.MjData, target: Pose) -> np.ndarray | None:
-        """Solve on scratch state using the world-frame site Jacobian and a measured joint seed."""
-        scratch.qpos[self.qpos] = np.clip(scratch.qpos[self.qpos], *self.limits)
-        jac_pos, jac_rot = np.empty((3, model.nv)), np.empty((3, model.nv))
-        rot_error, quat = np.empty(3), np.empty(4)
-        for _ in range(64):
-            mujoco.mj_kinematics(model, scratch)
-            mujoco.mj_comPos(model, scratch)
-            pos_error = target.position - scratch.site_xpos[self.site]
-            mujoco.mju_mat2Quat(quat, scratch.site_xmat[self.site])
-            relative = quaternion_multiply(target.quaternion, quat * [1, -1, -1, -1])
-            mujoco.mju_quat2Vel(rot_error, relative, 1.0)
-            if np.linalg.norm(pos_error) < 0.0003 and np.linalg.norm(rot_error) < 0.003:
-                return scratch.qpos[self.qpos].copy()
-            mujoco.mj_jacSite(model, scratch, jac_pos, jac_rot, self.site)
-            jac = np.vstack((jac_pos[:, self.dofs], 0.2 * jac_rot[:, self.dofs]))
-            error = np.r_[pos_error, 0.2 * rot_error]
-            delta = jac.T @ np.linalg.solve(jac @ jac.T + 0.0001 * np.eye(6), error)
-            joints = scratch.qpos[self.qpos]
-            scratch.qpos[self.qpos] = np.clip(joints + np.clip(delta, -0.12, 0.12), *self.limits)
-        return None
-
 
 class OpenArm:
     def __init__(self, root: Path, task: str, run_id: str, seed: int, max_steps: int) -> None:
         self.model = (build_stack_model(root / SCENE, seed) if task == mujoco_stack.TASK
                       else mujoco.MjModel.from_xml_path(str(root / SCENE)))
         self.data = mujoco.MjData(self.model)
-        self.scratch = mujoco.MjData(self.model)
+        self.arms = {side: Arm.from_model(self.model, side) for side in SIDES}
+        mujoco.mj_kinematics(self.model, self.data)
+        self.ik = PosePathIK(self.model.qpos0, {
+            side: arm_chain(self.model, self.data, site=arm.site, dofs=arm.dofs, qpos=arm.qpos, limits=arm.limits)
+            for side, arm in self.arms.items()
+        })
         mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
         mujoco.mj_forward(self.model, self.data)
-        self.arms = {side: Arm.from_model(self.model, side) for side in SIDES}
         self.arm_dofs = np.concatenate([arm.dofs for arm in self.arms.values()])
-        self.substeps = round(1 / (CONTROL_HZ * self.model.opt.timestep))
+        control_hz = 1 / CONTROL_PERIOD_S if task == mujoco_stack.TASK else REACH_CONTROL_HZ
+        self.substeps = round(1 / (control_hz * self.model.opt.timestep))
         self.task, self.run_id, self.seed = task, run_id, seed
         self.stack_steps = 0
         if task == mujoco_stack.TASK:
@@ -116,20 +104,18 @@ class OpenArm:
         self.renderers: dict[int, mujoco.Renderer] = {}
         self.model.vis.global_.offwidth, self.model.vis.global_.offheight = 960, 600
         self.description = EnvironmentDescription(
-            arms=[ArmDescription(name=side, control_frame="world", rotation_radius_m=0.12,
+            arms=[ArmDescription(name=side, control_frame="world", rotation_radius_m=MAX_STEP_M / MAX_STEP_RAD,
                                  grasp_site_description=(f"OpenArm wrist site {side}_ee_control_point. The pinch surface "
                                                          "is approximately 0.15 m along its local -Z axis."),
                                  joint_names=arm.names, control=ArmControlCapabilities(commands=["pose"]))
                   for side, arm in self.arms.items()],
             cameras=[CameraDescription(name=name, role="scene" if name == "scene" else "wrist",
                                        has_depth=False, has_calibration=True) for name in CAMERAS],
-            control_frequency_hz=CONTROL_HZ, max_episode_steps=max_steps,
+            control_frequency_hz=control_hz, max_episode_steps=max_steps,
             metadata={"robot": MUJOCO.robot, "backend": MUJOCO.backend, "physical_hardware": False,
-                      "observation_source": "mujoco", "native_scene": SCENE, "image_recording_stride": image_recording_stride(CONTROL_HZ),
+                      "observation_source": "mujoco", "native_scene": SCENE, "image_recording_stride": image_recording_stride(control_hz),
                       "normalized_opening_tolerance": 0.05, "finish_statuses": ["success", "failure", "give_up"],
-                      "motion_profiles": {
-                          "precision": {"max_step_m": 0.01, "position_tolerance_m": 0.003, "orientation_tolerance_rad": 0.035},
-                      }},
+                      "motion_profiles": bounded_motion_profiles(MAX_STEP_M)},
         )
         if task == mujoco_stack.TASK:
             self.description.metadata.update(table_height_m=TABLE_HEIGHT, block_size_m=2 * mujoco_stack.HALF_BLOCK)
@@ -171,30 +157,28 @@ class OpenArm:
                     or math.dist(expected.control_pose.position, current.control_pose.position) > 1e-8
                     or quaternion_distance(expected.control_pose.quaternion, current.control_pose.quaternion) > 1e-6):
                 raise RequestRejected(f"The {side} arm differs from the measured start")
-        self.scratch.qpos[:] = self.data.qpos
-        for index, waypoint in enumerate(request.waypoints):
-            if waypoint.keys() != self.arms.keys():
-                raise RequestRejected("Each waypoint must include both OpenArm arms")
-            for side, arm in self.arms.items():
-                if arm.solve(self.model, self.scratch, waypoint[side]) is None:
-                    return PosePathFailure(arm=side, waypoint_index=index, reason="ik_no_solution")
-        return None
+        seed = self.ik.seed_from_joints({side: arm.joints for side, arm in measured.arms.items()})
+        return self.ik.check_path(request.waypoints, seed, {side: arm.control_pose for side, arm in measured.arms.items()})
 
     def step_pose(self, command: PoseCommand) -> StepReceipt:
         if self.ended:
             raise RequestRejected("The OpenArm episode has ended")
         self.validate_commands([command], "pose")
-        self.scratch.qpos[:] = self.data.qpos
+        state = self.read_state()
+        seed = self.ik.seed_from_joints({side: arm.joints for side, arm in state.arms.items()})
         control = self.data.ctrl.copy()
         for side, target in command.arms.items():
             arm = self.arms[side]
-            if isinstance(target, HoldTarget):
-                joints = self.data.qpos[arm.qpos]
-            else:
-                joints = arm.solve(self.model, self.scratch, target.pose)
-                if joints is None:
-                    return StepReceipt(accepted=False, state=self.read_state(), execution_outcome="none",
-                                       diagnostics={"reason": "ik_no_solution", "arm": side})
+            pose = None
+            if isinstance(target, ArmCommand):
+                measured = state.arms[side].control_pose
+                if not within_pose_step(measured, target.pose, MAX_STEP_M, MAX_STEP_RAD):
+                    raise RequestRejected(f"{side} requested pose exceeds the control limits")
+                if not same_pose(target.pose, measured):
+                    pose = target.pose
+            joints = self.ik.solve(side, pose, seed=seed)
+            if isinstance(joints, PosePathFailure):
+                return rejected_ik_step(joints, state)
             control[arm.drives] = joints
             if target.gripper is not None:
                 control[arm.gripper_drive] = target.gripper * arm.open_angle
@@ -207,7 +191,7 @@ class OpenArm:
         if self.task == mujoco_stack.TASK:
             stacked = mujoco_stack.is_released_stack(self.model, self.data, TABLE_HEIGHT)
             self.stack_steps = self.stack_steps + 1 if stacked else 0
-        return StepReceipt(accepted=True, state=self.read_state())
+        return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
 
     step_pose_with_hold = step_pose
 
