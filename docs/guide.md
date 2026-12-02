@@ -70,7 +70,14 @@ turns amber when that build has local changes or was updated while the page was
 open. Under **新运行**, choose a deployed benchmark, scene, method (`tools`,
 `code`, `action`) and model preset with reasoning effort from the capsule
 pickers, then enter any task instruction (or click **填入默认指令** to load the
-scene's native reference task). Starting the run launches its Docker container
+scene's native reference task). Opening the scene picker shows a two-column
+visual browser with cached initial-frame thumbnails, tabletop object summaries,
+suite filters and a live hover preview pane (plus one-click batch thumbnail
+generation for uncached suites). Selecting a scene displays its initial camera
+views (`scene` / `wrist` toggle, mini PiP and lightbox zoom) and clickable
+scene-object chips directly above the instruction composer, automatically
+rendering and caching step-0 previews inside the benchmark's container when not
+yet cached (`<runtime_root>/scene_previews/`). Starting the run launches its Docker container
 on the Studio host; custom instructions override the scene's default task via
 `--instruction` and automatically attach the shared VLM verifier
 (`--verifier-model` using the selected model preset unless `EVOAB_VERIFIER_URL`

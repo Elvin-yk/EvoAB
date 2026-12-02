@@ -189,6 +189,8 @@ def _parse_runtime(record: Path) -> PreparedRuntime | None:
             "embodiment": _embodiment(spec),
             "max_steps": spec.get("max_steps"),
         }
+        if isinstance(spec.get("scene_objects"), list):
+            tasks[task_id]["scene_objects"] = spec["scene_objects"]
         if selector:
             runtime_profile, task_name = launch_target(integration, profile, task_id)
             tasks[task_id].update(runtime_profile=runtime_profile, native_task=task_name)
@@ -342,7 +344,8 @@ def demo_file(runtime: PreparedRuntime, task: str) -> Path | None:
 
 
 def runtime_for_launch(integration: str, profile: str) -> PreparedRuntime | None:
-    return preferred_runtimes().get((integration, profile))
+    prepared = preferred_runtimes()
+    return _shown_runtime(integration, profile, prepared)
 
 
 def _shown_runtime(integration: str, profile: str, prepared: dict) -> PreparedRuntime | None:
@@ -422,11 +425,17 @@ def uninstall(runs_root: Path, integration: str, profile: str = "default", *, ti
 def tasks_for(integration: str, profile: str) -> list[dict[str, Any]]:
     runtime = runtime_for_launch(integration, profile)
     if runtime is not None:
+        from evoab.apps.workbench.scene_previews import read_preview_info
+
         rows = []
         for task, entry in runtime.tasks.items():
+            row = dict(entry)
             if demo_file(runtime, task):
-                entry = {**entry, "demo_url": f"/api/benchmarks/{integration}/{profile}/demos/{task}"}
-            rows.append(entry)
+                row["demo_url"] = f"/api/benchmarks/{integration}/{profile}/demos/{task}"
+            preview_info = read_preview_info(runtime, task)
+            if preview_info:
+                row.update(preview_info)
+            rows.append(row)
         return sorted(rows, key=lambda t: (t["suite"], t["task"]))
     return []
 

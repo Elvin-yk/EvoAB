@@ -204,6 +204,56 @@ class Workbench:
                     return path
         raise NotFound("expert preview is not installed")
 
+    def scene_preview_file(self, integration: str, profile: str, task: str, camera: str = "scene") -> Path:
+        from evoab.apps.workbench.scene_previews import VALID_CAMERAS, preview_image_path
+
+        if camera not in VALID_CAMERAS:
+            raise Invalid(f"unsupported preview camera {camera!r}")
+        runtime = benchmarks.runtime_for_launch(integration, profile)
+        if runtime is None:
+            raise NotFound(f"{integration}/{profile} is not deployed")
+        path = preview_image_path(runtime, task, camera)
+        if path is None:
+            raise NotFound("scene preview image is not cached yet")
+        return path
+
+    def scene_preview_status(self, integration: str, profile: str) -> dict[str, Any]:
+        from evoab.apps.workbench.scene_previews import manager
+
+        runtime = benchmarks.runtime_for_launch(integration, profile)
+        if runtime is None:
+            raise NotFound(f"{integration}/{profile} is not deployed")
+        return manager().status(runtime)
+
+    def ensure_scene_previews(
+        self,
+        integration: str,
+        profile: str,
+        tasks: list[str] | None = None,
+        *,
+        suite: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        from evoab.apps.workbench.scene_previews import manager
+
+        runtime = benchmarks.runtime_for_launch(integration, profile)
+        if runtime is None:
+            raise NotFound(f"{integration}/{profile} is not deployed")
+        if tasks is not None:
+            if not isinstance(tasks, list) or not all(isinstance(t, str) for t in tasks):
+                raise Invalid("tasks must be a list of task ID strings")
+            unknown = [t for t in tasks if t not in runtime.tasks]
+            if unknown:
+                raise Invalid(f"unknown task for {integration}/{profile}: {unknown[0]}")
+            selected = list(tasks)
+        elif suite:
+            selected = [tid for tid, entry in runtime.tasks.items() if entry.get("suite") == suite]
+            if not selected:
+                raise Invalid(f"unknown suite {suite!r} for {integration}/{profile}")
+        else:
+            selected = sorted(runtime.tasks)
+        return manager().ensure(runtime, selected, force=bool(force))
+
     def prepare(self, integration: str, profile: str = "default",
                 accept_license: str | None = None, image_archive: str | None = None) -> dict[str, Any]:
         """Prepare a runtime: pull or build the benchmark's Docker image."""

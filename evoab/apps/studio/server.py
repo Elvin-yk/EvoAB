@@ -148,6 +148,38 @@ def create_app(runs_root: Path) -> FastAPI:
     def benchmark_demo(integration: str, profile: str, task: str) -> FileResponse:
         return FileResponse(bench.demo(integration, profile, task), media_type="video/mp4")
 
+    @app.get("/api/benchmarks/{integration}/{profile}/previews/status")
+    def benchmark_preview_status(integration: str, profile: str) -> dict[str, Any]:
+        return bench.scene_preview_status(integration, profile)
+
+    @app.post("/api/benchmarks/{integration}/{profile}/previews/ensure")
+    def benchmark_preview_ensure(
+        integration: str,
+        profile: str,
+        request: Request,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        authorize_operator(request)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="request body must be a JSON object")
+        tasks = payload.get("tasks")
+        suite = payload.get("suite")
+        if suite is not None and not isinstance(suite, str):
+            raise HTTPException(status_code=422, detail="suite must be a string")
+        force = payload.get("force", False)
+        if not isinstance(force, bool):
+            raise HTTPException(status_code=422, detail="force must be a boolean")
+        return bench.ensure_scene_previews(integration, profile, tasks=tasks, suite=suite, force=force)
+
+    @app.get("/api/benchmarks/{integration}/{profile}/previews/{task:path}")
+    def benchmark_preview_image(integration: str, profile: str, task: str, camera: str = "scene") -> FileResponse:
+        path = bench.scene_preview_file(integration, profile, task, camera=camera)
+        return FileResponse(
+            path,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.get("/api/system/check")
     def system_check() -> dict[str, Any]:
         return bench.system_check()

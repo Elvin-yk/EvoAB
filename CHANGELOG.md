@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Add visual scene selection and inline initial-scene preview on Studio's New Run
+  screen (`evoab/apps/workbench/scene_previews.py`, `evoab/envs/libero/preview.py`,
+  `evoab/envs/calvin/preview.py`, and
+  `GET|POST /api/benchmarks/{integration}/{profile}/previews/...`): opening the
+  scene picker presents a two-column visual browser with thumbnails, suite
+  filters, object-aware search, batch thumbnail generation and live hover
+  preview; selecting a scene renders an inline stage card above the prompt
+  composer with real step-0 `scene`/`wrist` camera views, lightbox zoom, and
+  clickable BDDL/scene object chips that insert directly into the prompt.
+  Previews are rendered inside the benchmark's prepared Docker container on
+  demand and cached under `<runtime_root>/scene_previews/` with symlink
+  containment and loopback operator authorization.
 - Add run archiving and permanent deletion across Studio, the Workbench API, and
   CLI (`POST /api/runs/archive`, `GET /api/runs/disk-usage`, `DELETE /api/runs`,
   `evoab runs archive|unarchive|delete --yes`, and `evoab runs list --archived|--all`):
