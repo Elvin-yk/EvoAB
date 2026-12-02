@@ -700,8 +700,47 @@ class StudioWorkbenchTests(unittest.TestCase):
             }), encoding="utf-8")
             (studio_dir / f"{live_lid}.log").write_text("starting...\n", encoding="utf-8")
 
+            # 4) Create a movie-only parent run containing a nested child run to verify parent deletion is refused.
+            bundle = root / "bundle_parent"
+            (bundle / "videos").mkdir(parents=True)
+            (bundle / "videos" / "clip.mp4").write_bytes(b"fake-video")
+            nested_child = bundle / "child_run"
+            nested_child.mkdir(parents=True)
+            (nested_child / "result.json").write_text(json.dumps({
+                "integration": "calvin",
+                "task_id": "open_drawer",
+                "task_success": True,
+            }), encoding="utf-8")
+
+            # 5) Create colliding `foo` (key="run/foo") and `run/foo` (directory="run/foo") to verify exact key priority.
+            flat_foo = root / "foo"
+            flat_foo.mkdir()
+            (flat_foo / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/t1",
+                "task_success": True,
+            }), encoding="utf-8")
+            nested_foo = root / "run" / "foo"
+            nested_foo.mkdir(parents=True)
+            (nested_foo / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/t2",
+                "task_success": True,
+            }), encoding="utf-8")
+
             app = create_app(root)
-            with TestClient(app, base_url="http://127.0.0.1:8770", client=("127.0.0.1", 50000)) as client:
+
+            # Starlette < 0.44 does not accept TestClient(client=...); set loopback client in ASGI scope.
+            class _LoopbackASGI:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope.get("type") in ("http", "websocket"):
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await self._inner(scope, receive, send)
+
+            with TestClient(_LoopbackASGI(app), base_url="http://127.0.0.1:8770") as client:
                 with patch.object(runs.jobs, "is_running", side_effect=lambda rec: rec.get("launch_id") == live_lid):
                     # Archive r1 via HTTP API.
                     key1 = f"run/{r1.name}"
@@ -757,11 +796,26 @@ class StudioWorkbenchTests(unittest.TestCase):
                         403,
                     )
 
-                    # Disk usage reports accurate bytes before deletion.
+                    # Disk usage reports accurate bytes matching actual deletion (including cached preview video).
                     usage = client.get(f"/api/runs/disk-usage?key={key1}")
                     self.assertEqual(usage.status_code, 200, usage.text)
-                    self.assertGreater(usage.json()["bytes"], 0)
+                    expected_bytes = usage.json()["bytes"]
+                    self.assertGreater(expected_bytes, 0)
                     self.assertFalse(usage.json()["running"])
+
+                    # Canonical key `run/foo` resolves unambiguously to flat `foo` despite sibling `run/foo` directory.
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": "run/foo", "archived": True}).status_code,
+                        200,
+                    )
+                    self.assertTrue(bench.find_run("run/foo")["archived"])
+                    self.assertFalse(bench.find_run(next(
+                        r["key"] for r in bench.runs() if r.get("directory") == "run/foo"
+                    ))["archived"])
+
+                    # Deleting a directory containing nested runs is refused (HTTP 409) without removing child runs.
+                    self.assertEqual(client.delete("/api/runs?key=run/bundle_parent").status_code, 409)
+                    self.assertTrue(nested_child.is_dir())
 
                     # CLI delete refuses without --yes.
                     with self.assertRaisesRegex(ValueError, "--yes"):
@@ -771,7 +825,7 @@ class StudioWorkbenchTests(unittest.TestCase):
                     # Permanent delete removes run dir, launch json/log, cached mp4, and archive entry.
                     deleted = client.delete(f"/api/runs?key={key1}")
                     self.assertEqual(deleted.status_code, 200, deleted.text)
-                    self.assertGreater(deleted.json()["freed_bytes"], 0)
+                    self.assertEqual(deleted.json()["freed_bytes"], expected_bytes)
                     self.assertFalse(r1.exists())
                     self.assertFalse((studio_dir / f"{lid}.json").exists())
                     self.assertFalse((studio_dir / f"{lid}.log").exists())

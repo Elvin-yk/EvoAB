@@ -395,11 +395,17 @@ class Workbench:
         return usage_totals(self.runs() if runs is None else runs)
 
     def find_run(self, ref: str) -> dict[str, Any]:
-        """A run by key, directory name, short ID or launch ID (also as ``#short``)."""
+        """A run by canonical key first, else directory name, short ID or launch ID (also ``#short``)."""
         ref = ref.lstrip("#")
+        all_runs = self.runs()
+        exact = [r for r in all_runs if r.get("key") == ref]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            raise Invalid(f"run reference {ref!r} is ambiguous")
         matches = [
-            r for r in self.runs()
-            if ref in (r.get("key"), r.get("id"), r.get("directory"), r.get("short_id"), r.get("launch_id"))
+            r for r in all_runs
+            if ref in (r.get("id"), r.get("directory"), r.get("short_id"), r.get("launch_id"))
         ]
         if not matches:
             raise NotFound(f"unknown run {ref!r}")
@@ -471,15 +477,55 @@ class Workbench:
             "archived_at": stamp,
         }
 
+    def _cached_video_paths(self, target_dir: Path | None) -> list[Path]:
+        """Deduplicated generated preview videos in ``.studio/video-cache`` belonging to ``target_dir``."""
+        if target_dir is None or not target_dir.is_dir():
+            return []
+        root_resolved = self.runs_root.resolve()
+        cache_dir = (root_resolved / STUDIO_DIR / "video-cache").resolve()
+        if not cache_dir.is_dir():
+            return []
+        found: list[Path] = []
+        seen: set[Path] = set()
+        try:
+            tracks = recordings.sources(target_dir, runs_root=root_resolved)
+            for source in tracks.values():
+                if not isinstance(source, Path):
+                    candidate = recordings.video_path(source, cache_dir).resolve()
+                    if candidate.is_relative_to(cache_dir) and candidate.is_file() and candidate not in seen:
+                        seen.add(candidate)
+                        found.append(candidate)
+        except Exception:  # noqa: BLE001 - best-effort cache discovery must not block sizing or deletion
+            pass
+        return found
+
+    def _has_nested_runs(self, target_dir: Path) -> bool:
+        """True when another discovered run lives strictly inside ``target_dir``."""
+        for path in run_directories(self.runs_root).values():
+            try:
+                other = path.resolve()
+            except OSError:
+                continue
+            if other != target_dir and other.is_relative_to(target_dir):
+                return True
+        return False
+
     def run_disk_usage(self, ref: str) -> dict[str, Any]:
-        """Calculate total bytes occupied by a run's artifacts and launcher logs."""
+        """Calculate total bytes occupied by a run's artifacts, preview cache and launcher logs."""
         run = self.find_run(ref)
         raw, target_dir = self._target_dir_for(run)
         launch_ids, any_alive = self._run_launch_ids(run, target_dir)
         total = tree_size_bytes(target_dir) if target_dir is not None else (tree_size_bytes(raw) if raw is not None else 0)
+        seen_files: set[Path] = set()
+        for video in self._cached_video_paths(target_dir):
+            if video not in seen_files:
+                seen_files.add(video)
+                total += tree_size_bytes(video)
         for lid in launch_ids:
             for artifact in launch_artifact_paths(self.runs_root, lid):
-                total += tree_size_bytes(artifact)
+                if artifact not in seen_files:
+                    seen_files.add(artifact)
+                    total += tree_size_bytes(artifact)
         return {
             "key": run["key"],
             "short_id": run["short_id"],
@@ -498,29 +544,23 @@ class Workbench:
         launch_ids, any_alive = self._run_launch_ids(run, target_dir)
         if run.get("status") in ("running", "starting") or any_alive:
             raise Conflict("Cannot delete a running run; stop it first.")
+        if target_dir is not None and target_dir.is_dir() and self._has_nested_runs(target_dir):
+            raise Conflict("Cannot delete a directory containing nested runs; delete nested runs first.")
 
-        root_resolved = self.runs_root.resolve()
         freed_bytes = 0
-        cached_videos: list[Path] = []
-        cache_dir = (root_resolved / STUDIO_DIR / "video-cache").resolve()
+        cached_videos = self._cached_video_paths(target_dir)
         if target_dir is not None and target_dir.is_dir():
             freed_bytes += tree_size_bytes(target_dir)
-            if cache_dir.is_dir():
-                try:
-                    tracks = recordings.sources(target_dir, runs_root=root_resolved)
-                    for source in tracks.values():
-                        if not isinstance(source, Path):
-                            candidate = recordings.video_path(source, cache_dir).resolve()
-                            if candidate.is_relative_to(cache_dir) and candidate.is_file():
-                                cached_videos.append(candidate)
-                except Exception:  # noqa: BLE001 - best-effort cache cleanup must not block deletion
-                    pass
             shutil.rmtree(target_dir)
         elif raw is not None and raw.is_symlink():
             freed_bytes += tree_size_bytes(raw)
             raw.unlink(missing_ok=True)
 
+        removed_files: set[Path] = set()
         for video in cached_videos:
+            if video in removed_files:
+                continue
+            removed_files.add(video)
             try:
                 freed_bytes += video.stat().st_size
                 video.unlink(missing_ok=True)
@@ -529,6 +569,9 @@ class Workbench:
 
         for lid in launch_ids:
             for artifact in launch_artifact_paths(self.runs_root, lid):
+                if artifact in removed_files:
+                    continue
+                removed_files.add(artifact)
                 try:
                     freed_bytes += artifact.stat().st_size
                     artifact.unlink(missing_ok=True)
