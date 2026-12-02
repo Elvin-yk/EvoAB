@@ -1574,7 +1574,8 @@ def round_detail(
     """Everything sent and received in one round, untruncated."""
     result_record = read_run_records(run_dir).result
     monitor = _read_json(run_dir / "monitor.json") or {}
-    if _identity(run_dir, result_record or {}, monitor)[0] == "native":
+    agent, model = _identity(run_dir, result_record or {}, monitor)
+    if agent == "native":
         if index < 0:
             raise IndexError(index)
         rows = _jsonl(run_dir / "agent/rounds.jsonl")
@@ -1583,47 +1584,97 @@ def round_detail(
                 # Read live_state.json BEFORE re-reading rounds.jsonl to stay consistent with writer order.
                 live_state = _read_contained_json(run_dir, "agent/live_state.json")
                 rows = _jsonl(run_dir / "agent/rounds.jsonl")
-                if index == len(rows) and (
-                    isinstance(live_state, dict)
-                    and live_state.get("iteration") == index
-                    and live_state.get("phase") not in (None, "idle", "between_rounds")
-                ):
+                if index == len(rows):
                     incoming: list[dict[str, Any]] = []
                     prompt_path = _contained_file(run_dir, "effective_prompt.md") if index == 0 else None
                     if prompt_path is not None:
                         prompt_text = prompt_path.read_text(encoding="utf-8", errors="replace")
                         incoming.append(describe_item({"role": "system", "content": prompt_text}, full=True))
-                    output: list[dict[str, Any]] = []
-                    if live_state.get("streaming_reasoning"):
-                        output.append(describe_item({"type": "reasoning", "summary": live_state["streaming_reasoning"]}, full=True))
-                    if live_state.get("streaming_content"):
-                        output.append(describe_item({"role": "assistant", "content": live_state["streaming_content"]}, full=True))
-                    for call in live_state.get("tool_calls") or []:
-                        output.append(describe_item({
-                            "type": "function_call",
-                            "call_id": call.get("id"),
-                            "name": call.get("name"),
-                            "arguments": json.dumps(call.get("arguments"), ensure_ascii=False),
-                        }, full=True))
-                    return {
-                        "kind": "native",
-                        "live": True,
-                        "index": index,
-                        "input": incoming,
-                        "output": output,
-                        "tools": _read_json(run_dir / "tools.json") or [],
-                        "meta": {
+                    if (
+                        isinstance(live_state, dict)
+                        and live_state.get("iteration") == index
+                        and live_state.get("phase") not in (None, "idle", "between_rounds")
+                    ):
+                        output: list[dict[str, Any]] = []
+                        if live_state.get("streaming_reasoning"):
+                            output.append(describe_item({"type": "reasoning", "summary": live_state["streaming_reasoning"]}, full=True))
+                        if live_state.get("streaming_content"):
+                            output.append(describe_item({"role": "assistant", "content": live_state["streaming_content"]}, full=True))
+                        for call in live_state.get("tool_calls") or []:
+                            output.append(describe_item({
+                                "type": "function_call",
+                                "call_id": call.get("id"),
+                                "name": call.get("name"),
+                                "arguments": json.dumps(call.get("arguments"), ensure_ascii=False),
+                            }, full=True))
+                        return {
+                            "kind": "native",
                             "live": True,
-                            "phase": live_state.get("phase"),
-                            "iteration": index,
-                            "model": live_state.get("model"),
-                            "started_at": live_state.get("started_at"),
-                            "model_started_at": live_state.get("model_started_at"),
-                            "tools_started_at": live_state.get("tools_started_at"),
-                            "updated_at": live_state.get("updated_at"),
-                            "retry": live_state.get("retry"),
-                        },
-                    }
+                            "index": index,
+                            "input": incoming,
+                            "output": output,
+                            "tools": _read_json(run_dir / "tools.json") or [],
+                            "meta": {
+                                "live": True,
+                                "phase": live_state.get("phase"),
+                                "iteration": index,
+                                "model": live_state.get("model"),
+                                "started_at": live_state.get("started_at"),
+                                "model_started_at": live_state.get("model_started_at"),
+                                "tools_started_at": live_state.get("tools_started_at"),
+                                "updated_at": live_state.get("updated_at"),
+                                "retry": live_state.get("retry"),
+                            },
+                        }
+                    # Reuse _native_timeline() when live_state.json is absent/between_rounds so a
+                    # fallback round synthesized from trajectory.jsonl ToolExecution stays inspectable.
+                    events = _jsonl(run_dir / "trajectory.jsonl")
+                    executions, _ = _robot_executions(events, native=True)
+                    tl_rounds, tl_calls = _native_timeline(run_dir, model, executions, _spans(run_dir), live=True)
+                    synth = next(
+                        (r for r in tl_rounds if r.get("index") == index and r.get("complete") is False),
+                        None,
+                    )
+                    if synth is not None:
+                        calls_by_id = {c["call_id"]: c for c in tl_calls}
+                        output = []
+                        for cid in synth.get("calls") or []:
+                            call = calls_by_id.get(cid)
+                            if call is None:
+                                continue
+                            output.append(describe_item({
+                                "type": "function_call",
+                                "call_id": call.get("provider_call_id") or call.get("transport_id") or cid,
+                                "name": call.get("name"),
+                                "arguments": json.dumps(call.get("arguments") or {}, ensure_ascii=False),
+                            }, full=True))
+                            exec_rec = executions.get(call.get("transport_id")) or {}
+                            if exec_rec.get("output") is not None:
+                                output.append(describe_item({
+                                    "type": "function_call_output",
+                                    "call_id": call.get("provider_call_id") or call.get("transport_id") or cid,
+                                    "output": json.dumps(exec_rec["output"], ensure_ascii=False),
+                                }, full=True))
+                        return {
+                            "kind": "native",
+                            "live": True,
+                            "index": index,
+                            "input": incoming,
+                            "output": output,
+                            "tools": _read_json(run_dir / "tools.json") or [],
+                            "meta": {
+                                "live": True,
+                                "phase": synth.get("phase"),
+                                "iteration": index,
+                                "model": synth.get("model"),
+                                "started_at": synth.get("started_at"),
+                                "model_started_at": synth.get("model_started_at"),
+                                "tools_started_at": synth.get("tools_started_at"),
+                                "updated_at": synth.get("updated_at"),
+                                "retry": synth.get("retry"),
+                            },
+                        }
+                    rows = _jsonl(run_dir / "agent/rounds.jsonl")
             if not 0 <= index < len(rows):
                 raise IndexError(index)
         row = rows[index]

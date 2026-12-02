@@ -1521,15 +1521,24 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertEqual(by_name_d["read_note"]["status"], "failed")
             self.assertFalse(by_name_d["read_note"]["success"])
 
-            # Phase E: Fallback live executions from trajectory.jsonl without live_state.json are preserved.
+            # Phase E: Fallback live executions from trajectory.jsonl without live_state.json are preserved
+            # in both build_trace() and round_detail(), while out-of-range indices still raise IndexError.
             (run_dir / "agent" / "live_state.json").unlink()
             with (run_dir / "trajectory.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_c", "tool_name": "grasp", "phase": "started", "timestamp": 1070.0}) + "\n")
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_c", "tool_name": "grasp", "arguments": {"width": 0.02}, "phase": "started", "timestamp": 1070.0}) + "\n")
             tr_e = trace.build_trace(run_dir)
             self.assertEqual(len(tr_e["rounds"]), 2)
             self.assertFalse(tr_e["rounds"][1]["complete"])
             self.assertEqual(tr_e["calls"][-1]["name"], "grasp")
             self.assertEqual(tr_e["calls"][-1]["status"], "running")
+            rd_e = trace.round_detail(run_dir, 1)
+            self.assertTrue(rd_e["live"])
+            self.assertEqual(rd_e["index"], 1)
+            self.assertEqual(rd_e["meta"]["phase"], "executing_tools")
+            self.assertEqual(len(rd_e["output"]), 1)
+            self.assertEqual(rd_e["output"][0]["name"], "grasp")
+            with self.assertRaises(IndexError):
+                trace.round_detail(run_dir, 2)
 
             # Phase F: Abruptly terminated run (monitor finished_at / supervisor cancelled without result.json)
             # must report live=False and ignore leftover live_state.json.
