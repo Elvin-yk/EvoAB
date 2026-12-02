@@ -1092,11 +1092,13 @@ class StudioWorkbenchTests(unittest.TestCase):
                     self.assertIn("evoab.envs.calvin.preview", calvin_cmd)
                     self.assertIn("/app/calvin", calvin_cmd)
 
-                    # 7) Partial cache (scene.jpg without wrist.jpg/meta.json) is treated as incomplete and re-rendered on normal ensure.
+                    # 7) Partial cache (scene.jpg without wrist.jpg/meta.json) is treated as uncached in both status and /tasks, and re-rendered on normal ensure.
                     t3_dir = rt_root / "scene_previews" / scene_previews.task_preview_key(t3)
                     t3_dir.mkdir(parents=True, exist_ok=True)
                     (t3_dir / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0PARTIAL_ONLY")
                     self.assertEqual(client.get("/api/benchmarks/libero/default/previews/status").json()["cached"], 2)
+                    partial_rows = {r["task"]: r for r in client.get("/api/benchmarks/libero/default/tasks").json()}
+                    self.assertNotIn("preview_url", partial_rows[t3])
                     res_partial = client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": [t3]})
                     self.assertEqual(res_partial.status_code, 200)
                     deadline = time.time() + 5.0
@@ -1147,6 +1149,61 @@ class StudioWorkbenchTests(unittest.TestCase):
                     self.assertFalse(st_retry["running"])
                     self.assertIsNone(st_retry["error"])
                     self.assertEqual(st_retry["cached"], 1)
+
+                    # 8b) Watchdog timeout kills hung container by name, clears running=False, and reports timeout error.
+                    import threading as _threading
+                    from evoab.envs.docker import container as _docker_container
+
+                    hung_mgr = scene_previews.ScenePreviewManager()
+                    hung_root = tmp_path / "runtime-hung"
+                    hung_root.mkdir()
+                    hung_rt = benchmarks.PreparedRuntime(
+                        integration="libero",
+                        profile="hung",
+                        root=hung_root,
+                        prepared_at=1796000000.0,
+                        package_version="0.1.0",
+                        tasks={t1: libero_rt.tasks[t1]},
+                        validation={},
+                        python=libero_rt.python,
+                        recipe_digest="abc",
+                        native_root=libero_rt.native_root,
+                        container=libero_rt.container,
+                    )
+                    removed_names: list[str] = []
+
+                    class _HungProc:
+                        def __init__(self, cmd, **_kwargs):
+                            self.cmd = cmd
+                            self._killed = _threading.Event()
+                            self.stdout = self._iter_lines()
+
+                        def _iter_lines(self):
+                            self._killed.wait(timeout=5.0)
+                            if False:
+                                yield ""
+
+                        def kill(self):
+                            self._killed.set()
+
+                        def wait(self):
+                            self._killed.wait(timeout=5.0)
+                            return -9
+
+                    with (
+                        patch.object(hung_mgr, "_batch_timeout_s", return_value=0.05),
+                        patch.object(_docker_container, "remove", side_effect=lambda n: removed_names.append(n)),
+                        patch("subprocess.Popen", side_effect=_HungProc),
+                    ):
+                        st_h = hung_mgr.ensure(hung_rt, [t1])
+                        deadline = time.time() + 5.0
+                        while st_h["running"] and time.time() < deadline:
+                            time.sleep(0.05)
+                            st_h = hung_mgr.status(hung_rt)
+                    self.assertFalse(st_h["running"])
+                    self.assertIn("timed out", st_h["error"] or "")
+                    self.assertEqual(len(removed_names), 1)
+                    self.assertTrue(removed_names[0].startswith("evoab-preview-libero-"))
 
                     # 9) External symlink for scene_previews is strictly refused.
                     ext_dir = tmp_path / "outside_previews"

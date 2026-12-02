@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -64,7 +65,7 @@ def read_preview_info(runtime: PreparedRuntime, task_id: str) -> dict[str, Any]:
     int_seg = quote(runtime.integration, safe="")
     prof_seg = quote(runtime.profile, safe="")
 
-    if base is not None and base.is_dir():
+    if base is not None and base.is_dir() and is_preview_complete(base, task_id):
         task_dir = (base / task_preview_key(task_id)).resolve()
         if task_dir.is_relative_to(base) and task_dir.is_dir():
             scene_file = (task_dir / "scene.jpg").resolve()
@@ -236,7 +237,21 @@ class ScenePreviewManager:
             thread.start()
         return self.status(runtime)
 
-    def _build_container_command(self, runtime: PreparedRuntime, batch: list[str], out_dir: Path) -> list[str]:
+    @staticmethod
+    def _batch_timeout_s(runtime: PreparedRuntime, count: int) -> float:
+        """Bounded per-batch watchdog timeout scaled by integration and batch size."""
+        if runtime.integration == "calvin":
+            return max(120.0, 90.0 + 2.0 * count)
+        return max(120.0, 60.0 + 30.0 * count)
+
+    def _build_container_command(
+        self,
+        runtime: PreparedRuntime,
+        batch: list[str],
+        out_dir: Path,
+        *,
+        container_name: str | None = None,
+    ) -> list[str]:
         from evoab.envs.docker import container
 
         image, inner = container.parse(runtime.python)
@@ -250,6 +265,7 @@ class ScenePreviewManager:
             gpu=gpu_flag,
             environment=env_vars,
             mounts=mounts,
+            name=container_name,
             root=root_flag,
             code=code_flag,
         )
@@ -309,7 +325,8 @@ class ScenePreviewManager:
                     job.current = batch[0]
                     job.updated_at = time.time()
 
-                cmd = self._build_container_command(runtime, batch, out_dir)
+                container_name = f"evoab-preview-{runtime.integration.replace('_', '-')}-{uuid.uuid4().hex[:12]}"
+                cmd = self._build_container_command(runtime, batch, out_dir, container_name=container_name)
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -317,25 +334,48 @@ class ScenePreviewManager:
                     text=True,
                     errors="replace",
                 )
+                timed_out = threading.Event()
+                timeout_s = self._batch_timeout_s(runtime, len(batch))
+
+                def _on_timeout(p=proc, cname=container_name) -> None:
+                    timed_out.set()
+                    try:
+                        container.remove(cname)
+                    except Exception:  # noqa: BLE001 - best-effort container termination on timeout
+                        pass
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+
+                watchdog = threading.Timer(timeout_s, _on_timeout)
+                watchdog.daemon = True
+                watchdog.start()
                 completed_in_batch = 0
                 tail: list[str] = []
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    tail.append(line)
-                    if len(tail) > 12:
-                        tail.pop(0)
-                    if line.startswith("PREVIEW_DONE "):
-                        done_task = line[len("PREVIEW_DONE "):].strip()
-                        completed_in_batch += 1
-                        with self._lock:
-                            job = self._jobs[key]
-                            job.done += 1
-                            job.current = done_task
-                            job.updated_at = time.time()
-                rc = proc.wait()
+                try:
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        tail.append(line)
+                        if len(tail) > 12:
+                            tail.pop(0)
+                        if line.startswith("PREVIEW_DONE "):
+                            done_task = line[len("PREVIEW_DONE "):].strip()
+                            completed_in_batch += 1
+                            with self._lock:
+                                job = self._jobs[key]
+                                job.done += 1
+                                job.current = done_task
+                                job.updated_at = time.time()
+                    rc = proc.wait()
+                finally:
+                    watchdog.cancel()
+                if timed_out.is_set():
+                    tail.append(f"Preview container timed out after {int(timeout_s)}s")
+                    rc = rc or -1
                 if container.options(runtime.python).root:
                     container.hand_back(runtime.python, out_dir)
                 if rc != 0:
