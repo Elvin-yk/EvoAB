@@ -322,23 +322,29 @@ The path is relative to the TOML file unless absolute.
 ```toml
 [kinematics]
 urdf = "r1-installed.urdf"
+srdf = "r1-installed.srdf" # optional <disable_collisions> exclusions
 base_link = "sdk_reference_link"
 tip_links = { left = "left_sdk_tip", right = "right_sdk_tip" }
 
 [kinematics.guards]
 max_joint_delta_rad = 0.35
 min_jacobian_ratio = 0.01
+collision_step_rad = 0.05
+collision_margin_m = 0.0
 ```
 
 Use the URDF link aligned with `frame_id` and the two links at the origins
 reported by the SDK's end-effector pose topics. Each chain from that base
 must contain the six SDK arm joints in feedback order, named
 `left_arm_joint1` through `left_arm_joint6` and their right-arm counterparts,
-with calibrated joint limits. Model shared mounts as fixed at their measured
-deployment pose. The hardware probe checks that forward kinematics agrees with
-measured SDK poses to within 5 mm and 0.05 rad. The service repeats that
-comparison before each check and rejects a start that drifts by more than
-1 mm or 0.01 rad in pose, or 0.01 rad in any arm joint.
+with calibrated joint limits and `<collision>` geometry on all arm links and
+the torso. Model shared mounts as fixed at their measured deployment pose.
+Missing or unreadable collision geometry or meshes reject probes and launches
+immediately rather than skipping self-collision checks. The hardware probe
+checks that forward kinematics agrees with measured SDK poses to within 5 mm
+and 0.05 rad. The service repeats that comparison before each check and rejects
+a start that drifts by more than 1 mm or 0.01 rad in pose, or 0.01 rad in any
+arm joint.
 
 The values above are the default software thresholds. Set controller position
 limits under `[kinematics.guards.controller_joint_limits_rad]`, keyed by SDK
@@ -353,16 +359,21 @@ solution within the effective limits and within `max_joint_delta_rad` of its
 seed on every joint. The solver checks the smallest-to-largest singular-value
 ratio of its Jacobian at the start and solution, with angular rows scaled by
 0.2 m/rad. A ratio below `min_jacobian_ratio`, or a change of determinant
-sign between the two configurations, rejects the transition. A stationary
-hold can retain its pose at a singularity.
+sign between the two configurations, rejects the transition. Each moving joint
+segment is interpolated every `collision_step_rad` and checked against the
+URDF `<collision>` geometry across both arms (including held arms) and the
+torso, honoring kinematic adjacency and optional SRDF `disable_collisions`
+exclusions. A collision returns `reason="self_collision"` with `colliding_links`
+and `segment_fraction`. A stationary hold can retain its pose without triggering
+singularity or moving-segment collision checks.
 
 With calibrated kinematics, hardware `move` also checks each individual step
 from fresh measured joints before publishing either arm or gripper target.
 A refusal returns `accepted=false` and `execution_outcome="none"` for that
 step. Earlier accepted steps may already have moved the robot. The actor can
 request a whole-path preview separately. Galaxea still chooses the executed
-joint trajectory for each accepted pose. Collision detection and runtime
-encoder monitoring are outside this check.
+joint trajectory for each accepted pose. External scene-obstacle collision
+detection and runtime encoder monitoring are outside this check.
 
 
 ```bash

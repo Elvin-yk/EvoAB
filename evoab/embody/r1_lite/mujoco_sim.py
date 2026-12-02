@@ -22,6 +22,7 @@ from evoab.embody.r1_lite.interface import (
     ARMS, CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, RGB_CAMERAS, arm_joints, rejected_ik_step, robot_description,
     same_pose, select_cameras, validate_path_start, validate_pose_commands, within_pose_step,
 )
+from evoab.embody.r1_lite.collision import load_self_collision_model
 from evoab.embody.r1_lite.kinematics import IKGuards, KinematicArm, KinematicsConfig, PosePathIK
 from evoab.envs.simulation import serve_episode, server_parser, source_root
 
@@ -146,16 +147,31 @@ class R1Lite:
     tabletop = True
     image_size = (CAMERA_HEIGHT, CAMERA_WIDTH)
 
-    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, guards: IKGuards | None = None):
+    def __init__(
+        self,
+        asset_dir: Path,
+        episode_id: str,
+        seed: int,
+        max_steps: int,
+        *,
+        guards: IKGuards | None = None,
+        srdf: Path | None = None,
+    ):
         self.model = build_model(asset_dir, seed, tabletop=self.tabletop)
         self.model.vis.global_.offwidth = CAMERA_WIDTH
         self.model.vis.global_.offheight = CAMERA_HEIGHT
         self.data = mujoco.MjData(self.model)
         self.arms = {side: Arm.from_model(self.model, side) for side in ARMS}
         mujoco.mj_kinematics(self.model, self.data)
+        collision = load_self_collision_model(
+            asset_dir / "robot.urdf",
+            {side: arm.qpos for side, arm in self.arms.items()},
+            {side: arm_joints(side) for side in ARMS},
+            srdf=srdf,
+        )
         self.ik = PosePathIK(self.model.qpos0, {
             side: arm.chain_at_reference(self.model, self.data) for side, arm in self.arms.items()
-        }, guards)
+        }, guards, collision=collision)
         self.episode_id = episode_id
         self.seed = seed
         self.max_steps = max_steps
@@ -211,6 +227,8 @@ class R1Lite:
         state = self.read_state()
         seed = self.ik.seed_from_joints({side: arm.joints for side, arm in state.arms.items()})
         targets = {}
+        next_seed = seed.copy()
+        moving_arms: list[str] = []
         for side, target in command.arms.items():
             if isinstance(target, HoldTarget):
                 opening = state.arms[side].gripper_command if target.gripper is None else target.gripper
@@ -221,10 +239,16 @@ class R1Lite:
                     raise RequestRejected(f"{side} requested pose exceeds the control limits")
                 pose = None if same_pose(target.pose, measured) else target.pose
                 opening = target.gripper
+            if pose is not None:
+                moving_arms.append(side)
             q = self.ik.solve(side, pose, seed=seed)
             if isinstance(q, PosePathFailure):
                 return rejected_ik_step(q, state)
+            next_seed[self.arms[side].qpos] = q
             targets[side] = (q, opening)
+        collision_failure = self.ik.check_segment(seed, next_seed, waypoint_index=0, moving_arms=moving_arms)
+        if collision_failure is not None:
+            return rejected_ik_step(collision_failure, state)
         for side, (joints, opening) in targets.items():
             arm = self.arms[side]
             self.data.ctrl[arm.drives] = joints
@@ -354,14 +378,18 @@ def main():
     if args.task == KINEMATICS_TASK:
         backend, capabilities = KinematicsEpisode, ("published_observations",)
     guards = IKGuards()
+    srdf: Path | None = None
     if args.hardware_config is not None:
         with args.hardware_config.open("rb") as file:
             config = tomllib.load(file)
         if "kinematics" not in config:
             parser.error("--hardware-config must contain a [kinematics] section")
-        guards = KinematicsConfig.model_validate(config["kinematics"]).guards
-    serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps, guards=guards), args, MUJOCO.integration,
-                  capabilities=capabilities)
+        kinematics = KinematicsConfig.model_validate(config["kinematics"])
+        guards = kinematics.guards
+        if kinematics.srdf is not None:
+            srdf = kinematics.srdf if kinematics.srdf.is_absolute() else (args.hardware_config.parent / kinematics.srdf).resolve()
+    serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps, guards=guards, srdf=srdf), args,
+                  MUJOCO.integration, capabilities=capabilities)
 
 
 if __name__ == "__main__":

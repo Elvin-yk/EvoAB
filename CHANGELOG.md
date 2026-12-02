@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- R1 Lite `PosePathIK` (both MuJoCo simulation and hardware `check_move_feasibility`
+  and per-step `step_pose`) now checks interpolated arm segments for URDF
+  `<collision>` self-collisions across both arms (including held arms) and the
+  torso using pure NumPy, with optional SRDF `disable_collisions` exclusions via
+  `kinematics.srdf` and guard settings `collision_step_rad` / `collision_margin_m`.
+  Path failures report `reason="self_collision"` with `colliding_links` and
+  `segment_fraction`. Hardware URDFs configured under `[kinematics]` must now
+  include valid `<collision>` geometry on arm and torso links (missing or
+  unreadable meshes fail at startup rather than skipping collision checks);
+  upgrade episode clients and services together.
+
 - Rebuild the EvoAB Studio desktop web client (`evoab/apps/studio/static/`) into
   a three-pane workbench: a searchable run-history sidebar with quick links to
   models, benchmarks and usage; a single-screen launch canvas (`#new`) with

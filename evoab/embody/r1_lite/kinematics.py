@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from evoab.envs.protocol.contracts import FiniteFloat, Pose, PosePathFailure, RequestRejected
 from evoab.tools.gripper.pose import quaternion_multiply, rpy_to_quaternion
 
+from .collision import SelfCollisionModel, load_self_collision_model
 from .interface import ARMS, arm_joints, same_pose
 
 
@@ -24,6 +26,8 @@ class IKGuards(BaseModel):
     max_joint_delta_rad: float = Field(default=0.35, gt=0, allow_inf_nan=False)
     min_jacobian_ratio: float = Field(default=0.01, gt=0, lt=1, allow_inf_nan=False)
     controller_joint_limits_rad: dict[str, tuple[FiniteFloat, FiniteFloat]] = Field(default_factory=dict)
+    collision_step_rad: float = Field(default=0.05, gt=0, le=0.5, allow_inf_nan=False)
+    collision_margin_m: float = Field(default=0.0, ge=0.0, le=0.05, allow_inf_nan=False)
 
     @field_validator("controller_joint_limits_rad")
     @classmethod
@@ -38,6 +42,7 @@ class KinematicsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     urdf: Path
+    srdf: Path | None = None
     base_link: str = Field(min_length=1)
     tip_links: dict[Literal["left", "right"], str]
     guards: IKGuards = Field(default_factory=IKGuards)
@@ -93,10 +98,18 @@ class KinematicArm:
 
 
 class PosePathIK:
-    def __init__(self, reference: np.ndarray, arms: dict[str, KinematicArm], guards: IKGuards | None = None):
+    def __init__(
+        self,
+        reference: np.ndarray,
+        arms: dict[str, KinematicArm],
+        guards: IKGuards | None = None,
+        *,
+        collision: SelfCollisionModel | None = None,
+    ):
         self.reference = reference.copy()
         self.arms = arms
         self.guards = guards or IKGuards()
+        self.collision = collision
         self.limits = {side: arm.limits.copy() for side, arm in arms.items()}
         self.controller_limits = {side: np.tile([-np.inf, np.inf], (len(arm.qpos), 1))
                                   for side, arm in arms.items()}
@@ -195,6 +208,37 @@ class PosePathIK:
                                    exceeded_joint_indices=np.flatnonzero(blocked).tolist())
         return PosePathFailure(arm=side, waypoint_index=waypoint_index, reason="ik_no_solution")
 
+    def check_segment(
+        self,
+        start_seed: np.ndarray,
+        end_seed: np.ndarray,
+        *,
+        waypoint_index: int = 0,
+        moving_arms: Collection[str],
+    ) -> PosePathFailure | None:
+        """Check interpolated joint motion along one segment for URDF self-collision."""
+        if not moving_arms:
+            return None
+        if self.collision is None:
+            raise RequestRejected("Self-collision geometry is missing; cannot verify arm path safety")
+        hit = self.collision.first_collision(
+            start_seed,
+            end_seed,
+            moving_arms=moving_arms,
+            step_rad=self.guards.collision_step_rad,
+            margin_m=self.guards.collision_margin_m,
+        )
+        if hit is None:
+            return None
+        fraction, links, arm = hit
+        return PosePathFailure(
+            arm=arm,
+            waypoint_index=waypoint_index,
+            reason="self_collision",
+            colliding_links=links,
+            segment_fraction=fraction,
+        )
+
     def check_path(self, waypoints: list[dict[str, Pose]], seed: np.ndarray,
                    start_poses: dict[str, Pose]) -> PosePathFailure | None:
         previous = start_poses
@@ -202,12 +246,18 @@ class PosePathIK:
             if waypoint.keys() != self.arms.keys():
                 raise RequestRejected("Each pose waypoint must include both arms")
             next_seed = seed.copy()
+            moving_arms: list[str] = []
             for side, arm in self.arms.items():
                 target = None if same_pose(waypoint[side], previous[side]) else waypoint[side]
+                if target is not None:
+                    moving_arms.append(side)
                 joints = self.solve(side, target, seed=seed, waypoint_index=index)
                 if isinstance(joints, PosePathFailure):
                     return joints
                 next_seed[arm.qpos] = joints
+            collision_failure = self.check_segment(seed, next_seed, waypoint_index=index, moving_arms=moving_arms)
+            if collision_failure is not None:
+                return collision_failure
             seed = next_seed
             previous = waypoint
         return None
@@ -227,6 +277,8 @@ def load_hardware_kinematics(
     tip_links: dict[str, str],
     joint_names: dict[str, list[str]],
     guards: IKGuards | None = None,
+    *,
+    srdf: Path | None = None,
 ) -> PosePathIK:
     """Read the rigid mounts, revolute axes and SDK tip frames from an expanded URDF."""
     robot = ET.parse(urdf).getroot()
@@ -275,4 +327,7 @@ def load_hardware_kinematics(
         qpos = np.arange(offset, offset + len(active))
         arms[side] = KinematicArm.from_reference(qpos, limits, anchors, axes, position, orientation)
         offset += len(active)
-    return PosePathIK(np.zeros(offset), arms, guards)
+    collision = load_self_collision_model(
+        urdf, {side: arm.qpos for side, arm in arms.items()}, joint_names, srdf=srdf,
+    )
+    return PosePathIK(np.zeros(offset), arms, guards, collision=collision)

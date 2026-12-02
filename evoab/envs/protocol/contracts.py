@@ -240,12 +240,20 @@ class PosePathCheckRequest(Contract):
 class PosePathFailure(Contract):
     arm: str
     waypoint_index: int = Field(ge=0, strict=True)
-    reason: Literal["ik_no_solution", "joint_limits", "joint_jump_rejected", "singular_configuration"]
+    reason: Literal[
+        "ik_no_solution",
+        "joint_limits",
+        "joint_jump_rejected",
+        "singular_configuration",
+        "self_collision",
+    ]
     exceeded_joint_indices: list[int] | None = None
     max_joint_delta_rad: FiniteFloat | None = None
     joint_delta_limit_rad: FiniteFloat | None = None
     jacobian_ratio: FiniteFloat | None = None
     min_jacobian_ratio: FiniteFloat | None = None
+    colliding_links: tuple[str, str] | None = None
+    segment_fraction: FiniteFloat | None = None
 
 
 class PosePathCheckReply(Contract):

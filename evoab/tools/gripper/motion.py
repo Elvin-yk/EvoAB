@@ -238,7 +238,7 @@ def _rejection_evidence(diagnostics: dict) -> dict:
     arms = {
         name: {key: item[key] for key in (
             "ik_status", "max_joint_delta_rad", "joint_delta_limit_rad", "exceeded_joint_indices",
-            "jacobian_ratio", "min_jacobian_ratio", "recovery",
+            "jacobian_ratio", "min_jacobian_ratio", "colliding_links", "segment_fraction", "recovery",
         ) if key in item}
         for name, item in diagnostics.get("arms", {}).items()
         if "arm" not in diagnostics or name == diagnostics["arm"]

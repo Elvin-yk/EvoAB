@@ -137,6 +137,7 @@ class R1LiteHardware:
             self._ik = load_hardware_kinematics(
                 model.urdf, model.base_link, model.tip_links,
                 {arm.name: arm.joint_names for arm in self.description.arms}, model.guards,
+                srdf=model.srdf,
             )
             self._kinematics_seed(self.feedback)
             self.check_pose_path = self._check_pose_path
