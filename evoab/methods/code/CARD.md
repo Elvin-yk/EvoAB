@@ -21,4 +21,5 @@ stays a direct call; with it, every tool is callable both ways.
 
 ## Results
 
-No benchmark numbers recorded in this card yet.
+| benchmark | protocol | model | success | tokens/episode | cost/episode | runs |
+|---|---|---|---|---|---|---|

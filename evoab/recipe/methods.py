@@ -55,9 +55,11 @@ def _scan(root: Path, source: str) -> dict[str, Method]:
     return found
 
 
-def list_methods() -> list[Method]:
+def list_methods(*, include_user: bool = True) -> list[Method]:
+    """List published methods and optionally apply user overrides."""
     methods: dict[str, Method] = {}
-    for root, source in method_roots():
+    roots = method_roots() if include_user else [(BUILTIN_ROOT, "builtin")]
+    for root, source in roots:
         methods.update(_scan(root, source))
     order = {"builtin": 0, "reproduction": 1, "experimental": 2}
     return sorted(methods.values(), key=lambda m: (order[m.recipe.status], m.id))

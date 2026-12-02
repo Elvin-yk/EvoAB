@@ -8,6 +8,7 @@ id: tools
 label: Tools
 summary: One agent observes, calls tools and decides from their feedback in a persistent session.
 status: builtin
+references: []
 inputs:                            # what the episode gives the agent; null keeps the environment's default
   depth: null
 roles:

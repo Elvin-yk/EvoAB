@@ -30,4 +30,3 @@ size is 384 px on the long side.
 
 | benchmark | protocol | model | success | tokens/episode | cost/episode | runs |
 |---|---|---|---|---|---|---|
-| — | — | — | — | — | — | — |

@@ -90,11 +90,17 @@ Or paste this into a coding agent on the target machine:
 An agent acts in three ways. Each is a built-in method (`method.yaml`, commented
 line by line, and `CARD.md`), and a recipe can enable any combination:
 
-| Method | `act` | What the model does |
-|---|---|---|
-| `tools` | `[tools]` | Observes, calls tools and decides from their feedback |
-| `code` | `[code]` | Writes programs that call the same tools ([Code as Policies](https://arxiv.org/abs/2209.07753)) |
-| `action` | `[action]` | Emits action chunks, one stateless request each ([Astranomy](https://research.nvidia.com/labs/srl/projects/astranomy/)) |
+<!-- method-zoo:start -->
+
+| Method | Paradigm | Paper / project | Status | Benchmarks run | Best result |
+|---|---|---|---|---|---|
+| [`action`](evoab/methods/action/CARD.md) | `action` | [Astranomy: an empirical study of GPT-6 Astra as a native robot policy](<https://research.nvidia.com/labs/srl/projects/astranomy/>) | builtin | — | — |
+| [`code`](evoab/methods/code/CARD.md) | `code` | [Code as Policies](<https://arxiv.org/abs/2209.07753>)<br>[CaP-X: benchmarking and improving coding agents for robot manipulation](<https://arxiv.org/abs/2603.22435>) | builtin | — | — |
+| [`tools`](evoab/methods/tools/CARD.md) | `tools` | — | builtin | — | — |
+
+<!-- method-zoo:end -->
+
+Benchmarks and best results come from measurements in the method cards.
 
 Everything else is a recipe option over these three: a VLA policy as a tool
 ([`policy.yaml`](examples/recipes/policy.yaml)), programs kept across episodes

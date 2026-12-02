@@ -492,6 +492,27 @@ evoab methods components --benchmark calvin
 evoab methods validate ./my_method.yaml --benchmark calvin
 ```
 
+### Built-in method zoo
+
+<!-- method-zoo:start -->
+
+| Method | Paradigm | Paper / project | Status | Benchmarks run | Best result |
+|---|---|---|---|---|---|
+| [`action`](../evoab/methods/action/CARD.md) | `action` | [Astranomy: an empirical study of GPT-6 Astra as a native robot policy](<https://research.nvidia.com/labs/srl/projects/astranomy/>) | builtin | — | — |
+| [`code`](../evoab/methods/code/CARD.md) | `code` | [Code as Policies](<https://arxiv.org/abs/2209.07753>)<br>[CaP-X: benchmarking and improving coding agents for robot manipulation](<https://arxiv.org/abs/2603.22435>) | builtin | — | — |
+| [`tools`](../evoab/methods/tools/CARD.md) | `tools` | — | builtin | — | — |
+
+<!-- method-zoo:end -->
+
+For each method, add EvoAB measurements to the `## Results` table in its
+`CARD.md`. Give each result a benchmark name and a success percentage, for
+example `75%`. Leave the table empty until results are available. The summary
+uses the highest recorded success percentage and names its benchmark.
+
+Regenerate the README and guide with `python scripts/method_zoo.py`. Run
+`python scripts/method_zoo.py --check` to validate the cards and check that both
+tables are current.
+
 **Add a method**: copy the closest `method.yaml` or example recipe, choose `act`
 and capabilities, put instructions in `prompt.append`, record the paper in
 `references`, validate against every target benchmark, run one episode and

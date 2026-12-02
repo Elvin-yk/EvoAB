@@ -20,5 +20,5 @@ reasoning overlap motion.
 
 ## Results
 
-No benchmark numbers recorded in this card yet. Add rows as
-`| benchmark | protocol | model | success | tokens/episode | cost/episode | runs |`.
+| benchmark | protocol | model | success | tokens/episode | cost/episode | runs |
+|---|---|---|---|---|---|---|
