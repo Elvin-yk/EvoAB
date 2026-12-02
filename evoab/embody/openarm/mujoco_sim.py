@@ -1,4 +1,4 @@
-"""Serve an OpenArm 2.0 reach episode in Enactic's bimanual fixed-pedestal MuJoCo scene."""
+"""Serve an OpenArm 2.0 tabletop or reach episode in Enactic's bimanual fixed-pedestal MuJoCo scene."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import mujoco
 import numpy as np
 
 from evoab.embody.openarm import MUJOCO
+from evoab.embody.openarm.stack import TABLE_HEIGHT, build_stack_model
+from evoab.envs import mujoco_stack
 from evoab.envs.protocol.contracts import (
     ActionCommand, ArmCommand, ArmControlCapabilities, ArmDescription, ArmState, CameraDescription,
     EnvironmentDescription, EnvironmentState, HoldTarget, JointCommand, NativeCommand, Pose, PoseCommand, PosePathCheckRequest,
@@ -24,7 +26,8 @@ from evoab.tools.gripper.pose import quaternion_distance, quaternion_multiply
 REVISION = "d06b67e74840637e1024dbeaf84336eba79aa547"
 SCENE = "v2/pedestal/pedestal.xml"
 SIDES = ("left", "right")
-TASKS = {"reach_left": "left", "reach_right": "right"}
+REACH_SIDES = {"reach_left": "left", "reach_right": "right"}
+TASKS = (*REACH_SIDES, mujoco_stack.TASK)
 CAMERAS = {"scene": "camera_head_left", "left_wrist": "camera_wrist_left", "right_wrist": "camera_wrist_right"}
 CONTROL_HZ = 20
 LIFT_M = 0.04
@@ -88,7 +91,8 @@ class Arm:
 
 class OpenArm:
     def __init__(self, root: Path, task: str, run_id: str, seed: int, max_steps: int) -> None:
-        self.model = mujoco.MjModel.from_xml_path(str(root / SCENE))
+        self.model = (build_stack_model(root / SCENE, seed) if task == mujoco_stack.TASK
+                      else mujoco.MjModel.from_xml_path(str(root / SCENE)))
         self.data = mujoco.MjData(self.model)
         self.scratch = mujoco.MjData(self.model)
         mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
@@ -97,17 +101,24 @@ class OpenArm:
         self.arm_dofs = np.concatenate([arm.dofs for arm in self.arms.values()])
         self.substeps = round(1 / (CONTROL_HZ * self.model.opt.timestep))
         self.task, self.run_id, self.seed = task, run_id, seed
-        self.side = TASKS[task]
-        self.start = self.arms[self.side].pose(self.data)
-        x, y, z = self.start.position
-        self.goal = Pose(position=(x, y, z + LIFT_M), quaternion=self.start.quaternion)
+        self.stack_steps = 0
+        if task == mujoco_stack.TASK:
+            self.instruction = mujoco_stack.INSTRUCTION
+        else:
+            self.side = REACH_SIDES[task]
+            self.start = self.arms[self.side].pose(self.data)
+            x, y, z = self.start.position
+            self.goal = Pose(position=(x, y, z + LIFT_M), quaternion=self.start.quaternion)
+            self.instruction = (f"Measure the starting pose of the {self.side} wrist. Raise it by 4 cm along world +Z "
+                                "while keeping its orientation. Verify the measured lift to within 5 mm and 0.05 rad.")
         self.steps = 0
         self.outcome: dict | None = None
         self.renderers: dict[int, mujoco.Renderer] = {}
         self.model.vis.global_.offwidth, self.model.vis.global_.offheight = 960, 600
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name=side, control_frame="world", rotation_radius_m=0.12,
-                                 grasp_site_description=f"OpenArm wrist site {side}_ee_control_point.",
+                                 grasp_site_description=(f"OpenArm wrist site {side}_ee_control_point. The pinch surface "
+                                                         "is approximately 0.15 m along its local -Z axis."),
                                  joint_names=arm.names, control=ArmControlCapabilities(commands=["pose"]))
                   for side, arm in self.arms.items()],
             cameras=[CameraDescription(name=name, role="scene" if name == "scene" else "wrist",
@@ -120,15 +131,15 @@ class OpenArm:
                           "precision": {"max_step_m": 0.01, "position_tolerance_m": 0.003, "orientation_tolerance_rad": 0.035},
                       }},
         )
+        if task == mujoco_stack.TASK:
+            self.description.metadata.update(table_height_m=TABLE_HEIGHT, block_size_m=2 * mujoco_stack.HALF_BLOCK)
 
     @property
     def ended(self) -> bool:
         return self.outcome is not None or self.steps >= self.description.max_episode_steps
 
     def episode_identity(self) -> tuple[str, dict[str, str | int]]:
-        instruction = (f"Measure the starting pose of the {self.side} wrist. Raise it by 4 cm along world +Z "
-                       "while keeping its orientation. Verify the measured lift to within 5 mm and 0.05 rad.")
-        return instruction, {"robot": MUJOCO.robot, "backend": MUJOCO.backend, "task_id": self.task,
+        return self.instruction, {"robot": MUJOCO.robot, "backend": MUJOCO.backend, "task_id": self.task,
                              "seed": self.seed, "native_revision": REVISION, "native_scene": SCENE, "simulator_version": mujoco.__version__}
 
     def read_state(self) -> EnvironmentState:
@@ -193,6 +204,9 @@ class OpenArm:
             mujoco.mj_step(self.model, self.data)
         mujoco.mj_forward(self.model, self.data)
         self.steps += 1
+        if self.task == mujoco_stack.TASK:
+            stacked = mujoco_stack.is_released_stack(self.model, self.data, TABLE_HEIGHT)
+            self.stack_steps = self.stack_steps + 1 if stacked else 0
         return StepReceipt(accepted=True, state=self.read_state())
 
     step_pose_with_hold = step_pose
@@ -227,17 +241,22 @@ class OpenArm:
         return CapturedObservation(self.run_id, self.steps, time.time(), self.read_state().model_dump(mode="json"),
                                    frames, terminated=self.outcome is not None, truncated=self.steps >= self.description.max_episode_steps)
 
+    def _task_result(self) -> dict:
+        if self.task == mujoco_stack.TASK:
+            return {"task_success": self.stack_steps >= mujoco_stack.STABLE_STEPS, "stack_steps": self.stack_steps,
+                    "task_id": self.task, "seed": self.seed}
+        final = self.arms[self.side].pose(self.data)
+        error = math.dist(final.position, self.goal.position)
+        angle = quaternion_distance(final.quaternion, self.goal.quaternion)
+        return {
+            "task_success": self.steps > 0 and error <= POSITION_TOLERANCE_M and angle <= ORIENTATION_TOLERANCE_RAD,
+            "arm": self.side, "measured_lift_m": final.position[2] - self.start.position[2],
+            "position_error_m": error, "orientation_error_rad": angle,
+        }
+
     def finish(self, reason: str, status: str | None = None) -> dict:
         if self.outcome is None:
-            final = self.arms[self.side].pose(self.data)
-            error = math.dist(final.position, self.goal.position)
-            angle = quaternion_distance(final.quaternion, self.goal.quaternion)
-            self.outcome = {
-                "task_success": self.steps > 0 and error <= POSITION_TOLERANCE_M and angle <= ORIENTATION_TOLERANCE_RAD,
-                "native_steps": self.steps, "reason": reason, "arm": self.side,
-                "measured_lift_m": final.position[2] - self.start.position[2],
-                "position_error_m": error, "orientation_error_rad": angle,
-            }
+            self.outcome = {**self._task_result(), "native_steps": self.steps, "reason": reason}
         return self.outcome
 
     def close(self) -> None:
@@ -248,10 +267,12 @@ class OpenArm:
 
 def main() -> None:
     parser = server_parser(__doc__, 18792)
-    parser.add_argument("--max-steps", type=int, default=160)
+    parser.add_argument("--max-steps", type=int, help="Control-step limit (stack_blocks: 1200, reach: 160)")
     args = parser.parse_args()
+    if args.max_steps is None:
+        args.max_steps = 1200 if args.task == mujoco_stack.TASK else 160
     if args.task not in TASKS or args.max_steps < 1 or args.seed < 0 or args.depth:
-        parser.error("Use reach_left or reach_right with RGB, a nonnegative seed and a positive step limit")
+        parser.error("Use stack_blocks, reach_left or reach_right with RGB, a nonnegative seed and a positive step limit")
     root = source_root(args.native_root, REVISION)
     serve_episode(lambda: OpenArm(root, args.task, args.run_id, args.seed, args.max_steps), args, MUJOCO.integration)
 

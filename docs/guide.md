@@ -197,12 +197,12 @@ Use a new output directory and run ID for each episode.
 python -m pip install -e '.[agent]' mujoco==3.3.7
 git clone --branch 3.0.0 --depth 1 https://github.com/enactic/openarm_mujoco.git ../openarm_mujoco
 MUJOCO_GL=egl python -m evoab.embody.openarm.mujoco_sim \
-  --native-root ../openarm_mujoco --task reach_left --run-id openarm-left-001 \
-  --output-dir runs/openarm-left-001-env --port 18792
+  --native-root ../openarm_mujoco --task stack_blocks --seed 0 --run-id openarm-stack-001 \
+  --output-dir runs/openarm-stack-001-env --port 18792
 ```
 
 From another terminal on that host, inspect the prepared service and run your
-configured model. Use `reach_right` when preparing the right-wrist episode.
+configured model.
 In Studio, add the service URL to `EVOAB_STUDIO_ROBOT_URLS` and select
 `openarm / mujoco` under **连接机器人**.
 
@@ -212,15 +212,30 @@ evoab run --robot openarm --backend mujoco --env-url http://127.0.0.1:18792 \
   --recipe tools --model MY_PRESET
 ```
 
-Both reach tasks ask the selected wrist to rise 4 cm along world +Z while
+With `stack_blocks`, the pedestal is fixed and the two 46 mm cubes rest on a
+0.38 m table. The seed varies their initial positions. The OpenArm and R1 Lite
+tasks share the same evaluator: the red cube must touch only the blue cube,
+both cubes must be upright and nearly still, and the blue cube must rest at
+table height. Success requires 10 consecutive stable control steps. OpenArm
+defaults to 1200 steps for stacking and 160 for the wrist reach tasks.
+
+The deterministic stacking example uses the calibrated head RGB image to locate
+both cubes and calls the regular wrist and gripper tools. Run it against a fresh
+`stack_blocks` episode on the simulation host:
+
+```bash
+python examples/sdk/openarm_stack.py --env-url http://127.0.0.1:18792
+```
+
+The `reach_left` and `reach_right` tasks ask the selected wrist to rise 4 cm along world +Z while
 keeping its orientation. At finish the native evaluator checks the measured
 site against the goal within 5 mm and 0.05 rad. Both grippers start closed in the official home keyframe.
 They report 0 closed and 1 open on either side. The kinematic preview solves the requested
 waypoints within the model's joint and actuator ranges. The simulation uses
 Enactic's [OpenArm MuJoCo 3.0.0 assets](https://github.com/enactic/openarm_mujoco/tree/d06b67e74840637e1024dbeaf84336eba79aa547/v2).
 
-For repeatable acceptance before a model-driven run, start a fresh episode
-and exercise the same tools with the SDK example. It measures the wrist lift
+For a left-wrist reach check, start a fresh `reach_left` episode and exercise
+the same tools with the SDK example. It measures the wrist lift
 and both gripper endpoints and writes a normal EvoAB run record.
 
 ```bash

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- OpenArm MuJoCo now accepts `--task stack_blocks` on the fixed pedestal. The
+  seeded tabletop task uses the same contact, release and stability criteria as
+  R1 Lite. Run `examples/sdk/openarm_stack.py` against a fresh stacking episode.
+
 - Run OpenArm 2.0 with `--robot openarm --backend mujoco` and a prepared
   episode URL. The official fixed-pedestal robot supports wrist pose control, measured
   gripper opening, three RGB cameras and left- or right-wrist reach evaluation.

@@ -11,6 +11,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from evoab.envs.mujoco_stack import HALF_BLOCK, INSTRUCTION, STABLE_STEPS, TASK, is_released_stack
 from evoab.envs.protocol.contracts import (
     ActionCommand, ArmState, EnvironmentState, HoldTarget, JointCommand, Pose, PoseCommand,
     PosePathCheckRequest, PosePathFailure, RequestRejected, StateMeasurement, StepReceipt,
@@ -26,13 +27,10 @@ from evoab.embody.r1_lite.kinematics import IKGuards, KinematicArm, KinematicsCo
 from evoab.envs.simulation import serve_episode, server_parser, source_root
 
 GALAXEA_REVISION = "abe7f5161eeaa150e6eaffdf443af5df7f23f356"
-TASK = "stack_blocks"
 KINEMATICS_TASK = "kinematics_check"
-INSTRUCTION = "Stack the red block on top of the blue block and release it."
 CAMERA_WIDTH, CAMERA_HEIGHT = 1280, 720
 SUBSTEPS = 50
 TABLE_HEIGHT = 0.79
-HALF_BLOCK = 0.023
 FINGER_TRAVEL = np.array([0.05, -0.05])
 HOME = {
     "left": (0.0, 1.0, -1.4, 0.0, 0.4, 0.0),
@@ -235,7 +233,7 @@ class R1Lite:
             mujoco.mj_step(self.model, self.data)
         mujoco.mj_forward(self.model, self.data)
         self.steps += 1
-        self.stack_steps = self.stack_steps + 1 if self._is_stack() else 0
+        self.stack_steps = self.stack_steps + 1 if is_released_stack(self.model, self.data, TABLE_HEIGHT) else 0
         self.ended = self.steps >= self.max_steps
         return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
 
@@ -243,24 +241,6 @@ class R1Lite:
 
     def step_joints(self, command: JointCommand) -> StepReceipt:
         raise RequestRejected("Joint targets are unavailable in SDK pose control mode")
-
-    def _is_stack(self) -> bool:
-        red, blue = self.data.body("red"), self.data.body("blue")
-        relative = red.xpos - blue.xpos
-        if (np.linalg.norm(relative[:2]) > 0.018 or abs(relative[2] - 2 * HALF_BLOCK) > 0.006
-                or abs(blue.xpos[2] - TABLE_HEIGHT - HALF_BLOCK) > 0.006):
-            return False
-        block_pair = {self.model.geom("red_block").id, self.model.geom("blue_block").id}
-        red_id = self.model.geom("red_block").id
-        touches_blue = False
-        for contact in self.data.contact:
-            pair = set(contact.geom)
-            if pair == block_pair:
-                touches_blue = True
-            elif red_id in pair:
-                return False
-        return (touches_blue and np.linalg.norm(red.cvel) < 0.06 and np.linalg.norm(blue.cvel) < 0.06
-                and red.xmat[8] > 0.95 and blue.xmat[8] > 0.95)
 
     def step_native(self, command):
         raise RequestRejected("Raw action control is unavailable")
@@ -285,7 +265,7 @@ class R1Lite:
     def finish(self, reason: str, status: str | None = None) -> dict:
         if self.outcome is None:
             self.ended = True
-            self.outcome = {"task_success": self.stack_steps >= 10, "stack_steps": self.stack_steps,
+            self.outcome = {"task_success": self.stack_steps >= STABLE_STEPS, "stack_steps": self.stack_steps,
                             "native_steps": self.steps, "reason": reason,
                             "task_id": TASK, "seed": self.seed}
         return dict(self.outcome)
