@@ -1645,6 +1645,267 @@ class StudioWorkbenchTests(unittest.TestCase):
                 self.assertIn("move_chunk", groups.get("gripper", []))
                 self.assertEqual(groups.get("code"), ["write_code", "run_code"])
 
+    def test_trace_motion_series_collects_joints_and_targets(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            run_dir = root / "libero_1796299999_motion1"
+            (run_dir / "agent").mkdir(parents=True)
+            (run_dir / "environment" / "images").mkdir(parents=True)
+            (run_dir / "environment" / "artifacts").mkdir(parents=True)
+            (run_dir / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_10/motion_check",
+                "task_success": True,
+                "episode_identity": {
+                    "environment": {
+                        "control_frequency_hz": 20,
+                        "arms": [{"name": "arm", "joint_names": ["robot0_joint1", "robot0_joint2", "robot0_joint3"]}],
+                    },
+                },
+            }), encoding="utf-8")
+
+            img0 = run_dir / "environment" / "images" / "s0.png"
+            img1 = run_dir / "environment" / "images" / "s10.png"
+            img0.write_bytes(b"\x89PNG\r\n\x1a\n0")
+            img1.write_bytes(b"\x89PNG\r\n\x1a\n1")
+
+            snap0 = run_dir / "environment" / "artifacts" / "snap0"
+            snap1 = run_dir / "environment" / "artifacts" / "snap1"
+            snap0.write_text(json.dumps({
+                "state": {
+                    "native_steps": 0,
+                    "arms": {"arm": {
+                        "control_pose": {"position": [-0.20, 0.01, 1.19], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                        "joints": [0.01, -0.16, 0.02],
+                        "gripper": 1.0,
+                    }},
+                },
+            }), encoding="utf-8")
+            snap1.write_text(json.dumps({
+                "state": {
+                    "native_steps": 10,
+                    "arms": {"arm": {
+                        "control_pose": {"position": [-0.14, 0.05, 1.05], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                        "joints": [0.12, -0.24, 0.08],
+                        "gripper": 0.05,
+                    }},
+                },
+            }), encoding="utf-8")
+
+            (run_dir / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                {"type": "observation_sampled", "event_seq": 1, "native_step": 0, "captured_at": 100.0,
+                 "snapshot_ref": str(snap0), "image_paths": {"agentview": str(img0)}},
+                {"type": "ToolExecution", "event_seq": 2, "phase": "started", "execution_id": "ex1",
+                 "call_id": "c_move", "tool_name": "move", "timestamp": 101.0,
+                 "arguments": {"targets": [{"arm": "arm", "pose": [-0.12, 0.05, 1.04, 0, 0, 0], "gripper": "closed"}]}},
+                {"type": "ToolResult", "event_seq": 3, "execution_id": "ex1", "call_id": "c_move",
+                 "tool_name": "move", "timestamp": 103.0, "success": True,
+                 "output": {
+                     "state": {
+                         "native_steps": 10,
+                         "arms": {"arm": {
+                             "control_pose": {"position": [-0.14, 0.05, 1.05], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                             "joints": [0.12, -0.24, 0.08],
+                             "gripper": 0.05,
+                         }},
+                     },
+                     "feedback": {
+                         "steps_executed": 10,
+                         "pose_reached": False,
+                         "stop_reason": "stalled",
+                         "arms": {"arm": {
+                             "target_position": [-0.12, 0.05, 1.04],
+                             "actual_position": [-0.14, 0.05, 1.05],
+                             "position_error_m": 0.02236,
+                             "pose_reached": False,
+                         }},
+                     },
+                 }},
+                {"type": "ToolExecution", "event_seq": 4, "phase": "finished", "execution_id": "ex1",
+                 "call_id": "c_move", "tool_name": "move", "timestamp": 103.1, "success": True},
+                {"type": "observation_sampled", "event_seq": 5, "native_step": 10, "captured_at": 103.2,
+                 "snapshot_ref": str(snap1), "image_paths": {"agentview": str(img1)}},
+                {"type": "ToolExecution", "event_seq": 6, "phase": "started", "execution_id": "ex2",
+                 "call_id": "c_chunk", "tool_name": "move_chunk", "timestamp": 104.0, "arguments": {"actions": []}},
+                {"type": "ToolResult", "event_seq": 7, "execution_id": "ex2", "call_id": "c_chunk",
+                 "tool_name": "move_chunk", "timestamp": 105.0, "success": True,
+                 "output": {
+                     "state": {"native_steps": 12, "arms": {"arm": {
+                         "control_pose": {"position": [-0.11, 0.05, 1.03]}, "joints": [0.15, -0.20, 0.10], "gripper": 0.0,
+                     }}},
+                     "feedback": {
+                         "representation": "joint_abs",
+                         "executed_rows": 2,
+                         "stop_reason": "chunk_completed",
+                         "rows": [
+                             {"row": 0, "step": 11, "clamped": False, "arms": {"arm": {
+                                 "target_joints": [0.14, -0.22, 0.09], "actual_joints": [0.135, -0.215, 0.09],
+                                 "joint_error_rad": 0.005, "actual_position": [-0.125, 0.05, 1.04],
+                                 "target_gripper": 0.0, "actual_gripper": 0.02,
+                             }}},
+                             {"row": 1, "step": 12, "clamped": True, "arms": {"arm": {
+                                 "target_joints": [0.16, -0.19, 0.11], "actual_joints": [0.15, -0.20, 0.10],
+                                 "joint_error_rad": 0.01, "actual_position": [-0.11, 0.05, 1.03],
+                                 "target_gripper": 0.0, "actual_gripper": 0.0,
+                             }}},
+                         ],
+                     },
+                 }},
+                {"type": "ToolExecution", "event_seq": 8, "phase": "finished", "execution_id": "ex2",
+                 "call_id": "c_chunk", "tool_name": "move_chunk", "timestamp": 105.1, "success": True},
+            ]) + "\n", encoding="utf-8")
+
+            (run_dir / "agent" / "rounds.jsonl").write_text(json.dumps({
+                "iteration": 0,
+                "started_at": 100.5,
+                "finished_at": 105.5,
+                "input": [{"role": "user", "content": "pick pan"}],
+                "content": "moving",
+                "tool_calls": [
+                    {"id": "c_move", "name": "move", "arguments": {"targets": [{"arm": "arm", "pose": [-0.12, 0.05, 1.04, 0, 0, 0], "gripper": "closed"}]}},
+                    {"id": "c_chunk", "name": "move_chunk", "arguments": {"actions": []}},
+                ],
+                "tool_events": [],
+            }) + "\n", encoding="utf-8")
+
+            tr = trace.build_trace(run_dir)
+            motion = tr["motion"]
+            self.assertEqual(motion["arms"], ["arm"])
+            self.assertEqual(motion["joint_names"]["arm"], ["robot0_joint1", "robot0_joint2", "robot0_joint3"])
+            self.assertEqual([s["step"] for s in motion["samples"]], [0, 10, 11, 12])
+            self.assertEqual(motion["samples"][0]["arms"]["arm"]["joints"], [0.01, -0.16, 0.02])
+            self.assertEqual(len(motion["targets"]), 3)
+            t_move, t_c0, t_c1 = motion["targets"]
+            self.assertEqual(t_move["name"], "move")
+            self.assertEqual(t_move["target_position"], [-0.12, 0.05, 1.04])
+            self.assertEqual(t_move["actual_position"], [-0.14, 0.05, 1.05])
+            self.assertAlmostEqual(t_move["position_error_m"], 0.02236, places=4)
+            self.assertEqual(t_move["target_gripper"], 0.0)
+            self.assertEqual(t_c0["name"], "move_chunk")
+            self.assertEqual(t_c0["target_joints"], [0.14, -0.22, 0.09])
+            self.assertEqual(t_c1["clamped"], True)
+
+    def test_trace_motion_series_parses_legacy_move_chunk_actions(self):
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "libero_legacy_chunks"
+            (run_dir / "agent").mkdir(parents=True)
+            (run_dir / "initial_observation.json").write_text(json.dumps({
+                "captured_at": 100.0,
+                "state": {
+                    "native_steps": 0,
+                    "arms": {"arm": {
+                        "control_pose": {"position": [0.10, 0.20, 0.30], "quaternion": [1, 0, 0, 0]},
+                        "joints": [0.0, -0.1, 0.2],
+                        "gripper": 1.0,
+                    }},
+                },
+            }), encoding="utf-8")
+            (run_dir / "deployment.json").write_text(json.dumps({
+                "started_at": 100.0,
+                "environment": {"arms": [{"name": "arm", "joint_names": ["j1", "j2", "j3"]}]},
+            }), encoding="utf-8")
+            (run_dir / "trajectory.jsonl").write_text("\n".join(json.dumps(r) for r in [
+                # 1) Legacy unclamped abs_eef chunk (2 rows, no feedback.rows, no target_* in feedback.arms)
+                {"type": "ToolExecution", "event_seq": 1, "phase": "started", "execution_id": "ex1",
+                 "call_id": "c_abs", "tool_name": "move_chunk", "timestamp": 101.0,
+                 "arguments": {"actions": [[0.11, 0.20, 0.30, 1, 0, 0, 0, 1.0], [0.12, 0.21, 0.30, 1, 0, 0, 0, 0.0]]}},
+                {"type": "ToolResult", "event_seq": 2, "execution_id": "ex1", "call_id": "c_abs",
+                 "tool_name": "move_chunk", "timestamp": 102.0, "success": True,
+                 "output": {
+                     "state": {"native_steps": 2, "arms": {"arm": {
+                         "control_pose": {"position": [0.12, 0.20, 0.30]}, "joints": [0.1, -0.1, 0.2], "gripper": 0.0,
+                     }}},
+                     "feedback": {
+                         "representation": "abs_eef", "executed_rows": 2, "safety_clamped": False,
+                         "stop_reason": "chunk_completed", "arms": {"arm": {"actual_position": [0.12, 0.20, 0.30]}},
+                     },
+                 }},
+                {"type": "ToolExecution", "event_seq": 3, "phase": "finished", "execution_id": "ex1",
+                 "call_id": "c_abs", "tool_name": "move_chunk", "timestamp": 102.1, "success": True},
+                # 2) Legacy unclamped delta_eef chunk accumulated from step 2's measured pose [0.12, 0.20, 0.30]
+                {"type": "ToolExecution", "event_seq": 4, "phase": "started", "execution_id": "ex2",
+                 "call_id": "c_delta", "tool_name": "move_chunk", "timestamp": 103.0,
+                 "arguments": {"actions": [[0.01, -0.02, 0.03, 0, 0, 0, 0.5]]}},
+                {"type": "ToolResult", "event_seq": 5, "execution_id": "ex2", "call_id": "c_delta",
+                 "tool_name": "move_chunk", "timestamp": 104.0, "success": True,
+                 "output": {
+                     "state": {"native_steps": 3, "arms": {"arm": {
+                         "control_pose": {"position": [0.13, 0.18, 0.33]}, "joints": [0.2, -0.1, 0.2], "gripper": 0.5,
+                     }}},
+                     "feedback": {
+                         "representation": "delta_eef", "executed_rows": 1, "safety_clamped": False,
+                         "stop_reason": "chunk_completed", "arms": {"arm": {"actual_position": [0.13, 0.18, 0.33]}},
+                     },
+                 }},
+                {"type": "ToolExecution", "event_seq": 6, "phase": "finished", "execution_id": "ex2",
+                 "call_id": "c_delta", "tool_name": "move_chunk", "timestamp": 104.1, "success": True},
+                # 3) Legacy clamped joint_abs chunk: must distinguish requested_joints from unknown dispatched target_joints
+                {"type": "ToolExecution", "event_seq": 7, "phase": "started", "execution_id": "ex3",
+                 "call_id": "c_jclamp", "tool_name": "move_chunk", "timestamp": 105.0,
+                 "arguments": {"actions": [[0.9, -0.9, 0.8, 0.25]]}},
+                {"type": "ToolResult", "event_seq": 8, "execution_id": "ex3", "call_id": "c_jclamp",
+                 "tool_name": "move_chunk", "timestamp": 106.0, "success": True,
+                 "output": {
+                     "state": {"native_steps": 4, "arms": {"arm": {
+                         "control_pose": {"position": [0.14, 0.18, 0.34]}, "joints": [0.4, -0.3, 0.4], "gripper": 0.25,
+                     }}},
+                     "feedback": {
+                         "representation": "joint_abs", "executed_rows": 1, "safety_clamped": True,
+                         "stop_reason": "chunk_completed", "arms": {"arm": {"actual_joints": [0.4, -0.3, 0.4]}},
+                     },
+                 }},
+                {"type": "ToolExecution", "event_seq": 9, "phase": "finished", "execution_id": "ex3",
+                 "call_id": "c_jclamp", "tool_name": "move_chunk", "timestamp": 106.1, "success": True},
+                # 4) Legacy rejected chunk with executed_rows == 0 must emit no targets
+                {"type": "ToolExecution", "event_seq": 10, "phase": "started", "execution_id": "ex4",
+                 "call_id": "c_rej", "tool_name": "move_chunk", "timestamp": 107.0,
+                 "arguments": {"actions": [[0.5, 0.5, 0.5, 1, 0, 0, 0, 1.0]]}},
+                {"type": "ToolResult", "event_seq": 11, "execution_id": "ex4", "call_id": "c_rej",
+                 "tool_name": "move_chunk", "timestamp": 107.2, "success": False,
+                 "output": {
+                     "state": {"native_steps": 4, "arms": {"arm": {
+                         "control_pose": {"position": [0.14, 0.18, 0.34]}, "joints": [0.4, -0.3, 0.4], "gripper": 0.25,
+                     }}},
+                     "feedback": {"representation": "abs_eef", "executed_rows": 0, "stop_reason": "execution_error"},
+                 }},
+                {"type": "ToolExecution", "event_seq": 12, "phase": "finished", "execution_id": "ex4",
+                 "call_id": "c_rej", "tool_name": "move_chunk", "timestamp": 107.3, "success": False},
+            ]) + "\n", encoding="utf-8")
+            (run_dir / "agent" / "rounds.jsonl").write_text(json.dumps({
+                "iteration": 0, "started_at": 100.5, "finished_at": 107.5,
+                "input": [{"role": "user", "content": "test legacy chunks"}],
+                "content": "running chunks",
+                "tool_calls": [
+                    {"id": "c_abs", "name": "move_chunk", "arguments": {"actions": [[0.11, 0.20, 0.30, 1, 0, 0, 0, 1.0], [0.12, 0.21, 0.30, 1, 0, 0, 0, 0.0]]}},
+                    {"id": "c_delta", "name": "move_chunk", "arguments": {"actions": [[0.01, -0.02, 0.03, 0, 0, 0, 0.5]]}},
+                    {"id": "c_jclamp", "name": "move_chunk", "arguments": {"actions": [[0.9, -0.9, 0.8, 0.25]]}},
+                    {"id": "c_rej", "name": "move_chunk", "arguments": {"actions": [[0.5, 0.5, 0.5, 1, 0, 0, 0, 1.0]]}},
+                ],
+                "tool_events": [],
+            }) + "\n", encoding="utf-8")
+
+            tr = trace.build_trace(run_dir)
+            targets = tr["motion"]["targets"]
+            self.assertEqual(len(targets), 4)
+            # abs_eef row 0 & row 1
+            self.assertEqual(targets[0]["step"], 1)
+            self.assertEqual(targets[0]["target_position"], [0.11, 0.20, 0.30])
+            self.assertEqual(targets[0]["target_source"], "requested")
+            self.assertEqual(targets[1]["step"], 2)
+            self.assertEqual(targets[1]["target_position"], [0.12, 0.21, 0.30])
+            self.assertAlmostEqual(targets[1]["position_error_m"], 0.01, places=4)
+            # delta_eef accumulated from step 2 actual [0.12, 0.20, 0.30]
+            self.assertEqual(targets[2]["step"], 3)
+            self.assertEqual(targets[2]["target_position"], [0.13, 0.18, 0.33])
+            self.assertAlmostEqual(targets[2]["position_error_m"], 0.0, places=4)
+            # clamped joint_abs: requested_joints preserved, dispatched target_joints & joint_error_rad omitted, gripper exact
+            self.assertEqual(targets[3]["step"], 4)
+            self.assertTrue(targets[3]["clamped"])
+            self.assertIsNone(targets[3]["target_joints"])
+            self.assertEqual(targets[3]["requested_joints"], [0.9, -0.9, 0.8])
+            self.assertIsNone(targets[3]["joint_error_rad"])
+            self.assertEqual(targets[3]["target_gripper"], 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

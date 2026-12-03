@@ -962,6 +962,11 @@ class MoveChunkChecks(unittest.TestCase):
         self.assertEqual(sent[0].arms["arm"].gripper, 0.0)
         self.assertEqual(sent[1].arms["arm"].gripper, 1.0)
         self.assertEqual(out.extra["executed_rows"], 2)
+        rows = out.extra["feedback"]["rows"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["arms"]["arm"]["target_joints"], [0.01, 0.02])
+        self.assertEqual(rows[0]["arms"]["arm"]["target_gripper"], 0.0)
+        self.assertEqual(rows[1]["arms"]["arm"]["target_gripper"], 1.0)
 
     def test_move_chunk_partial_physical_receipts_and_cancellation(self):
         import threading

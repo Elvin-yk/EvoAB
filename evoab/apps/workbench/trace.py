@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import re
 import time
 from collections.abc import Callable
@@ -368,24 +369,45 @@ def _robot_summary(output: Any) -> dict[str, Any]:
     arms = {}
     for name, arm in ((state.get("arms") or {}).items()):
         pose = (arm.get("control_pose") or {}).get("position")
-        arms[name] = {"position": pose, "gripper": arm.get("gripper")}
+        quat = (arm.get("control_pose") or {}).get("quaternion")
+        joints = arm.get("joints")
+        arms[name] = {
+            "position": pose,
+            "quaternion": quat,
+            "joints": list(joints) if isinstance(joints, list) else None,
+            "gripper": arm.get("gripper"),
+        }
     errors = {}
     for name, arm in ((feedback.get("arms") or {}).items()):
-        errors[name] = {k: arm.get(k) for k in ("position_error_m", "orientation_error_rad", "pose_reached",
-                                               "target_position", "actual_position", "opening_status")}
+        errors[name] = {
+            k: arm.get(k)
+            for k in (
+                "position_error_m",
+                "orientation_error_rad",
+                "pose_reached",
+                "target_position",
+                "actual_position",
+                "target_joints",
+                "actual_joints",
+                "joint_error_rad",
+                "target_gripper",
+                "opening_status",
+            )
+        }
     return {
         "native_steps": state.get("native_steps"),
         "ended": state.get("ended"),
         "remaining_steps": output.get("remaining_steps"),
         "steps_executed": feedback.get("steps_executed"),
         "representation": feedback.get("representation") or output.get("representation"),
-        "requested_rows": feedback.get("requested_rows") or output.get("requested_rows"),
-        "executed_rows": feedback.get("executed_rows") or output.get("executed_rows"),
+        "requested_rows": feedback["requested_rows"] if "requested_rows" in feedback else output.get("requested_rows"),
+        "executed_rows": feedback["executed_rows"] if "executed_rows" in feedback else output.get("executed_rows"),
         "safety_clamped": feedback.get("safety_clamped") if "safety_clamped" in feedback else output.get("safety_clamped"),
         "stop_reason": feedback.get("stop_reason"),
         "pose_reached": feedback.get("pose_reached"),
         "arms": arms,
         "arm_feedback": errors,
+        "rows": feedback.get("rows") if isinstance(feedback.get("rows"), list) else None,
         "snapshot_id": output.get("snapshot_id"),
         "cameras": output.get("image_cameras"),
         "error": output.get("error"),
@@ -396,14 +418,549 @@ def _robot_summary(output: Any) -> dict[str, Any]:
 
 
 def _frame_arms(state: dict[str, Any] | None) -> dict[str, Any]:
-    """Per-arm end-effector position and gripper reading from a snapshot state."""
+    """Per-arm end-effector pose, joint angles, and gripper reading from a snapshot state."""
     arms = {}
     for name, arm in ((state or {}).get("arms") or {}).items():
         if not isinstance(arm, dict):
             continue
-        pose = (arm.get("control_pose") or {}).get("position")
-        arms[name] = {"position": pose, "gripper": arm.get("gripper")}
+        control_pose = arm.get("control_pose") or {}
+        pose = control_pose.get("position")
+        quat = control_pose.get("quaternion")
+        joints = arm.get("joints")
+        arms[name] = {
+            "position": list(pose) if isinstance(pose, list) else None,
+            "quaternion": list(quat) if isinstance(quat, list) else None,
+            "joints": [float(v) for v in joints] if isinstance(joints, list) else None,
+            "gripper": arm.get("gripper"),
+            "gripper_command": arm.get("gripper_command"),
+        }
     return arms
+
+
+def _arm_joint_names(
+    result: dict[str, Any] | None,
+    deployment: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    """Resolve per-arm joint names from episode identity, deployment, or SessionOpened event."""
+    sources = [
+        ((result or {}).get("episode_identity") or {}).get("environment"),
+        (deployment.get("environment") if isinstance(deployment, dict) else None),
+        ((deployment.get("episode_identity") or {}).get("environment") if isinstance(deployment, dict) else None),
+    ]
+    for ev in events:
+        if ev.get("type") == "SessionOpened":
+            desc = ev.get("description") or {}
+            sources.append(desc.get("environment") if isinstance(desc, dict) else None)
+            sources.append(ev.get("environment"))
+            break
+    joint_names: dict[str, list[str]] = {}
+    for env in sources:
+        if not isinstance(env, dict):
+            continue
+        for arm in env.get("arms") or []:
+            if not isinstance(arm, dict) or not arm.get("name"):
+                continue
+            names = arm.get("joint_names")
+            if isinstance(names, list) and names and arm["name"] not in joint_names:
+                joint_names[str(arm["name"])] = [str(n) for n in names]
+    return joint_names
+
+
+def _finite_floats(values: Any) -> list[float] | None:
+    """Return a list of finite floats when ``values`` is a non-empty numeric list, else None."""
+    if not isinstance(values, list) or not values:
+        return None
+    out: list[float] = []
+    for v in values:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return None
+        out.append(float(v))
+    return out
+
+
+def _latest_measured_position(
+    samples_by_key: dict[tuple[int, int], dict[str, Any]],
+    arm_name: str,
+    max_step: int | None,
+) -> list[float] | None:
+    """Find the most recent measured 3D position for ``arm_name`` at or before ``max_step``."""
+    best_step = -1
+    best_pos: list[float] | None = None
+    for sample in samples_by_key.values():
+        s_step = sample["step"]
+        if max_step is not None and s_step > max_step:
+            continue
+        pos = ((sample.get("arms") or {}).get(arm_name) or {}).get("position")
+        if isinstance(pos, list) and len(pos) >= 3 and s_step >= best_step:
+            best_step = s_step
+            best_pos = [float(v) for v in pos[:3]]
+    return best_pos
+
+
+def _legacy_chunk_targets(
+    *,
+    actions: list[Any],
+    representation: str | None,
+    arm_st: dict[str, Any],
+    arm_order: list[str],
+    samples_by_key: dict[tuple[int, int], dict[str, Any]],
+    call_id: str,
+    round_idx: int | None,
+    end_step: int,
+    steps_exec: int | None,
+    t_fin: Any,
+    clamped: bool,
+    stop_reason: Any,
+    note_arm: Callable[[str], None],
+) -> list[dict[str, Any]]:
+    """Recover per-row targets from legacy ``move_chunk`` ``arguments.actions``.
+
+    Older runs pre-date ``feedback.rows``. When ``safety_clamped`` is False,
+    the requested rows match what was dispatched; when ``safety_clamped`` is
+    True, the post-clamp pose/joint targets cannot be reconstructed from
+    arguments alone, so pre-clamp values are recorded under ``requested_*``
+    while leaving dispatched ``target_position`` / ``target_joints`` and error
+    metrics unset (gripper openings are never clamped by pose/joint limits).
+    """
+    rep = str(representation or "").strip()
+    if rep not in ("abs_eef", "delta_eef", "joint_abs"):
+        return []
+    n_exec = len(actions) if steps_exec is None else max(0, steps_exec)
+    exec_actions = actions[:n_exec]
+    if not exec_actions:
+        return []
+
+    default_arm = next(iter(arm_st.keys()), None) or (arm_order[0] if arm_order else "arm")
+    start_step = max(0, end_step - len(exec_actions))
+
+    # Index measured samples by step for exact-step actual lookups.
+    measured_by_step: dict[int, dict[str, Any]] = {}
+    for sample in samples_by_key.values():
+        measured_by_step[sample["step"]] = sample.get("arms") or {}
+
+    delta_cursor: dict[str, list[float] | None] = {}
+    parsed: list[dict[str, Any]] = []
+    for idx, raw_row in enumerate(exec_actions):
+        rstep = start_step + idx + 1
+        if isinstance(raw_row, dict):
+            row_map = {str(k): v for k, v in raw_row.items() if isinstance(v, list)}
+        elif isinstance(raw_row, list):
+            row_map = {default_arm: raw_row}
+        else:
+            continue
+
+        is_final = idx == len(exec_actions) - 1
+        step_measured = measured_by_step.get(rstep) or {}
+        for arm_name, vec in row_map.items():
+            nums = _finite_floats(vec)
+            if not nums:
+                continue
+            note_arm(arm_name)
+
+            req_pos: list[float] | None = None
+            req_joints: list[float] | None = None
+            req_grip: float | None = None
+            if rep == "abs_eef":
+                if len(nums) < 8:
+                    continue
+                req_pos = nums[:3]
+                req_grip = nums[7]
+            elif rep == "delta_eef":
+                if len(nums) < 7:
+                    continue
+                if arm_name not in delta_cursor:
+                    delta_cursor[arm_name] = _latest_measured_position(samples_by_key, arm_name, start_step)
+                base_pos = delta_cursor[arm_name]
+                if base_pos is not None:
+                    req_pos = [round(base_pos[j] + nums[j], 5) for j in range(3)]
+                    delta_cursor[arm_name] = req_pos
+                req_grip = nums[6]
+            elif rep == "joint_abs":
+                if len(nums) < 2:
+                    continue
+                req_joints = nums[:-1]
+                req_grip = nums[-1]
+
+            act_src = (arm_st.get(arm_name) or {}) if is_final else (step_measured.get(arm_name) or {})
+            act_pos = act_src.get("position")
+            act_joints = act_src.get("joints")
+            act_grip = act_src.get("gripper")
+
+            tgt_pos = None if clamped else req_pos
+            tgt_joints = None if clamped else req_joints
+            pos_err = None
+            if tgt_pos is not None and isinstance(act_pos, list) and len(act_pos) >= 3:
+                pos_err = round(
+                    sum((float(a) - float(b)) ** 2 for a, b in zip(tgt_pos[:3], act_pos[:3])) ** 0.5,
+                    5,
+                )
+            j_err = None
+            if tgt_joints is not None and isinstance(act_joints, list) and len(tgt_joints) == len(act_joints) and tgt_joints:
+                j_err = round(max(abs(float(a) - float(b)) for a, b in zip(tgt_joints, act_joints)), 5)
+
+            parsed.append({
+                "call_id": call_id,
+                "round": round_idx,
+                "name": "move_chunk",
+                "representation": rep,
+                "step": rstep,
+                "start_step": max(0, rstep - 1),
+                "t": t_fin,
+                "arm": arm_name,
+                "target_source": "requested",
+                "target_position": tgt_pos,
+                "requested_position": req_pos if clamped else None,
+                "actual_position": [float(v) for v in act_pos[:3]] if isinstance(act_pos, list) and len(act_pos) >= 3 else None,
+                "position_error_m": pos_err,
+                "target_joints": tgt_joints,
+                "requested_joints": req_joints if clamped else None,
+                "actual_joints": [float(v) for v in act_joints] if isinstance(act_joints, list) and act_joints else None,
+                "joint_error_rad": j_err,
+                "target_gripper": req_grip,
+                "actual_gripper": float(act_grip) if act_grip is not None else None,
+                "clamped": clamped,
+                "pose_reached": None,
+                "stop_reason": stop_reason,
+            })
+    return parsed
+
+
+def _motion_series(
+    run_dir: Path,
+    frames: list[dict[str, Any]],
+    calls: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    result: dict[str, Any] | None,
+    deployment: dict[str, Any],
+) -> dict[str, Any]:
+    """Build synchronized actual-vs-target pose, joint-angle, and gripper series for Studio."""
+    joint_names = _arm_joint_names(result, deployment, events)
+    arm_order: list[str] = list(joint_names.keys())
+
+    def _note_arm(name: str) -> None:
+        if name and name not in arm_order:
+            arm_order.append(name)
+
+    # 1. Actual measured samples from frames (and Step 0 initial_observation.json when needed).
+    samples_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    for idx, frame in enumerate(frames):
+        arms_data = frame.get("arms") or {}
+        if not arms_data:
+            continue
+        step = frame.get("steps")
+        if step is None:
+            continue
+        step_int = int(step)
+        clean_arms: dict[str, Any] = {}
+        for name, arm in arms_data.items():
+            if not isinstance(arm, dict):
+                continue
+            pos = arm.get("position")
+            joints = arm.get("joints")
+            if not (isinstance(pos, list) and len(pos) >= 3) and not (isinstance(joints, list) and joints):
+                continue
+            _note_arm(name)
+            clean_arms[name] = {
+                "position": [float(v) for v in pos[:3]] if isinstance(pos, list) and len(pos) >= 3 else None,
+                "joints": [float(v) for v in joints] if isinstance(joints, list) and joints else None,
+                "gripper": float(arm["gripper"]) if arm.get("gripper") is not None else None,
+            }
+        if not clean_arms:
+            continue
+        t_val = frame.get("t")
+        key = (step_int, idx)
+        samples_by_key[key] = {
+            "step": step_int,
+            "t": t_val,
+            "frame_idx": idx,
+            "arms": clean_arms,
+        }
+
+    # Include Step 0 initial_observation.json if frames don't already cover step 0.
+    has_step_zero = any(s["step"] == 0 for s in samples_by_key.values())
+    if not has_step_zero:
+        init_obs = _read_contained_json(run_dir, "initial_observation.json")
+        if isinstance(init_obs, dict) and isinstance(init_obs.get("state"), dict):
+            init_arms = _frame_arms(init_obs["state"])
+            clean_init = {}
+            for name, arm in init_arms.items():
+                pos = arm.get("position")
+                joints = arm.get("joints")
+                if not (isinstance(pos, list) and len(pos) >= 3) and not (isinstance(joints, list) and joints):
+                    continue
+                _note_arm(name)
+                clean_init[name] = {
+                    "position": [float(v) for v in pos[:3]] if isinstance(pos, list) and len(pos) >= 3 else None,
+                    "joints": [float(v) for v in joints] if isinstance(joints, list) and joints else None,
+                    "gripper": float(arm["gripper"]) if arm.get("gripper") is not None else None,
+                }
+            if clean_init:
+                step0 = int((init_obs.get("state") or {}).get("native_steps") or 0)
+                samples_by_key[(step0, -1)] = {
+                    "step": step0,
+                    "t": init_obs.get("captured_at"),
+                    "frame_idx": 0 if (frames and frames[0].get("steps") == step0) else None,
+                    "arms": clean_init,
+                }
+
+    # 2. Commanded targets vs actual outcomes from every move / move_chunk call (including run_code nested calls).
+    flat_calls: list[tuple[dict[str, Any], int | None]] = []
+    for call in calls:
+        flat_calls.append((call, call.get("round")))
+        for nested in call.get("nested") or []:
+            if isinstance(nested, dict):
+                flat_calls.append((nested, call.get("round")))
+
+    targets: list[dict[str, Any]] = []
+    seen_steps = {s["step"] for s in samples_by_key.values()}
+    synth_idx = 1_000_000
+
+    for call, round_idx in flat_calls:
+        cname = call.get("name")
+        if cname not in ("move", "move_chunk"):
+            continue
+        robot = call.get("robot") or {}
+        args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+        end_step = robot.get("native_steps")
+        steps_exec = robot.get("steps_executed") or robot.get("executed_rows") or 0
+        start_step = max(0, int(end_step) - int(steps_exec)) if end_step is not None else None
+        t_fin = call.get("finished_at") or call.get("started_at")
+        call_id = call.get("call_id") or call.get("transport_id") or ""
+
+        # Prefer per-step row trace for move_chunk when available.
+        rows = robot.get("rows")
+        if cname == "move_chunk" and isinstance(rows, list) and rows:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                rstep = row.get("step")
+                if rstep is None:
+                    continue
+                rstep_int = int(rstep)
+                row_arms = row.get("arms") or {}
+                sample_arms: dict[str, Any] = {}
+                for arm_name, ainfo in row_arms.items():
+                    if not isinstance(ainfo, dict):
+                        continue
+                    _note_arm(arm_name)
+                    act_pos = ainfo.get("actual_position")
+                    act_j = ainfo.get("actual_joints")
+                    if (isinstance(act_pos, list) and len(act_pos) >= 3) or (isinstance(act_j, list) and act_j):
+                        sample_arms[arm_name] = {
+                            "position": [float(v) for v in act_pos[:3]] if isinstance(act_pos, list) and len(act_pos) >= 3 else None,
+                            "joints": [float(v) for v in act_j] if isinstance(act_j, list) and act_j else None,
+                            "gripper": float(ainfo["actual_gripper"]) if ainfo.get("actual_gripper") is not None else None,
+                        }
+                    targets.append({
+                        "call_id": call_id,
+                        "round": round_idx,
+                        "name": cname,
+                        "representation": robot.get("representation"),
+                        "step": rstep_int,
+                        "start_step": max(0, rstep_int - 1),
+                        "t": t_fin,
+                        "arm": arm_name,
+                        "target_source": "dispatched",
+                        "target_position": ainfo.get("target_position"),
+                        "actual_position": act_pos,
+                        "position_error_m": ainfo.get("position_error_m"),
+                        "target_joints": ainfo.get("target_joints"),
+                        "actual_joints": act_j,
+                        "joint_error_rad": ainfo.get("joint_error_rad"),
+                        "target_gripper": ainfo.get("target_gripper"),
+                        "actual_gripper": ainfo.get("actual_gripper"),
+                        "clamped": bool(row.get("clamped")),
+                        "pose_reached": None,
+                        "stop_reason": robot.get("stop_reason"),
+                    })
+                if sample_arms and rstep_int not in seen_steps:
+                    seen_steps.add(rstep_int)
+                    synth_idx += 1
+                    samples_by_key[(rstep_int, synth_idx)] = {
+                        "step": rstep_int,
+                        "t": t_fin,
+                        "frame_idx": None,
+                        "arms": sample_arms,
+                    }
+            continue
+
+        # Legacy move_chunk without per-row feedback or feedback target fields: parse arguments.actions.
+        arm_fb = robot.get("arm_feedback") or {}
+        arm_st = robot.get("arms") or {}
+        has_fb_targets = any(
+            isinstance(fb, dict) and (
+                fb.get("target_position") is not None
+                or fb.get("target_joints") is not None
+                or fb.get("target_gripper") is not None
+            )
+            for fb in arm_fb.values()
+        )
+        raw_actions = args.get("actions")
+        if cname == "move_chunk" and not has_fb_targets and isinstance(raw_actions, list) and raw_actions and end_step is not None:
+            end_step_int = int(end_step)
+            raw_exec_count = robot.get("executed_rows")
+            if raw_exec_count is None:
+                raw_exec_count = robot.get("steps_executed")
+            legacy_targets = _legacy_chunk_targets(
+                actions=raw_actions,
+                representation=robot.get("representation"),
+                arm_st=arm_st,
+                arm_order=arm_order,
+                samples_by_key=samples_by_key,
+                call_id=call_id,
+                round_idx=round_idx,
+                end_step=end_step_int,
+                steps_exec=int(raw_exec_count) if raw_exec_count is not None else None,
+                t_fin=t_fin,
+                clamped=bool(robot.get("safety_clamped")),
+                stop_reason=robot.get("stop_reason"),
+                note_arm=_note_arm,
+            )
+            targets.extend(legacy_targets)
+            sample_arms = {}
+            for arm_name, st_a in arm_st.items():
+                if not isinstance(st_a, dict):
+                    continue
+                act_pos = st_a.get("position")
+                act_joints = st_a.get("joints")
+                act_grip = st_a.get("gripper")
+                if (isinstance(act_pos, list) and len(act_pos) >= 3) or (isinstance(act_joints, list) and act_joints):
+                    _note_arm(arm_name)
+                    sample_arms[arm_name] = {
+                        "position": [float(v) for v in act_pos[:3]] if isinstance(act_pos, list) and len(act_pos) >= 3 else None,
+                        "joints": [float(v) for v in act_joints] if isinstance(act_joints, list) and act_joints else None,
+                        "gripper": float(act_grip) if act_grip is not None else None,
+                    }
+            if sample_arms and end_step_int not in seen_steps:
+                seen_steps.add(end_step_int)
+                synth_idx += 1
+                samples_by_key[(end_step_int, synth_idx)] = {
+                    "step": end_step_int,
+                    "t": t_fin,
+                    "frame_idx": None,
+                    "arms": sample_arms,
+                }
+            continue
+
+        # Standard move (or move_chunk with final feedback target fields): extract per-arm target vs actual.
+        arg_targets: dict[str, dict[str, Any]] = {}
+        raw_arg_targets = args.get("targets")
+        if isinstance(raw_arg_targets, list):
+            for entry in raw_arg_targets:
+                if isinstance(entry, dict):
+                    aname = str(entry.get("arm") or (arm_order[0] if arm_order else "arm"))
+                    arg_targets[aname] = entry
+        elif isinstance(raw_arg_targets, dict):
+            for aname, entry in raw_arg_targets.items():
+                if isinstance(entry, dict):
+                    arg_targets[str(aname)] = entry
+
+        arm_keys = list(dict.fromkeys([*arm_fb.keys(), *arg_targets.keys(), *arm_st.keys()]))
+        if not arm_keys or end_step is None:
+            continue
+        end_step_int = int(end_step)
+        sample_arms = {}
+        for arm_name in arm_keys:
+            fb_a = arm_fb.get(arm_name) or {}
+            st_a = arm_st.get(arm_name) or {}
+            arg_a = arg_targets.get(arm_name) or {}
+            tgt_pos = fb_a.get("target_position")
+            if tgt_pos is None:
+                raw_pose = arg_a.get("pose")
+                if isinstance(raw_pose, list) and len(raw_pose) >= 3:
+                    tgt_pos = [float(v) for v in raw_pose[:3]]
+                elif isinstance(raw_pose, dict) and isinstance(raw_pose.get("position"), list) and len(raw_pose["position"]) >= 3:
+                    tgt_pos = [float(v) for v in raw_pose["position"][:3]]
+                elif isinstance(arg_a.get("position"), list) and len(arg_a["position"]) >= 3:
+                    tgt_pos = [float(v) for v in arg_a["position"][:3]]
+            tgt_joints = fb_a.get("target_joints")
+            if tgt_joints is None and isinstance(arg_a.get("joints"), list) and arg_a["joints"]:
+                tgt_joints = [float(v) for v in arg_a["joints"]]
+            tgt_grip = fb_a.get("target_gripper")
+            if tgt_grip is None and arg_a.get("gripper") is not None:
+                raw_g = arg_a.get("gripper")
+                if isinstance(raw_g, str):
+                    g_key = raw_g.strip().lower()
+                    tgt_grip = 1.0 if g_key == "open" else (0.0 if g_key in ("close", "closed") else None)
+                else:
+                    tgt_grip = raw_g
+            act_pos = fb_a.get("actual_position") or st_a.get("position")
+            act_joints = fb_a.get("actual_joints") or st_a.get("joints")
+            act_grip = st_a.get("gripper")
+            pos_err = fb_a.get("position_error_m")
+            if pos_err is None and isinstance(tgt_pos, list) and isinstance(act_pos, list) and len(tgt_pos) >= 3 and len(act_pos) >= 3:
+                pos_err = round(
+                    sum((float(a) - float(b)) ** 2 for a, b in zip(tgt_pos[:3], act_pos[:3])) ** 0.5,
+                    5,
+                )
+            j_err = fb_a.get("joint_error_rad")
+            if j_err is None and isinstance(tgt_joints, list) and isinstance(act_joints, list) and len(tgt_joints) == len(act_joints) and tgt_joints:
+                j_err = round(max(abs(float(a) - float(b)) for a, b in zip(tgt_joints, act_joints)), 5)
+            _note_arm(arm_name)
+            if (isinstance(act_pos, list) and len(act_pos) >= 3) or (isinstance(act_joints, list) and act_joints):
+                sample_arms[arm_name] = {
+                    "position": [float(v) for v in act_pos[:3]] if isinstance(act_pos, list) and len(act_pos) >= 3 else None,
+                    "joints": [float(v) for v in act_joints] if isinstance(act_joints, list) and act_joints else None,
+                    "gripper": float(act_grip) if act_grip is not None else None,
+                }
+            if tgt_pos is not None or tgt_joints is not None or tgt_grip is not None:
+                from_fb = (
+                    fb_a.get("target_position") is not None
+                    or fb_a.get("target_joints") is not None
+                    or fb_a.get("target_gripper") is not None
+                )
+                targets.append({
+                    "call_id": call_id,
+                    "round": round_idx,
+                    "name": cname,
+                    "representation": robot.get("representation"),
+                    "step": end_step_int,
+                    "start_step": start_step,
+                    "t": t_fin,
+                    "arm": arm_name,
+                    "target_source": "dispatched" if from_fb else "requested",
+                    "target_position": [float(v) for v in tgt_pos[:3]] if isinstance(tgt_pos, list) and len(tgt_pos) >= 3 else None,
+                    "actual_position": [float(v) for v in act_pos[:3]] if isinstance(act_pos, list) and len(act_pos) >= 3 else None,
+                    "position_error_m": float(pos_err) if pos_err is not None else None,
+                    "target_joints": [float(v) for v in tgt_joints] if isinstance(tgt_joints, list) and tgt_joints else None,
+                    "actual_joints": [float(v) for v in act_joints] if isinstance(act_joints, list) and act_joints else None,
+                    "joint_error_rad": float(j_err) if j_err is not None else None,
+                    "target_gripper": float(tgt_grip) if not isinstance(tgt_grip, bool) and isinstance(tgt_grip, (int, float)) else None,
+                    "actual_gripper": float(act_grip) if act_grip is not None else None,
+                    "clamped": bool(robot.get("safety_clamped")),
+                    "pose_reached": fb_a.get("pose_reached") if "pose_reached" in fb_a else robot.get("pose_reached"),
+                    "stop_reason": robot.get("stop_reason"),
+                })
+        if sample_arms and end_step_int not in seen_steps:
+            seen_steps.add(end_step_int)
+            synth_idx += 1
+            samples_by_key[(end_step_int, synth_idx)] = {
+                "step": end_step_int,
+                "t": t_fin,
+                "frame_idx": None,
+                "arms": sample_arms,
+            }
+
+    samples = [samples_by_key[k] for k in sorted(samples_by_key)]
+    # Fill missing joint_names with generic J1..Jn when samples have joints.
+    for arm_name in arm_order:
+        if arm_name not in joint_names:
+            first_j = next(
+                (s["arms"][arm_name]["joints"] for s in samples
+                 if arm_name in s["arms"] and s["arms"][arm_name].get("joints")),
+                None,
+            )
+            if first_j:
+                joint_names[arm_name] = [f"J{i + 1}" for i in range(len(first_j))]
+
+    targets.sort(key=lambda item: (item["step"], item["t"] or 0.0))
+    return {
+        "arms": arm_order,
+        "joint_names": joint_names,
+        "samples": samples,
+        "targets": targets,
+    }
 
 
 def _safe_run_relpath(run_dir: Path, candidate: str) -> str | None:
@@ -1325,6 +1882,7 @@ def build_trace(run_dir: Path, *, live: bool | Callable[[], bool] | None = None)
         "rounds": rounds,
         "calls": calls,
         "frames": frames,
+        "motion": _motion_series(run_dir, frames, calls, events, result, deployment),
         "ending": ending,
     }
 
