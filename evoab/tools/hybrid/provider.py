@@ -78,11 +78,15 @@ class HybridTools(ToolProvider):
         decision = (chunk.get("decision") or {}) if chunk else {}
         assessment = decision.get("assessment") or {}
         images, metadata, image_error = [], {}, None
+        snapshot = self.episode.latest_snapshot
         try:
-            if self.episode.latest_snapshot is not None:
-                images = snapshot_images(self.episode.env, self.episode.latest_snapshot, mirror=self.episode.artifact_mirror)
+            if (summary["acknowledged_commands"] and not summary["execution_uncertain"]
+                    and self.episode.description.environment.cameras):
+                snapshot = self.episode.observation()
+            if snapshot is not None:
+                images = snapshot_images(self.episode.env, snapshot, mirror=self.episode.artifact_mirror)
                 if images:
-                    metadata = snapshot_metadata(self.episode.latest_snapshot, [image.name for image in images],
+                    metadata = snapshot_metadata(snapshot, [image.name for image in images],
                                                  mirror=self.episode.artifact_mirror)
         except Exception as error:  # noqa: BLE001 - surface optional image persistence failures
             image_error = f"{type(error).__name__}: {error}"

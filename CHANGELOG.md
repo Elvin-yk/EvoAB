@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- Share sampled capsule clearance across OpenArm and R1 Lite
+  `check_move_feasibility`. R1 Lite MuJoCo enables the profile with its
+  pose-path check. Calibrated stock hardware can enable the profile with
+  `[kinematics].capsule_self_collision`.
+
+- OpenArm `check_move_feasibility` checks sampled paths for overlap between
+  configured rigid links of the active arm. A `self_collision` failure reports
+  the link pair, signed clearance in metres, and fraction of the failed
+  waypoint segment.
+
+- Decouple `POST /steps` motion receipts from synchronous camera capture and
+  PNG encoding: `EnvironmentService` now publishes sampled step snapshots
+  asynchronously off the step path (flushing before `finish`), supports native
+  compressed camera frames (`image/jpeg`, `image/png`, `image/webp`) without
+  re-encoding, and splits R1 Lite ROS 2 hardware cameras into a dedicated
+  `--cameras-only` reader with 400 ms `image_recording_stride`.
+
+- Expose one simulator-independent pose-path validation API for configured
+  R1 Lite and OpenArm models. OpenArm uses RuboClaw IK/FK outside Gazebo.
+
+- Add OpenArm 2.0 Gazebo pose-path feasibility through the shared
+  `check_move_feasibility` tool, alongside the existing R1 Lite backends.
+  Select the OpenArm simulator with `--robot openarm --backend gazebo`.
+
+- Remove the seven model-facing background job controls. Session calls now
+  return completed results. Remove `job_tools` from custom recipes; explicit
+  SDK submission and internal resource scheduling remain available.
+
+- Archive the robot skill library outside the installed package. Remove the
+  runtime skill capability and `EVOAB_SKILLS_DIR`. Remove `skills` from custom
+  recipe capabilities and episode carry settings; program carry still works.
+
 - Improve default `agent` harness token efficiency and grasp reliability:
   - Switch `evoab/methods/agent/method.yaml` to synchronous `execution.return_mode: immediate` (removing redundant `wait_for_tool` rounds by default; recipes that need asynchronous `@jobs` tools can declare `execution.return_mode: background` with `job_tools`).
   - Measure and publish each embodiment's exact local finger closing axis directly from MuJoCo (LIBERO) and PyBullet (CALVIN) in Layer 2 (`Embodiment`) prompts, and update `grasp-geometry/references/contact-calculation.md` to derive the closing axis dynamically instead of assuming `local Y`.

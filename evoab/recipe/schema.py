@@ -3,7 +3,7 @@
 A recipe is the single source of truth for a run's configuration. Every role runs
 on EvoAB's unified tool-calling agent: motion (``move`` and direct action chunks
 ``move_chunk``), continuous code authoring/execution (``write_code``, ``run_code``),
-scene perception, skills, external policies, delegation and episode completion are
+scene perception, external policies, delegation and episode completion are
 all composable capabilities (tools). Turning off all capabilities except ``move``
 or ``move_chunk`` naturally yields Direct Control inside the same unified loop.
 """
@@ -68,8 +68,6 @@ class Role(Spec):
     description: str = ""
     brain: Brain = Field(default_factory=Brain)
     capabilities: list[Capability] = Field(default_factory=list)
-    # None inherits the executor's controls. An empty list requests completed results.
-    job_tools: list[str] | None = None
     style: Style = "full"
     initial_observation: bool = False
     prompt: PromptSpec = Field(default_factory=PromptSpec)
@@ -83,11 +81,6 @@ class Role(Spec):
 
     @model_validator(mode="after")
     def check_role_consistency(self):
-        if self.job_tools is not None:
-            from evoab.tools.selection import TOOL_GROUPS
-
-            if set(self.job_tools) - set(TOOL_GROUPS["@jobs"]):
-                raise ValueError("job_tools must select executor controls from @jobs")
         ids = [capability.id for capability in self.capabilities]
         if len(set(ids)) != len(ids):
             raise ValueError("a role selects each capability at most once")
@@ -101,7 +94,7 @@ class Experience(Spec):
     """What a sequence of episodes carries forward."""
 
     repeat: int = Field(default=1, ge=1, le=1000)
-    carry: list[Literal["skills", "programs"]] = Field(default_factory=list)
+    carry: list[Literal["programs"]] = Field(default_factory=list)
     keep: Literal["success", "always"] = "success"
     stop_on_success: bool = False
 
@@ -112,7 +105,7 @@ class Loop(Spec):
 
 
 class ExecutionSpec(Spec):
-    return_mode: Literal["immediate", "background"] = "background"
+    return_mode: Literal["immediate", "background"] = "immediate"
     resource_scheduling: Literal["per-resource", "global-serial"] = "per-resource"
     # None selects the integration's mode (IntegrationSpec.execution_mode).
     mode: Literal["parallel", "replanning"] | None = None
@@ -156,15 +149,9 @@ class Recipe(Spec):
                 raise ValueError(f"invalid role name {name!r}")
         if self.loop.entry not in self.roles:
             raise ValueError(f"loop.entry names an unknown role {self.loop.entry!r}")
-        if self.execution.return_mode != "background" and any(role.job_tools for role in self.roles.values()):
-            raise ValueError("job tools require execution.return_mode: background")
         entry = self.roles[self.loop.entry]
         if "programs" in self.loop.episodes.carry and entry.capability("code") is None:
             raise ValueError("carrying programs requires the entry role's code capability")
-        if "skills" in self.loop.episodes.carry:
-            skills = entry.capability("skills")
-            if skills is None or not skills.options.get("write"):
-                raise ValueError("carrying skills requires the entry role's skills capability with write: true")
         reachable = {self.loop.entry}
         frontier = [self.loop.entry]
         while frontier:
@@ -210,7 +197,7 @@ def get_path(data: dict, path: str) -> Any:
 
 
 def _list_item(items: list, part: str, path: str):
-    """Capabilities are addressed by id (``capabilities.skills.options.write``)."""
+    """Capabilities are addressed by id (``capabilities.scene.options.segmentation``)."""
     for item in items:
         if isinstance(item, dict) and item.get("id") == part:
             return item

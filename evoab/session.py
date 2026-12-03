@@ -41,10 +41,9 @@ from evoab.records.events.subscribers import ConsoleSubscriber, EventJsonlSubscr
 from evoab.records.telemetry import TelemetrySession, create_telemetry
 from evoab.records.telemetry.logging import get_logger
 from evoab.runtime import ToolExecutor, connect_execution_events, create_executor
-from evoab.runtime.views import ToolView, waits_for_output
+from evoab.runtime.views import ToolView
 from evoab.tools.client import ToolClient
 from evoab.tools.code.provider import NAMES as CODE_TOOL_NAMES
-from evoab.tools.selection import TOOL_GROUPS
 from evoab.tools.toolkit import Toolkit
 
 
@@ -115,7 +114,7 @@ def _augment_code_backend_modules(selected: tuple, integration_spec, *, multi_ro
     names = {item.name for item in selected}
     if multi_role or "code" not in names:
         return selected, frozenset()
-    robot_names = names - {"code", "skills", "episode"}
+    robot_names = names - {"code", "episode"}
     if robot_names:
         return selected, frozenset()
     from evoab.envs.composition import module_catalog
@@ -123,7 +122,7 @@ def _augment_code_backend_modules(selected: tuple, integration_spec, *, multi_ro
     catalog = module_catalog(integration_spec)
     extra = []
     added_names: list[str] = []
-    for cap_id in ("skills", "scene", "gripper", "episode"):
+    for cap_id in ("scene", "gripper", "episode"):
         if cap_id not in names and cap_id in catalog:
             extra.append(catalog[cap_id].select())
             added_names.append(cap_id)
@@ -307,7 +306,6 @@ def assemble_session(args) -> SessionAssembly:
                 provided = module_tools.get(item.name, set())
                 names |= provided if item.selection.tools is None else provided & set(item.selection.tools)
             names |= {tool_name(target) for target in role.delegates}
-            names.update(role.role.job_tools or ())
             return frozenset(names)
 
         role_tools = {name: visible(role) for name, role in compiled.roles.items()}
@@ -340,7 +338,7 @@ def assemble_session(args) -> SessionAssembly:
         # Bind CodeTools per authorized role so a role's Python code can only invoke
         # robot tools granted to that role (never tools belonging solely to another role).
         delegate_tool_names = {f"delegate_{name}" for name in targets}
-        excluded_from_code = set(CODE_TOOL_NAMES) | set(TOOL_GROUPS["@jobs"]) | delegate_tool_names
+        excluded_from_code = set(CODE_TOOL_NAMES) | delegate_tool_names
         augmented_code_tools = (
             set().union(*(module_tools.get(mod, set()) for mod in augmented_code_modules))
             if augmented_code_modules
@@ -364,8 +362,6 @@ def assemble_session(args) -> SessionAssembly:
                     role_code_views[role_name] = ToolView(
                         executor,
                         frozenset(allowed_for_role),
-                        registered=toolkit.get_tool_names(),
-                        job_tools=[],
                         role=role_name,
                     )
                 if role_code_views:
@@ -374,14 +370,11 @@ def assemble_session(args) -> SessionAssembly:
                 provider.bind_executor(executor)
 
         all_registered = set(toolkit.get_tool_names())
-        entry_job_tools = compiled.entry.role.job_tools
-        needs_view = multi_role or entry_job_tools is not None or role_tools[entry_name] != all_registered
+        needs_view = multi_role or role_tools[entry_name] != all_registered
         if needs_view:
             entry_executor = ToolView(
                 executor,
                 role_tools[entry_name],
-                registered=toolkit.get_tool_names(),
-                job_tools=entry_job_tools,
                 role=entry_name,
             )
         else:
@@ -404,13 +397,12 @@ def assemble_session(args) -> SessionAssembly:
             observation_profile=profile_name,
             style=args.tool_style,
             initial_observation=args.initial_observation,
-            tool_return_mode="immediate" if waits_for_output(entry_job_tools) else args.tool_return_mode,
+            tool_return_mode=args.tool_return_mode,
             resource_scheduling=args.resource_scheduling,
             tool_names=visible_schema_names,
             tool_prompt_resources=tuple(
                 path for item in compiled.entry.modules for path in item.module.runtime_prompts
             ),
-            skill_writing=args.skill_writing,
         )
         obs_contributions = tuple(getattr(observation_profile, "prompt_contributions", ()))
 
@@ -428,14 +420,10 @@ def assemble_session(args) -> SessionAssembly:
                     initial_observation=compiled_role.role.initial_observation,
                     session_dir=None,
                     observation_profile="none",
-                    tool_return_mode=(
-                        "immediate" if waits_for_output(compiled_role.role.job_tools) else args.tool_return_mode
-                    ),
                     tool_names=role_tool_names,
                     tool_prompt_resources=tuple(
                         path for item in compiled_role.modules for path in item.module.runtime_prompts
                     ),
-                    skill_writing=compiled_role.skill_writing,
                 )
             base_prompt = prompt_builder(context)
             role_contributions: list[PromptContribution] = list(
@@ -798,8 +786,6 @@ class Session:
                 view = ToolView(
                     assembly.executor,
                     assembly.role_tools[role],
-                    registered=assembly.toolkit.get_tool_names(),
-                    job_tools=compiled.role.job_tools,
                     role=role,
                     role_run=run_dir.name,
                 )

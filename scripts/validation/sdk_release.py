@@ -87,7 +87,7 @@ else:
 assert not any(name in sys.modules for name in ("mujoco", "jax", "torch", "scipy"))
 resolved = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='agent').resolve()
 assert resolved.recipe_id == 'agent'
-assert resolved.tool_modules == ('skills', 'scene', 'gripper', 'code', 'episode')
+assert resolved.tool_modules == ('scene', 'gripper', 'code', 'episode')
 delta = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='agent',
                       recipe_overrides={'roles.main.capabilities.gripper.options.chunk_representation': 'delta_eef'}).resolve()
 assert delta.recipe.entry.capability('gripper').options['chunk_representation'] == 'delta_eef'
@@ -98,9 +98,9 @@ assert clean.selected_tools == ('move', 'capture_scene', 'finish')
 hybrid = SessionConfig(benchmark='calvin', env_url='http://127.0.0.1:18760',
     recipe='agent', action_model_url='http://127.0.0.1:18769',
     benchmark_options={'action_model_checkpoint_sha256': 'a' * 64},
-    recipe_overrides={'roles.main.capabilities': ['skills', 'scene', 'gripper',
+    recipe_overrides={'roles.main.capabilities': ['scene', 'gripper',
                                                   {'id': 'hybrid', 'options': {'review': False}}, 'episode']}).resolve()
-assert hybrid.tool_modules == ('skills', 'scene', 'gripper', 'hybrid', 'episode')
+assert hybrid.tool_modules == ('scene', 'gripper', 'hybrid', 'episode')
 pro_policy = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18782',
     recipe='agent', action_model_url='http://127.0.0.1:18769',
     benchmark_options={'action_model_checkpoint_sha256': 'a' * 64},

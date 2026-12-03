@@ -13,6 +13,10 @@ An open framework for building, reproducing and composing robot-use agents
 
 </div>
 
+> The `stable` branch focuses on functional stability and architectural design.
+> Use a tagged issue to propose bringing a change from `main` to `stable`.
+> Maintainers review and merge pull requests to `main`, with advisory CodeRabbit feedback.
+
 **EvoAB turns any LLM-agent robotics method into a short YAML recipe** that runs
 on any model, in any supported simulator, and composes freely
 with other methods. What [StarVLA](https://github.com/starVLA/starVLA) is for
@@ -97,7 +101,7 @@ classic robotics paradigms directly—no separate loops or method branches:
 
 | Pattern | Enabled tools | What the model does |
 |---|---|---|
-| Full agent (`agent`) | `skills`, `scene`, `gripper`, `code`, `episode` | Freely combines perception, pose moves, action chunks and persistent Python code |
+| Full agent (`agent`) | `scene`, `gripper`, `code`, `episode` | Freely combines perception, pose moves, action chunks and persistent Python code |
 | Direct control ([`direct.yaml`](examples/recipes/direct.yaml)) | `move_chunk` only (or `move` only) | Emits action chunks directly from Step 0 + returned camera images |
 | Continuous code ([`code.yaml`](examples/recipes/code.yaml)) | `write_code`, `run_code`, `finish` | Incrementally builds scripts in one episode workspace and runs them in one persistent Python session |
 | Policy / RAX / minimal | [`policy.yaml`](examples/recipes/policy.yaml), [`code_iterate.yaml`](examples/recipes/code_iterate.yaml), [`clean.yaml`](examples/recipes/clean.yaml) | VLA policy tool (`actor_act`), cross-episode program memory, or minimal observation + motion |

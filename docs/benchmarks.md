@@ -191,6 +191,47 @@ reviewer.
 Each benchmark package's `SOURCE.md` pins the sources, assets and weights it was
 validated with.
 
+## OpenArm capsule clearance probe
+
+The standalone probe in `scripts/validation/openarm_capsules/` reads the
+existing OpenArm Gazebo instance's `/robot_description` and `/joint_states`.
+It fits capsules to the URDF collision geometry and reports the closest pair
+of links across the arms, their surface clearance, and the requested margin.
+Run the probe from an EvoAB checkout. It publishes no commands.
+
+Run it on the Gazebo host or inside its ROS 2 container with the same ROS
+domain and sourced ROS and workspace setup. The interpreter needs
+`rclpy`, the ROS message packages, NumPy, SciPy, and trimesh, and must be
+able to resolve the URDF mesh paths.
+
+```bash
+python3 -m scripts.validation.openarm_capsules.gazebo_probe --margin-mm 10
+```
+
+To check a sampled path from the measured posture, pass `--goal goals.json`
+with a JSON object mapping arm joint names to targets in radians or metres.
+The margin is chosen by the caller. Capsules conservatively enclose the
+modeled meshes, so they may overlap before the meshes touch. The check
+covers inter-arm link pairs at the sampled poses, with links in the same
+fixed assembly excluded. Obstacles, carried objects, same-arm collisions,
+and the volume swept between samples are outside its scope.
+
+OpenArm's `check_move_feasibility` checks sampled same-arm clearance after
+each IK solution. It uses fixed capsules fitted to the pinned OpenArm 2.0
+collision meshes and checks the active arm's mounting link, moving links,
+and gripper body. Adjacent links and three close-neighbour pairs with
+overlapping home-pose envelopes are excluded (base–link2, link1–link3,
+link5–gripper body). The guard samples a joint-space segment at intervals of
+at most 0.05 rad in any joint. A `self_collision` failure identifies the
+link pair, signed clearance in metres, and fraction of the waypoint segment.
+The guard omits scenery, the other arm, finger links, and carried objects.
+It uses the nominal joint path and commands no motion.
+
+Run the geometry and pose-path regressions with
+`python3 -m unittest discover -s scripts/validation/openarm_capsules` from
+an EvoAB checkout with the pinned RuboClaw OpenArm IK package on
+`PYTHONPATH`. The tests do not require Gazebo.
+
 ## Custom benchmarks
 
 Bring your own simulator as a Docker image, Harbor-style: EvoAB adds its

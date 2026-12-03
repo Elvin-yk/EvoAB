@@ -17,7 +17,6 @@ def role_namespace(args: Any, role: CompiledRole) -> Any:
     if brain.reasoning_effort is not None:
         namespace.reasoning_effort = brain.reasoning_effort
     namespace.max_turns = role.role.max_turns
-    namespace.skill_writing = role.skill_writing
     namespace.tool_style = role.role.style
     return namespace
 

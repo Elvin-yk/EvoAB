@@ -16,7 +16,7 @@ method as a **recipe** over them:
 | How it acts | Everything is a tool inside one unified agent session: pose goals (`move`), direct action chunks (`move_chunk`), continuous code (`write_code` + `run_code`), perception (`locate`), policies (`actor_act`), user `@tool`s | Full `agent`, Direct (`move_chunk` only), Continuous Code (`write_code` + `run_code`) |
 | Policies | A VLA/WAM or other policy as one callable tool, or none | `hybrid` capability (`actor_act`) |
 | Roles | One agent, or roles that delegate to each other | `delegate` capability |
-| Experience | Skills or programs carried across episodes | `loop.episodes.carry: [programs]` (RAX) |
+| Experience | Programs carried across episodes | `loop.episodes.carry: [programs]` (RAX) |
 | Context | Persistent conversation history with automatic compaction and optional Step 0 initial observation | per role |
 
 If a paper does not fit, the missing tool capability is added to EvoAB rather than
@@ -27,7 +27,7 @@ Two rules hold everywhere:
 1. **Everything is a tool inside one unified agent loop.** Direct action chunks
    (`move_chunk`) live alongside pose moves (`move`) in `tools/gripper/`;
    continuous code authoring (`write_code`) and persistent Python execution
-   (`run_code`) live in `tools/code/`; perception (`locate`), skills and
+   (`run_code`) live in `tools/code/`; perception (`locate`) and
    policies (`actor_act`) are tool capabilities. Disabling all other tools and
    leaving only `move_chunk` (or `move`) naturally yields direct control (with
    automatic Step 0 visual observation and clean termination when the
@@ -58,9 +58,9 @@ evoab/
 │   ├── loop.py      the unified model loop over a role's tools
 │   ├── context/     three-layer static prompt assembly (Benchmark / Embodiment / Sensors)
 │   ├── models/      model presets and their client
-│   ├── memory/      skills and programs carried across episodes
+│   ├── memory/      programs carried across episodes
 │   └── team/        roles and delegate_<role>
-├── tools/       System 1: model-visible tools (gripper: move & move_chunk, code: write_code & run_code, scene, skills, episode, hybrid policy, @tool)
+├── tools/       System 1: model-visible tools (gripper: move & move_chunk, code: write_code & run_code, scene, episode, hybrid policy, @tool)
 ├── runtime/     scheduling, resource exclusion, background jobs, replanning
 ├── envs/        Simulation benchmarks and shared episode integration
 │   ├── protocol/    the environment HTTP protocol (snapshots, receipts)
@@ -70,12 +70,12 @@ evoab/
 ├── servers/     user-run services: actor (VLA/WAM), perception (SAM3), session verifier
 ├── records/     artifacts, telemetry and events of a run
 ├── apps/        console, Studio, replay and the runs/benchmarks commands (workbench/)
-└── resources/   prompts and skills the robot agent reads at run time
+└── resources/   prompts the robot agent reads at run time
 ```
 
 `session.py` assembles one run: it compiles the recipe, prepares the episode,
 builds each role's tools and prompt, runs the entry role and finalizes.
-`resources/` holds the prompts and skills the robot agent reads at run time;
+`resources/` holds the prompts the robot agent reads at run time;
 editing them changes method behavior.
 
 ## One run
@@ -116,7 +116,6 @@ checked against:
   | `gripper` | `move`, `move_chunk`, `check_move_feasibility` where supported | `chunk_representation` (`abs_eef`, `delta_eef`, `joint_abs`), `chunk_horizon`, `chunk_step_limits`, `chunk_joint_step_limit_rad` |
   | `code` | `write_code`, `run_code` (harness, continuous workspace + persistent Python worker) | |
   | `scene` | `view_env_state`, `capture_scene`, `get_robot_status`, `locate` | `segmentation` (SAM3) |
-  | `skills` | `list_skills`, `read_skill`, optional `write_skill` | `write` |
   | `episode` | `finish` | |
   | `hybrid` | `actor_act`: run a policy (VLA/WAM) from the actor service | `binding`, `review` |
   | `user_tools` | your `@tool` functions (every environment) | `file` |
@@ -127,7 +126,7 @@ checked against:
   `abs_eef`, `delta_eef` (through the environment's IK), `joint_abs`.
 - **Context**: unified agent sessions keep their transcript (the built-in agent
   consolidates long histories automatically).
-- **Loops**: single episode, or an episode sequence that carries skills or programs.
+- **Loops**: single episode, or an episode sequence that carries programs.
 
 Perception: `locate` uses SAM3 when the recipe enables `segmentation` (the run
 passes `--sam3-url`), and depth or
@@ -145,7 +144,13 @@ and execution receipts. Tools compose those steps into higher-level actions and
 check stopping conditions; the service exposes one primitive step per request.
 
 - **Snapshots** bind images, calibration and robot state; `locate` reads a
-  snapshot, so it can run while the arm moves.
+  snapshot, so it can run while the arm moves. `POST /steps` returns motion
+  receipts without waiting for camera capture or image encoding: sampled step
+  snapshots are published by a bounded background worker with their step's
+  `state_version` and `native_steps`, and backends with pre-encoded streams
+  (such as ROS 2 `CompressedImage`) publish their native compressed bytes
+  without PNG re-encoding. `POST /captures` captures on demand for tool results,
+  and `POST /finish` flushes pending snapshots before closing.
 - **Live state** is an optional adapter operation advertised as
   `live_robot_state`. `GET /state` serializes the measurement with the episode's
   execution lock. It leaves the snapshot store, action sequence and receipts intact.
@@ -211,15 +216,14 @@ to the active queues. Snapshot timestamps and event IDs are excluded from this
 comparison. Persisted events retain their original event IDs, so the trajectory
 may contain gaps in `event_seq`.
 
-Each tool declares a policy: return mode (`immediate` or `background`) and
-placement (`exclusive` on a resource, or `parallel`). Physical actions,
-`capture_scene` and `finish` share the exclusive `episode` resource and run in
-submission order; background calls return job handles (`wait_for_tool`,
-`get_tool_result`, `cancel_tool`, `flush_queue`). Recipe settings:
+Resource policies determine whether tool executions share an exclusive queue
+or run in parallel. Physical actions, `capture_scene` and `finish` share the
+`episode` resource. Model-facing calls return completed results. SDK callers can
+explicitly submit asynchronous work and retrieve its result through the job API.
 
 | Setting | Values |
 |---|---|
-| `execution.return_mode` | `immediate`, `background` |
+| `execution.return_mode` | Session calls use `immediate`; legacy `background` recipes use the same completed-result behavior |
 | `execution.resource_scheduling` | `per-resource`, `global-serial` |
 | `execution.mode` | `parallel`, or `replanning`: after a failed world-changing action, queued actions are cancelled and new ones are refused until the result is read, the stop is confirmed and a fresh `capture_scene` is taken |
 
@@ -238,6 +242,27 @@ Tools report what an action did in `ToolOutput.action` (`executed` none/some/unk
 | **A benchmark** | An integration package with `get_integration_spec()`: native execution, observations and outcome in the adapter, an accurate description (arms, frames, units, limits, cameras, calibration), the tool modules it supports, a deployment module with a `container.toml` naming a published simulator image pinned by digest (EvoAB supports only benchmarks that publish one; see `envs/docker/container.py`), optional `suites` on its spec when task IDs are `SUITE/TASK` (one `Suite(name, summary)` each; `evoab benchmarks tasks` groups the image's tasks by them), and a section in [benchmarks](benchmarks.md). Environments run only in containers. It must not define its own model tools. |
 | **An action model** | An `ActorBackend` registered in `servers/actor/registry.py`; environment-specific conversion stays in the integration's binding. |
 | **A model vendor** | Add a provider and preset with `evoab models` (or Studio, 设置 → 模型); no code changes. |
+
+### Read-only move feasibility
+
+The gripper tools expose `check_move_feasibility` when the selected episode
+provides live state and pose-path IK. The tool builds nominal waypoints for
+that episode and delegates the check to its backend. A new embodiment adds
+`measure_state()` and `check_pose_path()` to its adapter, with no tool schema
+change. The path check starts from measured joints, runs under the motion
+lock, and returns the first failed waypoint without sending motion commands.
+For offline callers, use
+`evoab.embody.feasibility.check_pose_path(model, joints, waypoints)` with a
+configured `OpenArmKinematics(side)` or the R1 Lite model returned by
+`load_hardware_kinematics(...)` from their respective kinematics modules.
+Supply joint angles in radians in the configured joint order and complete
+waypoints keyed by arm. Targets are expressed in the model's base frame
+(`arm_origin` for OpenArm, configured URDF base link for R1 Lite), with metre
+positions and WXYZ quaternions. OpenArm requires RuboClaw's native IK/FK
+package on the Python import path. The result reports feasibility, the
+solved waypoint count and the first failure. No episode or simulator is
+needed. Online, the adapter checks the freshness of the starting state
+before solving.
 
 ## Validation
 

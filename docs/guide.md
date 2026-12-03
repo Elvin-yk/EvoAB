@@ -276,6 +276,12 @@ the RGB observations and reports native `task_success: true`.
 
 ### Read-only R1 Lite kinematics
 
+The MuJoCo pose-path check includes sampled same-arm capsule clearance. The
+profile covers the arm base, six rigid arm links, and gripper body. Each
+arm is checked separately. Neighbouring links and the link4–link6 wrist
+pair with overlapping home-pose envelopes are excluded. Inter-arm and world collisions, gripper fingers,
+wrist cameras, and carried objects are outside this profile.
+
 Use the MuJoCo backend’s `kinematics_check` task to test reachability from an all-zero joint state.
 It loads the R1 Lite model with grasp sites between the fingertips, with the base and torso fixed
 and both arm and gripper joint positions set to zero. The scene contains only
@@ -389,8 +395,15 @@ from fresh measured joints before publishing either arm or gripper target.
 A refusal returns `accepted=false` and `execution_outcome="none"` for that
 step. Earlier accepted steps may already have moved the robot. The actor can
 request a whole-path preview separately. Galaxea still chooses the executed
-joint trajectory for each accepted pose. Collision detection and runtime
-encoder monitoring are outside this check.
+joint trajectory for each accepted pose.
+
+On hardware with the stock R1 Lite link geometry, set
+`capsule_self_collision = true` in `[kinematics]` to enable the same capsule
+profile for `check_move_feasibility`. The calibrated URDF must provide the
+arm base, six moving links, and gripper body frames on each chain. A sampled
+overlap is reported with `self_collision`, the link pair, signed clearance,
+and the fraction of the failed waypoint segment. The hardware execution
+check continues to use its existing kinematic guards.
 
 
 ```bash
@@ -424,16 +437,16 @@ leaves native task success unknown until an evaluator is provided.
 
 Everything in EvoAB is a tool inside one unified agent session. The single
 built-in method `agent` (`evoab/methods/agent/method.yaml` + `CARD.md`) enables
-all default capabilities (`skills`, `scene`, `gripper`, `code`, `episode`).
+all default capabilities (`scene`, `gripper`, `code`, `episode`).
 Narrowing its tools produces every classic robotics paradigm directly, as shown
 in [`examples/recipes/`](../examples/recipes/):
 
 | Pattern | Enabled tools | What the model does |
 |---|---|---|
-| Unified agent (`agent`) | `skills`, `scene`, `gripper` (`move`, `move_chunk`), `code` (`write_code`, `run_code`), `episode` (`finish`) | Freely mixes visual perception, pose targets, action chunks and persistent Python programs |
+| Unified agent (`agent`) | `scene`, `gripper` (`move`, `move_chunk`), `code` (`write_code`, `run_code`), `episode` (`finish`) | Freely mixes visual perception, pose targets, action chunks and persistent Python programs |
 | Direct control (`examples/recipes/direct.yaml`) | `move_chunk` only (or `move` only) | Emits action chunks directly; Step 0 camera images are auto-attached and the episode stops cleanly on `state.ended` |
 | Continuous code (`examples/recipes/code.yaml`) | `write_code`, `run_code`, `finish` | Incrementally writes/edits scripts in `<run_dir>/scratch/` (`main.py`) and runs them in one persistent Python session connected to `robot.tools.*` |
-| Policy (`examples/recipes/policy.yaml`) | `skills`, `scene`, `hybrid` (`actor_act`), `episode` | Delegates subtasks to a VLA/WAM actor service as a tool |
+| Policy (`examples/recipes/policy.yaml`) | `scene`, `hybrid` (`actor_act`), `episode` | Delegates subtasks to a VLA/WAM actor service as a tool |
 
 A recipe has **inputs**, one or more **roles** and the **loop** connecting them.
 
@@ -444,7 +457,6 @@ inputs: {depth: false}                 # optional; null keeps the environment's 
 roles:
   main:
     capabilities:
-      - skills
       - {id: scene, tools: [view_env_state, capture_scene], options: {segmentation: false}}
       - {id: hybrid, tools: [actor_act], options: {review: false}}
       - episode
@@ -458,7 +470,7 @@ execution: {return_mode: immediate}
 | `inputs` | `depth` (applied when EvoAB starts the environment) |
 | Role `capabilities` | Tool modules, optionally narrowed (`tools`) and configured (`options`); `{id: X, optional: true}` is skipped where missing. `gripper` provides `move`, `move_chunk` (`chunk_representation`: `abs_eef`\|`delta_eef`\|`joint_abs`, `chunk_horizon`, `chunk_step_limits`) and optional `check_move_feasibility`; `code` provides `write_code` and `run_code`; `scene` has `segmentation` (SAM3 for `locate`); `hybrid` has `binding` and `review` |
 | Role `prompt`, `max_turns`, `brain`, `initial_observation` | Method instructions, turn budget, optional model preset/effort, and whether Step 0 visual observation is injected into turn 1 (auto-enabled when no observation or code tool is exposed) |
-| `loop` | Entry role; `episodes.repeat`, `carry: [skills]` or `[programs]`, `keep: success\|always` |
+| `loop` | Entry role; `episodes.repeat`, `carry: [programs]`, `keep: success\|always` |
 | `execution` | Return mode, resource scheduling, replanning ([architecture](architecture.md#scheduling)) |
 
 Change any value in a copy of the YAML, or for one run with `--set` and the
@@ -490,7 +502,7 @@ def lift_by(robot, arm: str, height_m: float = 0.05) -> str:
 ```
 
 ```yaml
-capabilities: [skills, scene, gripper, episode, {id: user_tools, options: {file: my_tools.py}}]
+capabilities: [scene, gripper, episode, {id: user_tools, options: {file: my_tools.py}}]
 ```
 
 A tool returns text, a dict, a PIL image or `(text, [images])`; a failing inner

@@ -29,10 +29,9 @@ from evoab.tools.toolkit import ToolOutput
 
 INTEGRATIONS = ("libero", "libero_pro", "calvin")
 HYBRID = ("calvin", "libero", "libero_pro")
-BASE_ROBOT_TOOLS = {"list_skills", "read_skill", "view_env_state", "capture_scene",
+BASE_ROBOT_TOOLS = {"view_env_state", "capture_scene",
                     "locate", "move", "move_chunk", "finish"}
 CODE_TOOLS = {"write_code", "run_code"}
-JOBS = set(TOOL_GROUPS["@jobs"])
 
 
 class Environment:
@@ -82,7 +81,7 @@ PROFILE_METHODS = {"direct": "agent", "hybrid": str(EXAMPLES / "policy.yaml"), "
 OVERRIDES = {"tool_return_mode": "execution.return_mode", "observation_profile": "execution.observation_profile"}
 
 
-def config(integration="libero", profile="direct", *, recipe=None, overrides=None, skill_writing=False,
+def config(integration="libero", profile="direct", *, recipe=None, overrides=None,
            **settings):
     """A tool-only session for one built-in method; profile names map to the methods that replaced them."""
     options = {"task": "validation-task"}
@@ -94,8 +93,6 @@ def config(integration="libero", profile="direct", *, recipe=None, overrides=Non
     for name, path in OVERRIDES.items():
         if name in settings:
             recipe_overrides[path] = settings.pop(name)
-    if skill_writing:
-        recipe_overrides["roles.main.capabilities.skills.options"] = {"write": True}
     return SessionConfig(benchmark=integration, env_url="http://environment.invalid", benchmark_options=options,
                          recipe=recipe or PROFILE_METHODS.get(profile, profile),
                          recipe_overrides=recipe_overrides, **settings)
@@ -210,7 +207,6 @@ class CompositionChecks(unittest.TestCase):
                                 expected = BASE_ROBOT_TOOLS | (
                                     {"actor_act"} if profile == "hybrid" else CODE_TOOLS
                                 )
-                                expected |= JOBS if mode == "background" else set()
                                 self.assertEqual(surface(assembly), expected)
                                 self.assertEqual(actor.call_count, int(profile == "hybrid"))
                                 self.assertEqual(len(owned), 2 if profile == "hybrid" else 0)
@@ -222,17 +218,13 @@ class CompositionChecks(unittest.TestCase):
                                 bridge.close()
                                 # Keep actual gripper policies and scheduling; replace only physical work.
                                 result = assembly.executor.call("move", {"steps": 1})
-                                if mode == "immediate":
-                                    self.assertEqual(result.status, "completed")
-                                    self.assertTrue(result.output.success)
-                                else:
-                                    self.assertIsNotNone(result.job_id)
-                                    self.assertTrue(assembly.executor.job_result(result.job_id, 5).output.success)
+                                self.assertEqual(result.status, "completed")
+                                self.assertTrue(result.output.success)
 
     def test_method_validation(self):
         for integration in INTEGRATIONS:
             self.assertEqual(config(integration).resolve().tool_modules,
-                             ("skills", "scene", "gripper", "code", "episode"))
+                             ("scene", "gripper", "code", "episode"))
             with self.assertRaisesRegex(ValueError, "unknown method"):
                 config(integration, recipe="missing").resolve()
             if integration not in HYBRID:
@@ -244,9 +236,10 @@ class CompositionChecks(unittest.TestCase):
                 "benchmark_options": {**cfg.benchmark_options, missing: None}}
             with self.assertRaisesRegex(ValueError, "Hybrid requires"):
                 cfg.model_copy(update=changes).resolve()
-        read_only = config(overrides={"roles.main.capabilities.skills.tools": ["read_skill"]})
-        with assembled(read_only, self.directory) as (assembly, *_):
-            self.assertEqual(surface(assembly) & {"list_skills", "read_skill", "write_skill"}, {"read_skill"})
+        with self.assertRaisesRegex(ValueError, "Extra inputs"):
+            config(overrides={"roles.main.job_tools": ["wait_for_tool"]}).resolve()
+        with self.assertRaisesRegex(ValueError, "has no capability 'skills'"):
+            config(overrides={"roles.main.capabilities": ["skills"]}).resolve()
         with self.assertRaisesRegex(ValueError, "has no tools"):
             config(overrides={"roles.main.capabilities.gripper.tools": ["teleport"]}).resolve()
         with self.assertRaisesRegex(ValueError, "compact tool style requires execution.return_mode"):
@@ -284,8 +277,8 @@ class CompositionChecks(unittest.TestCase):
             self.assertIn("view_env_state failed", nested.error)
         background = config(tool_return_mode="background", overrides={"roles.main.capabilities": capabilities})
         with assembled(background, self.directory) as (assembly, *_):
-            # In background mode the physical inner call is queued; the user tool waits for it.
-            started = assembly.executor.call("settle", {"steps": 1})
+            # An explicit SDK submission still returns a job handle.
+            started = assembly.executor.submit("settle", {"steps": 1})
             output = started.output or assembly.executor.job_result(started.job_id, 5).output
             self.assertEqual(output.extra, {"held": True})
         with self.assertRaisesRegex(ValueError, "first parameter must be `robot`"):
@@ -294,16 +287,12 @@ class CompositionChecks(unittest.TestCase):
 
     def test_recipe_narrows_visibility(self):
         observation = patch("evoab.envs.prepared_episode.Episode.observation", return_value={})
-        for mode, jobs in (("background", None), ("background", ["wait_for_tool"])):
-            overrides = {"roles.main.capabilities": [{"id": "episode"}]}
-            if jobs is not None:
-                overrides["roles.main.job_tools"] = jobs
+        overrides = {"roles.main.capabilities": [{"id": "episode"}]}
+        for mode in ("immediate", "background"):
             with observation, assembled(config(tool_return_mode=mode, overrides=overrides), self.directory) as (assembly, *_):
                 visible = {item["name"] for item in assembly.entry_executor.get_tool_schemas()}
-                self.assertEqual(visible - JOBS, {"finish"})
-                if jobs is not None:
-                    self.assertEqual(visible & JOBS, set(jobs))
-                self.assertFalse(assembly.entry_executor.call("list_skills", {}).output.success)
+                self.assertEqual(visible, {"finish"})
+                self.assertFalse(assembly.entry_executor.call("capture_scene", {}).output.success)
 
     def test_cli_recipe_and_set(self):
         from evoab.cli import build_parser
@@ -320,7 +309,7 @@ class CompositionChecks(unittest.TestCase):
             self.assertEqual(args.selected_tools, ("move", "capture_scene", "finish"))
         self.assertFalse({"isaacsim", "mujoco", "torch"} & set(sys.modules))
 
-    def test_observation_and_skill_writing_remain_optional(self):
+    def test_observation_remains_optional(self):
         from evoab.tools.observation import ObservationTools
         from evoab.agent.context.prompt import PromptContribution
         hub = SimpleNamespace(capture_observation=lambda: {"observation_id": "fixture"})
@@ -335,15 +324,6 @@ class CompositionChecks(unittest.TestCase):
                 result = assembly.executor.call("capture_observation", {})
                 self.assertTrue(result.output.success)
                 self.assertIn("Fixture observer guidance", assembly.build_prompt("Observe").flatten())
-        library = self.directory / "skill-library"
-        library.mkdir(parents=True, exist_ok=True)
-        with patch.dict("os.environ", {"EVOAB_SKILLS_DIR": str(library)}):
-            with assembled(config(skill_writing=True, tool_return_mode="immediate"),
-                           self.directory) as (assembly, *_):
-                result = assembly.executor.call("write_skill",
-                    {"path": "libero/learned.md", "content": "Fixture experience"})
-                self.assertTrue(result.output.success)
-                self.assertEqual((library / "libero/learned.md").read_text(), "Fixture experience")
 
     def test_capabilities_and_failed_assembly_cleanup(self):
         with assembled(config(), self.directory, calibrated=False) as (assembly, *_):
@@ -353,7 +333,7 @@ class CompositionChecks(unittest.TestCase):
                 pass
 
     def test_custom_composition_omits_motion_and_its_prompt(self):
-        observe = {"roles.main.capabilities": ["skills", "scene", "episode"]}
+        observe = {"roles.main.capabilities": ["scene", "episode"]}
         with assembled(config(overrides=observe), self.directory) as (assembly, *_):
             self.assertFalse({"move", "grasp", "release", "hold"} & surface(assembly))
             self.assertNotIn("Gripper operation labels", assembly.build_prompt("Observe").flatten())
