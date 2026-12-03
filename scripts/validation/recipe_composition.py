@@ -1148,8 +1148,19 @@ class HarnessEfficiencyTests(unittest.TestCase):
     def test_motion_profiles_and_in_place_rotation_waypoint(self):
         import math
         import numpy as np
-        from evoab.envs.protocol.contracts import ArmCommand, PathCommand, Pose
+        from evoab.envs.protocol.contracts import (
+            ArmCommand,
+            ArmDescription,
+            ArmState,
+            EnvironmentDescription,
+            EnvironmentState,
+            PathCommand,
+            Pose,
+            PosePathCheckRequest,
+            StateMeasurement,
+        )
         from evoab.tools.gripper.contracts import MOTION_PROFILES, MoveRequest
+        from evoab.tools.gripper.motion import nominal_pose_path
         from evoab.tools.gripper.pose import pose_waypoint, quaternion_distance, rpy_to_quaternion
 
         self.assertLessEqual(MOTION_PROFILES["approach"].position_tolerance_m, 0.01)
@@ -1162,6 +1173,32 @@ class HarnessEfficiencyTests(unittest.TestCase):
             segment_m=0.04,
         )
         self.assertEqual(path_cmd.max_segments, 48)
+
+        # nominal_pose_path outputs up to 32 (default) and 48 (max) waypoints must validate in PosePathCheckRequest.
+        env_desc = EnvironmentDescription(
+            arms=[ArmDescription(name="arm", control_frame="world", grasp_site_description="tip", rotation_radius_m=0.15)],
+            cameras=[],
+            control_frequency_hz=20.0,
+            max_episode_steps=200,
+        )
+        start_state = EnvironmentState(
+            arms={"arm": ArmState(control_pose=Pose(position=[0.0, 0.0, 0.5], quaternion=[1.0, 0.0, 0.0, 0.0]),
+                                  gripper=1.0, gripper_command=1.0)},
+            state_version=0,
+            native_steps=0,
+        )
+        start_meas = StateMeasurement(state=start_state, measured_at=1.0)
+        for budget in (32, 48):
+            long_req = MoveRequest(
+                targets=[{"arm": "arm", "pose": [5.0, 0.0, 0.5, 0.0, 0.0, 0.0]}],
+                profile="precision",
+                max_steps=budget,
+            )
+            waypoints, reaches_goal = nominal_pose_path(env_desc, start_state, long_req)
+            self.assertEqual(len(waypoints), budget)
+            self.assertFalse(reaches_goal)
+            check_req = PosePathCheckRequest(waypoints=waypoints, start=start_meas)
+            self.assertEqual(len(check_req.waypoints), budget)
 
         # In-place 90 deg rotation uses full max_step_m budget (2x faster than half-budget cap).
         q0 = rpy_to_quaternion([math.pi, 0.0, 0.0])
