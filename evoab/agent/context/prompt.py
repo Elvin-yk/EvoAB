@@ -123,8 +123,7 @@ class PromptContext:
     observation_profile: str = "none"
     style: str = "full"
     initial_observation: bool = False
-    skill_writing: bool = False
-    tool_return_mode: str = "background"
+    tool_return_mode: str = "immediate"
     resource_scheduling: str = "per-resource"
     tool_names: tuple[str, ...] = ()
     tool_prompt_resources: tuple[str, ...] = ()
@@ -232,39 +231,8 @@ def _sensors_section(context: PromptContext, sensor_notes: list[str]) -> str:
 
 def _active_tool_notes(context: PromptContext, extra_notes: list[str]) -> str:
     """Concise rules strictly scoped to tools actually enabled in this session."""
-    from evoab.tools.selection import TOOL_GROUPS
-
     prompts = get_prompts_dir()
-    tool_set = set(context.tool_names)
     notes: list[str] = []
-
-    if tool_set & {"list_skills", "read_skill"}:
-        namespace = context.integration_name
-        if context.episode is not None:
-            namespace = context.episode.description.metadata.get("skill_namespace", namespace)
-        notes.append(
-            f"Skills: use `list_skills` and `read_skill` to consult shared `general/` and `{namespace}/` "
-            "manipulation guides when helpful. Skills are guidance, not live scene state."
-        )
-    if context.skill_writing:
-        namespace = context.integration_name
-        if context.episode is not None:
-            namespace = context.episode.description.metadata.get("skill_namespace", namespace)
-        path = prompts / "guides" / "meta_skill.md"
-        notes.append(_render(path, {"skill_namespace": namespace}).strip())
-
-    if context.tool_return_mode == "background" and (tool_set & set(TOOL_GROUPS["@jobs"])):
-        sched = (
-            "Physical calls and `capture_scene` share an exclusive FIFO episode queue; independent perception "
-            "over immutable snapshots can overlap."
-            if context.resource_scheduling == "per-resource"
-            else "All tools share one exclusive FIFO queue and run one at a time in admission order."
-        )
-        notes.append(
-            f"Async execution & batching: {sched} Batch already-determined read/perception calls together. "
-            "Background calls return a `job_id` acceptance receipt (not completion); call `wait_for_tool` in a "
-            "later turn after receiving the `job_id`, and cancel queued dependents if a prerequisite fails."
-        )
 
     for name in context.tool_prompt_resources:
         path = prompts / "runtime" / name

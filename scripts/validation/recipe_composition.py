@@ -36,7 +36,6 @@ def delegation_recipe() -> Recipe:
     data = recipe(
         planner={
             "capabilities": [
-                "skills",
                 {"id": "scene", "tools": ["view_env_state", "capture_scene"]},
                 "episode",
                 {"id": "delegate", "options": {"roles": ["controller"]}},
@@ -72,7 +71,7 @@ class RecipeValidation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "entry role's code capability"):
             Recipe.model_validate(data)
         data["loop"]["episodes"] = {"carry": ["skills"]}
-        with self.assertRaisesRegex(ValueError, "write: true"):
+        with self.assertRaisesRegex(ValueError, "programs"):
             Recipe.model_validate(data)
 
     def test_overrides_by_path(self):
@@ -136,15 +135,13 @@ class RecipeValidation(unittest.TestCase):
     def test_studio_tool_picker_writes_the_recipe(self):
         from evoab.apps.workbench.launcher import LaunchRequest, resolve_run_recipe
 
-        # Opting into background mode with a job tool preserves background return mode.
+        # Studio's tool picker narrows capabilities in the unified recipe.
         request = LaunchRequest("libero", "", "t", "preset", method="agent",
-                                params={"execution.return_mode": "background"},
-                                visible_tools=["move", "capture_scene", "finish", "wait_for_tool"])
+                                visible_tools=["move", "capture_scene", "finish"])
         resolved = resolve_run_recipe(request, {"id": "agent"})
         self.assertEqual({item.id: item.tools for item in resolved.entry.capabilities},
                          {"scene": ["capture_scene"], "gripper": ["move"], "episode": ["finish"]})
-        self.assertEqual(resolved.entry.job_tools, ["wait_for_tool"])
-        self.assertEqual(resolved.execution.return_mode, "background")
+        self.assertEqual(resolved.execution.return_mode, "immediate")
         self.assertFalse(resolved.entry.initial_observation)
 
         # Turning off all tools except move_chunk yields Direct Control automatically:
@@ -323,7 +320,7 @@ class MultiRoleAssembly(unittest.TestCase):
             cfg = config(recipe=str(path))
             with assembled(cfg, self.directory) as (assembly, *_):
                 visible = {spec["name"] for spec in assembly.entry_executor.get_tool_schemas()}
-                self.assertEqual(visible, {"list_skills", "read_skill", "view_env_state", "capture_scene",
+                self.assertEqual(visible, {"view_env_state", "capture_scene",
                                            "finish", "delegate_controller"})
                 self.assertEqual(assembly.role_tools["controller"], frozenset({"move_chunk"}))
                 # Unbound dispatch reports instead of raising.
@@ -417,6 +414,7 @@ class MultiRoleAssembly(unittest.TestCase):
 
     def test_planner_rejects_run_code_and_role_code_bridge_enforces_scoping(self):
         from evoab.apps.workbench.team import team_roles
+        from evoab.tools.toolkit import ToolOutput
 
         with self.assertRaisesRegex(ValueError, "Planner cannot use execution tools"):
             team_roles("libero", [{"role": "planner", "tools": ["capture_scene", "run_code"], "delegate_to": []}])
@@ -427,8 +425,7 @@ class MultiRoleAssembly(unittest.TestCase):
         data = recipe(
             main={
                 "capabilities": [
-                    "skills",
-                    {"id": "scene", "tools": ["view_env_state", "capture_scene"]},
+                        {"id": "scene", "tools": ["view_env_state", "capture_scene"]},
                     "code",
                     "episode",
                     {"id": "delegate", "options": {"roles": ["worker"]}},
@@ -441,9 +438,12 @@ class MultiRoleAssembly(unittest.TestCase):
         data["execution"] = {"return_mode": "immediate", "resource_scheduling": "per-resource"}
         path = self.directory.parent / "scoped_code.yaml"
         path.write_text(json.dumps(data))
-        with assembled(config(recipe=str(path)), self.directory) as (assembly, *_):
+        with (
+            patch("evoab.tools.scene.provider.SceneTools.view_env_state", return_value=ToolOutput()),
+            assembled(config(recipe=str(path)), self.directory) as (assembly, *_),
+        ):
             # Unauthenticated call directly on the bridge (outside active_scope) must be rejected.
-            unauth = assembly.code_tools._bridge.call("list_skills", {}).output
+            unauth = assembly.code_tools._bridge.call("view_env_state", {}).output
             self.assertFalse(unauth.success)
             self.assertIn("Unauthorized", unauth.error or "")
 
@@ -451,7 +451,7 @@ class MultiRoleAssembly(unittest.TestCase):
                 "path": "main.py",
                 "mode": "write",
                 "code": (
-                    "allowed = robot.tools.list_skills()\n"
+                    "allowed = robot.tools.view_env_state()\n"
                     "print('ALLOWED_OK', allowed.call_ok)\n"
                     "print('HAS_MOVE_ATTR', hasattr(robot.tools, 'move'))\n"
                     "try:\n"
@@ -849,7 +849,7 @@ class ToolViewChecks(unittest.TestCase):
         for name in ("a", "b"):
             toolkit.register_tools([ToolDef(name, {"name": name, "description": name, "input_schema": {
                 "type": "object", "properties": {}}}, handler=lambda: ToolOutput(extra={"ok": True}))])
-        view = ToolView(SerialToolExecutor(toolkit), {"a"}, registered=toolkit.get_tool_names())
+        view = ToolView(SerialToolExecutor(toolkit), {"a"})
         self.assertEqual([s["name"] for s in view.get_tool_schemas()], ["a"])
         self.assertTrue(view.call("a", {}).output.success)
         result = view.call("b", {})
@@ -1115,26 +1115,6 @@ class Experience(unittest.TestCase):
             self.assertEqual(kept, ["attempt1.py"])
             log = [json.loads(line) for line in (root / "exp" / "episodes.jsonl").read_text().splitlines()]
             self.assertEqual([entry["kept"] for entry in log], [[], ["programs"], []])
-
-    def test_skills_are_staged_and_seeded(self):
-        from evoab.agent.memory import experience
-        data = get_method("agent").recipe.model_dump(mode="json")
-        data["roles"]["main"]["capabilities"][0] = {"id": "skills", "options": {"write": True}}
-        data["loop"]["episodes"] = {"carry": ["skills"], "keep": "always"}
-        method = Recipe.model_validate(data)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            args = SimpleNamespace(experience_dir=str(root / "exp"), recipe=method)
-            run = root / "run"
-            (run / "scratch").mkdir(parents=True)
-            experience.prepare(args, run)
-            staged = Path(args.skills_root)
-            self.assertTrue((staged / "general").is_dir())
-            (staged / "libero").mkdir(exist_ok=True)
-            (staged / "libero" / "learned.md").write_text("lesson\n")
-            experience.persist(args, run, False)
-            self.assertEqual((root / "exp" / "skills" / "libero" / "learned.md").read_text(), "lesson\n")
-
 
 class HarnessEfficiencyTests(unittest.TestCase):
     def test_default_agent_uses_immediate_return_mode(self):

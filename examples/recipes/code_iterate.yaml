@@ -7,7 +7,7 @@ references:
   - {title: "RAX code", url: "https://github.com/robot-agent-exploration/rax", kind: code}
 roles:
   main:
-    capabilities: [code, skills, episode]
+    capabilities: [code, episode]
     prompt:
       append: >-
         Treat this episode as one attempt in a sequence. Start from the kept programs in programs/ when they apply,

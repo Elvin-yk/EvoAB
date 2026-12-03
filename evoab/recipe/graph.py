@@ -35,15 +35,6 @@ def recipe_graph(recipe: Recipe) -> dict[str, Any]:
         channel = node(f"{name}:channel", "channel", "tools", detail="unified tool calling")
         edges.append({"from": role_id, "to": channel, "kind": "acts through"})
         edges.append({"from": node(f"{name}:context", "context", "identity"), "to": role_id, "kind": "context"})
-        if role.job_tools:
-            jobs = node(
-                f"{name}:cap:jobs",
-                "capability",
-                "jobs",
-                tools=role.job_tools,
-                detail=", ".join(role.job_tools),
-            )
-            edges.append({"from": channel, "to": jobs, "kind": "calls"})
         for capability in role.capabilities:
             if capability.id == "delegate":
                 for target in capability.options.get("roles", []):
@@ -129,9 +120,6 @@ _OWNERS = {
     "capture_scene": "scene",
     "locate": "scene",
     "get_robot_status": "scene",
-    "list_skills": "skills",
-    "read_skill": "skills",
-    "write_skill": "skills",
     "finish": "episode",
     "actor_act": "hybrid",
 }

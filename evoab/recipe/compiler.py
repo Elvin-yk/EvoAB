@@ -43,13 +43,6 @@ class CompiledRole:
             for name in (item.selection.tools or item.module.tools or (f"{item.name}.*",))
         )
 
-    @property
-    def skill_writing(self) -> bool:
-        return any(
-            item.name == "skills" and getattr(item.selection.options, "write", False)
-            for item in self.modules
-        )
-
 
 @dataclass(frozen=True)
 class CompiledRecipe:
@@ -167,7 +160,6 @@ def apply_to_args(args: Any, compiled: CompiledRecipe, *, explicit: set[str] = f
     args.selected_modules = entry.modules
     args.tool_modules = entry.tool_modules
     args.selected_tools = entry.selected_tools
-    args.skill_writing = entry.skill_writing
     args.delegates = entry.delegates
     args.prompt_append = entry.prompt_text
     selections = [item for role in compiled.roles.values() for item in role.modules]
@@ -177,7 +169,7 @@ def apply_to_args(args: Any, compiled: CompiledRecipe, *, explicit: set[str] = f
     args.vla_review = policy.review if policy else None
     args.depth = recipe.inputs.depth
     execution = recipe.execution
-    args.tool_return_mode = execution.return_mode
+    args.tool_return_mode = "immediate"
     args.resource_scheduling = execution.resource_scheduling
     args.execution_mode = execution.mode
     args.observation_profile = (
@@ -186,8 +178,8 @@ def apply_to_args(args: Any, compiled: CompiledRecipe, *, explicit: set[str] = f
     if args.tool_style == "compact":
         if execution.return_mode != "immediate":
             raise ValueError("the compact tool style requires execution.return_mode: immediate")
-        if args.observation_profile != "none" or args.skill_writing or entry.has_code:
-            raise ValueError("the compact tool style does not combine with observation, code or skill writing")
+        if args.observation_profile != "none" or entry.has_code:
+            raise ValueError("the compact tool style does not combine with observation or code")
 
 
 def check_inputs(inputs: Any, description: Any) -> None:

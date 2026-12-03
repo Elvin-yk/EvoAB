@@ -174,7 +174,6 @@ def tool_groups(integration: str, method_id: str = "agent", agent_id: str | None
     from evoab.recipe.compiler import compile_recipe
     from evoab.recipe.methods import get_method
     from evoab.envs import load_integration
-    from evoab.tools.selection import TOOL_GROUPS
 
     request = LaunchRequest(integration, "", "", "", method=method_id, agent=agent_id)
     _, method, _ = resolve_selection(request)
@@ -184,10 +183,7 @@ def tool_groups(integration: str, method_id: str = "agent", agent_id: str | None
     compiled = compile_recipe(entry.recipe, load_integration(integration).get_integration_spec(),
                               base_dir=entry.root).entry
     groups = {item.name: list(item.policies) for item in compiled.modules}
-    if entry.recipe.execution.return_mode == "background":
-        groups["jobs"] = list(TOOL_GROUPS["@jobs"])
-    # Studio starts runs with skill writing disabled.
-    return {group: [name for name in names if name != "write_skill"] for group, names in groups.items()}
+    return groups
 
 
 def _agent_option_flags(request: LaunchRequest, agent: AgentLaunch) -> list[str]:
@@ -288,9 +284,6 @@ def validate(request: LaunchRequest) -> dict:
             raise ValueError("visible_tools must be a list of tool names")
         groups = tool_groups(request.integration, request.method, request.agent)
         allowed = {name for names in groups.values() for name in names}
-        if isinstance(request.params, dict) and request.params.get("execution.return_mode") == "background":
-            from evoab.tools.selection import TOOL_GROUPS
-            allowed.update(TOOL_GROUPS["@jobs"])
         if set(request.visible_tools) - allowed:
             raise ValueError("Selection contains tools not available for this benchmark and Agent")
     _override_flags(request)
@@ -328,8 +321,7 @@ def resolve_run_recipe(request: LaunchRequest, method: dict) -> Recipe:
         if len(recipe.roles) != 1:
             raise ValueError("Agent cards require a single-role recipe")
         roles = team_roles(request.integration, request.team)
-        return_mode = "background" if any(role.get("job_tools") for role in roles.values()) else "immediate"
-        recipe = with_overrides(recipe, {"roles": roles, "execution.return_mode": return_mode})
+        recipe = with_overrides(recipe, {"roles": roles})
     spec = load_integration(request.integration).get_integration_spec()
     if request.visible_tools is not None:
         recipe = _narrow_entry_tools(recipe, compile_recipe(recipe, spec, base_dir=entry.root),
@@ -340,8 +332,6 @@ def resolve_run_recipe(request: LaunchRequest, method: dict) -> Recipe:
 
 def _narrow_entry_tools(recipe: Recipe, compiled, chosen: set[str]) -> Recipe:
     """Write the tool picker's selection into the recipe: capabilities keep only the chosen tools."""
-    from evoab.tools.selection import TOOL_GROUPS
-
     if not chosen:
         raise ValueError("Select at least one tool")
     entry = compiled.entry
@@ -354,21 +344,13 @@ def _narrow_entry_tools(recipe: Recipe, compiled, chosen: set[str]) -> Recipe:
         kept = [name for name in available[capability.id] if name in chosen]
         if kept:
             capabilities.append(capability.model_copy(update={"tools": kept}))
-    jobs = [name for name in TOOL_GROUPS["@jobs"] if name in chosen] \
-        if recipe.execution.return_mode == "background" else None
-    execution = recipe.execution
-    if execution.return_mode == "background" and not jobs:
-        execution = execution.model_copy(update={"return_mode": "immediate"})
-        jobs = None
     needs_initial_obs = not bool(chosen & {"capture_scene", "view_env_state", "run_code"})
     role = entry.role.model_copy(update={
         "capabilities": capabilities,
-        "job_tools": jobs,
         "initial_observation": entry.role.initial_observation or needs_initial_obs,
     })
     return recipe.model_copy(update={
         "roles": {**recipe.roles, recipe.loop.entry: role},
-        "execution": execution,
     })
 
 

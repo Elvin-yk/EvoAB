@@ -26,13 +26,13 @@ families are examples of this architecture, not a closed list of allowed tools.
 | `cli.py`, `config.py`, `session.py` | Resolve configuration and assemble/own the run lifecycle |
 | `recipe/`, `methods/` | Recipes (roles, capabilities, loops), their compilation, the unified built-in method (`agent`) and graphs |
 | `agent/` | The built-in agent: `loop.py` runs the model over a role's tools; `context/` three-layer static prompt assembly; `models/` presets; `memory/` experience; `team/` roles and delegation |
-| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements (`gripper/` including `move` & `move_chunk`, `code/` continuous `write_code` & persistent `run_code`, `scene/`, `skills/`, `episode/`, `hybrid/`, `@tool`) |
+| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements (`gripper/` including `move` & `move_chunk`, `code/` continuous `write_code` & persistent `run_code`, `scene/`, `episode/`, `hybrid/`, `@tool`) |
 | `runtime/` | Schedule tool work, enforce resource exclusion and manage background jobs |
 | `envs/` | Adapt native environments (one package per benchmark) and compose tool families; `protocol/` the environment service contract and client, `observation/` observation collection, `docker/` container setup and start |
 | `servers/` | User-run actor, perception and session verification services, including their contracts, clients and hosts |
 | `records/` | Run artifacts, telemetry and shared events |
 | `apps/` | Console, Studio, replay and workbench commands: present state and route user intent through session interfaces |
-| `resources/` | Package robot-facing prompts and runtime skills |
+| `resources/` | Package robot-facing prompts |
 
 - To add or reproduce a method, write a recipe selecting the required
   capabilities and tools; follow [the add-method skill](docs/agent_skills/add-evoab-method/SKILL.md).
