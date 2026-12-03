@@ -89,7 +89,8 @@ def prepare(args, *, benchmark_name, revision, budgets=BUDGETS, adapter_factory=
                       "seed": args.seed, "settle_steps": args.settle_steps, "max_steps": max_steps,
                       "initial_state_sha256": initial_state_sha256,
                       "evaluation_profile": "direct-rgbd" if args.depth else "direct-rgb"},
-            max_steps=max_steps, depth_enabled=args.depth, convention=macros.IMAGE_CONVENTION)
+            max_steps=max_steps, depth_enabled=args.depth, convention=macros.IMAGE_CONVENTION,
+            requested_instruction=getattr(args, "instruction", None))
     except BaseException:
         env.close()
         raise

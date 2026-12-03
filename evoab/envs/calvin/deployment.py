@@ -65,6 +65,8 @@ def plan(args, runtime, output, run_id):
                "--task", args.task, "--scene", "D", "--scene-reset", "--max-steps", str(MAX_STEPS),
                "--seed", str(seed), "--run-id", run_id, "--output-dir", str(output / "environment"),
                "--host", args.host, "--port", str(port))
+    if getattr(args, "instruction", None):
+        command = (*command, "--instruction", args.instruction)
     connect_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
     return LaunchPlan(command, f"http://{connect_host}:{port}",
                       {"integration": "calvin", "episode_id": run_id, "metadata.task_id": args.task},

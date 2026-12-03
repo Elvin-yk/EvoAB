@@ -73,72 +73,68 @@ def tool_specs(names=NAMES) -> list[ToolSpec]:
     specs = [
         ToolSpec(
             WRITE_CODE,
-            "Create, append to, or surgically edit a Python file inside this episode's continuous code workspace "
-            "(default 'main.py'). Build on existing code across turns with mode='append' or mode='edit' instead of "
-            "rewriting from scratch. Syntax is checked before saving; returns numbered preview and workspace file list.",
+            "Create, append to, or edit a .py file in the episode workspace (default 'main.py'). Syntax-checked; prefer append/edit over full rewrites.",
             schema(
                 {
                     "path": {
                         "type": "string",
                         "default": DEFAULT_FILE,
-                        "description": "Relative .py path inside the episode code workspace (default 'main.py').",
+                        "description": "Relative .py path (default 'main.py').",
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["write", "append", "edit"],
                         "default": "write",
-                        "description": "write: create/replace file; append: add block to end; edit: replace old_text with new_text.",
+                        "description": "write=replace, append=add to end, edit=replace old_text with new_text.",
                     },
                     "code": {
                         "type": "string",
-                        "description": "Python source to write or append (also accepted as replacement text for edit).",
+                        "description": "Python source (also accepted as edit replacement).",
                     },
                     "old_text": {
                         "type": "string",
-                        "description": "Exact existing text to replace when mode='edit'.",
+                        "description": "Exact snippet to replace (mode='edit').",
                     },
                     "new_text": {
                         "type": "string",
-                        "description": "Replacement text when mode='edit'.",
+                        "description": "Replacement snippet (mode='edit').",
                     },
                     "replace_all": {
                         "type": "boolean",
                         "default": False,
-                        "description": "Replace every occurrence of old_text when mode='edit'.",
+                        "description": "Replace all occurrences (mode='edit').",
                     },
                 },
             ),
         ),
         ToolSpec(
             RUN_CODE,
-            "Execute a workspace Python file, entry function, or inline snippet inside this episode's persistent "
-            "Python session. Variables, imports, helper functions and the pre-connected `robot` client persist across "
-            "calls. Camera images captured by robot calls are attached automatically.",
+            "Run a workspace .py file, entry function, or inline snippet in the persistent Python session (variables, imports and `robot` client persist; robot camera images attach automatically).",
             schema(
                 {
                     "path": {
                         "type": "string",
-                        "description": "Optional relative .py workspace file to execute (defaults to 'main.py' if code is omitted).",
+                        "description": "Relative .py file (default 'main.py' if code omitted).",
                     },
                     "code": {
                         "type": "string",
-                        "description": "Optional Python snippet to run directly in the persistent namespace.",
+                        "description": "Inline Python snippet to execute in persistent namespace.",
                     },
                     "entry": {
                         "type": "string",
-                        "description": "Optional function name in the workspace namespace to invoke after loading path.",
+                        "description": "Optional function name to call after loading path.",
                     },
                     "reset": {
                         "type": "boolean",
                         "default": False,
-                        "description": "Reset the in-memory Python namespace before running (workspace files are preserved).",
+                        "description": "Reset in-memory namespace before running.",
                     },
                     "timeout_s": {
                         "type": "number",
                         "minimum": 1,
                         "maximum": 3600,
                         "default": 300,
-                        "description": "Wall-clock execution timeout in seconds.",
+                        "description": "Timeout in seconds.",
                     },
                 },
             ),
@@ -487,11 +483,10 @@ class CodeTools(ToolProvider):
             api_lines.append(f"- `robot.tools.{spec['name']}({sig})`")
         api_block = ("\nAvailable Robot API inside `run_code`:\n" + "\n".join(api_lines)) if api_lines else ""
         text = (
-            "Continuous code workspace (`write_code` + `run_code`): all `.py` files live in one persistent workspace "
-            "(default `main.py`). Prefer `write_code(mode='append'|'edit')` to iterate on existing code rather than "
-            "rewriting from scratch. `run_code` executes in one persistent Python session where variables, functions "
-            "and the connected `robot` client persist across calls (pass `reset=True` only to clear memory). "
-            "Robot calls inside code return `CodeResult(data, images, call_id)` and attach new camera images automatically."
+            "Continuous code (`write_code` + `run_code`): persistent workspace (default `main.py`, prefer `append`/`edit`) "
+            "and persistent Python namespace with pre-connected `robot` (`CodeResult(data, images, call_id)`). "
+            "Combine deterministic multi-waypoint sequences (e.g. pre-grasp -> descend -> close -> lift) or 3D geometry "
+            "math into one `run_code` call rather than burning separate LLM turns per waypoint."
             + api_block
         )
         return (PromptContribution(system=text, source="tools/code"),)

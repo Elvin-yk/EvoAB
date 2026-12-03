@@ -127,7 +127,7 @@ class NativeAgent:
         from nanobot.llm_usage.context import llm_usage_source
         from nanobot.utils.llm_runtime import LLMRuntime
 
-        from evoab.agent.calls import ImageInbox, RecordingHook, _LoopAborted, robot_tools
+        from evoab.agent.calls import ImageInbox, RecordingHook, _LoopAborted, encode_model_image, robot_tools
         from evoab.agent.models.catalog import ModelClient
 
         resolved_role = role or self.role
@@ -168,7 +168,7 @@ class NativeAgent:
                 elapsed_s=0.0,
                 trace_format="native",
             )
-        client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort)
+        client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort, prune_stale_images=True)
         registry = ToolRegistry()
         inbox = ImageInbox()
         root = Path(session_dir or ".") / "agent"
@@ -199,8 +199,9 @@ class NativeAgent:
         for image in prompt.images:
             from nanobot.utils.helpers import build_image_content_blocks
 
+            data, mime = encode_model_image(image.data, image.mime_type)
             user_blocks += build_image_content_blocks(
-                image.data, image.mime_type, image.name or "image", image.name or "image"
+                data, mime, image.name or "image", image.name or "image"
             )
         messages = (
             ([{"role": "system", "content": prompt.system}] if prompt.system else [])

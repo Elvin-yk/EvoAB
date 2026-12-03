@@ -12,7 +12,7 @@ roles:
     description: Plans and acts using modular motion, direct action chunk, continuous code, perception and episode tools.
     capabilities: [scene, gripper, code, episode]
     style: full
-    initial_observation: false
+    initial_observation: true
     prompt: {append: ""}
     max_turns: 0
 loop:

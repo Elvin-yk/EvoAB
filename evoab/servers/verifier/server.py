@@ -8,6 +8,7 @@ from pathlib import Path
 
 from fastapi import APIRouter
 
+from evoab.envs.protocol.snapshots import sniff_image_media_type
 from evoab.records import default_runs_root
 from evoab.records.artifacts.run import read_result_json
 from evoab.records.artifacts.trajectory import append_verification, read_run_records
@@ -46,8 +47,7 @@ def _read_trajectory(path: Path, root: Path, *, include_actions: bool) -> tuple[
                 paths = {name: _shared_file(Path(filename), root) for name, filename in images.items()}
                 for path_to_image in paths.values():
                     with path_to_image.open("rb") as image:
-                        if image.read(8) != b"\x89PNG\r\n\x1a\n":
-                            raise ValueError("Sample image is not a PNG")
+                        sniff_image_media_type(image.read(16))
                 samples.append({"event_seq": event["event_seq"], "snapshot_ref": event["snapshot_ref"],
                                 "native_step": event["native_step"], "image_paths": paths})
             elif include_actions and event.get("type") in {"ToolCall", "ToolResult", "ToolExecution", "ErrorEvent"}:
@@ -64,7 +64,7 @@ def _read_trajectory(path: Path, root: Path, *, include_actions: bool) -> tuple[
 
 
 def process_job(job: VerificationJob, root: Path, *, model_preset: str | None = None,
-                max_camera_groups: int = 4, images_per_request: int = 12) -> Completion:
+                max_camera_groups: int = 8, images_per_request: int = 16) -> Completion:
     trajectory = _shared_file(job.trajectory_path, root)
     expected = VerificationJob.for_session(trajectory.parent, job.request_id)
     if job != expected:
@@ -108,7 +108,7 @@ def process_job(job: VerificationJob, root: Path, *, model_preset: str | None = 
     return Completion(request_id=job.request_id, status="completed")
 
 
-def build_app(runs_root: Path, *, model_preset: str | None = None, max_camera_groups: int = 4, images_per_request: int = 12):
+def build_app(runs_root: Path, *, model_preset: str | None = None, max_camera_groups: int = 8, images_per_request: int = 16):
     if min(max_camera_groups, images_per_request) < 1:
         raise ValueError("Per-request limits for camera groups and images must be positive")
     root = runs_root.expanduser().resolve()
@@ -136,8 +136,8 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18780)
     parser.add_argument("--model-preset", help="EvoAB preset for a model API that accepts text and images")
-    parser.add_argument("--max-camera-groups", type=int, default=4, help="Maximum recorded camera groups per API request")
-    parser.add_argument("--images-per-request", type=int, default=12, help="Maximum camera images per API request")
+    parser.add_argument("--max-camera-groups", type=int, default=8, help="Maximum recorded camera groups per API request")
+    parser.add_argument("--images-per-request", type=int, default=16, help="Maximum camera images per API request")
     args = parser.parse_args()
     app = build_app(args.runs_root, model_preset=args.model_preset, max_camera_groups=args.max_camera_groups,
                     images_per_request=args.images_per_request)

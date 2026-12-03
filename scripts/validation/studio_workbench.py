@@ -301,8 +301,9 @@ class StudioWorkbenchTests(unittest.TestCase):
             class _FakeClient:
                 model = "vlm-judge"
 
-                def __init__(self, preset):
+                def __init__(self, preset, *, reasoning_effort=None):
                     self.preset = preset
+                    self.reasoning_effort = reasoning_effort
 
                 def complete(self, messages):
                     sent_payloads.append(messages[1]["content"][0]["text"])

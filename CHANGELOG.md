@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Improve agent latency, visual/text token efficiency, VLM verifier reliability,
+  and stop/custom-instruction lifecycle:
+  - Enforce prefix-cache-friendly visual context pruning (`WatermarkedImagePruner`)
+    at the provider boundary before `nanobot`'s inline image encoding, and
+    transcode opaque RGB model/verifier PNG frames to same-resolution JPEG
+    (q=85) to avoid multi-second base64 bloat and upstream 32-image resize lag.
+  - Speed up and harden the VLM verifier: default `reasoning_effort="low"`,
+    cap reviewed timeline samples to 8 groups (16 images, 1 VLM call),
+    deduplicate/cap evidence IDs to 32 and observations to 4000 chars before
+    Pydantic validation, and retry malformed/out-of-scope batches once.
+  - Trim tool schemas and wire JSON payloads: compact `ToolOutput` JSON
+    separators, always strip verbose pose/profile/IK noise in `feedback_view`
+    and `GripperTools.action_output`, omit constant camera intrinsics and
+    static extrinsics on repeated action snapshots, and drop redundant `rows`
+    traces from `move_chunk` wire feedback.
+  - Enable `initial_observation: true` in `evoab/methods/agent/method.yaml`,
+    halt agent loops immediately once `finish` is called or the episode ends,
+    raise `triangulate` reprojection tolerance to 8 px, and return
+    `approximate_point_xyz` + reprojected pixel hints/overlay ticks on failure.
+  - Skip post-seal VLM verification on user-cancelled runs, cancel async
+    `ModelClient.complete` tasks cleanly on interrupt, and propagate custom
+    `--instruction` overrides to LIBERO, LIBERO-PRO, CALVIN, and custom Gym
+    adapters so native oracle success does not prematurely end custom-goal runs.
+
 - Share sampled capsule clearance across OpenArm and R1 Lite
   `check_move_feasibility`. R1 Lite MuJoCo enables the profile with its
   pose-path check. Calibrated stock hardware can enable the profile with

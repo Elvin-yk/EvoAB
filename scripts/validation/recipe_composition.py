@@ -135,17 +135,17 @@ class RecipeValidation(unittest.TestCase):
     def test_studio_tool_picker_writes_the_recipe(self):
         from evoab.apps.workbench.launcher import LaunchRequest, resolve_run_recipe
 
-        # Studio's tool picker narrows capabilities in the unified recipe.
+        # Studio's tool picker narrows capabilities in the unified recipe (which defaults to Step 0 initial observation).
         request = LaunchRequest("libero", "", "t", "preset", method="agent",
                                 visible_tools=["move", "capture_scene", "finish"])
         resolved = resolve_run_recipe(request, {"id": "agent"})
         self.assertEqual({item.id: item.tools for item in resolved.entry.capabilities},
                          {"scene": ["capture_scene"], "gripper": ["move"], "episode": ["finish"]})
         self.assertEqual(resolved.execution.return_mode, "immediate")
-        self.assertFalse(resolved.entry.initial_observation)
+        self.assertTrue(resolved.entry.initial_observation)
 
         # Turning off all tools except move_chunk yields Direct Control automatically:
-        # return_mode becomes immediate and initial_observation becomes True.
+        # return_mode becomes immediate and initial_observation stays True.
         direct_req = LaunchRequest("libero", "", "t", "preset", method="agent",
                                    visible_tools=["move_chunk"])
         direct = resolve_run_recipe(direct_req, {"id": "agent"})
@@ -154,14 +154,14 @@ class RecipeValidation(unittest.TestCase):
         self.assertEqual(direct.execution.return_mode, "immediate")
         self.assertTrue(direct.entry.initial_observation)
 
-        # Continuous code selection keeps write_code + run_code + finish without forcing initial_observation.
+        # Continuous code selection keeps write_code + run_code + finish and preserves initial_observation.
         code_req = LaunchRequest("libero", "", "t", "preset", method="agent",
                                  visible_tools=["write_code", "run_code", "finish"])
         code_rec = resolve_run_recipe(code_req, {"id": "agent"})
         self.assertEqual({item.id: item.tools for item in code_rec.entry.capabilities},
                          {"code": ["write_code", "run_code"], "episode": ["finish"]})
         self.assertEqual(code_rec.execution.return_mode, "immediate")
-        self.assertFalse(code_rec.entry.initial_observation)
+        self.assertTrue(code_rec.entry.initial_observation)
 
     def test_continuous_write_code_and_persistent_run_code(self):
         from evoab.runtime.serial import SerialToolExecutor

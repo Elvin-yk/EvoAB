@@ -7,28 +7,12 @@ from evoab.tools.presentation import round_physical
 
 
 RESULT_NOTES = (PromptContribution(system=(
-    "Clean result format: call_ok describes call validity, not object success. "
-    "Tool schemas define parameters, defaults, limits and returned evidence. "
-    "Read each arm's control_frame and grasp_site_description in the environment description. "
-    "steps_executed counts accepted control commands; executed_native_steps counts environment steps. "
-    "state.arms[name].pose is measured world [x,y,z,roll,pitch,yaw], metres and fixed-axis XYZ radians. "
-    "state.native_steps and state.ended describe episode progress. "
-    "gripper is measured normalized opening; gripper_command is the retained drive intent. "
-    "Metric gripper_opening_m and gripper_target_opening_m are measured gap and retained target. "
-    "A distinct applied command is reported when native slew limiting changes it. "
-    "To preserve grip, omit the gripper argument; copying measured opening changes the command. "
-    "The measured pose describes the registered grasp site. Pose arrival does not establish object attachment. "
-    "snapshot_id identifies the returned RGB observation. An artifact_error means observation delivery failed, "
-    "not that acknowledged motion failed; do not repeat an action to recover its images. "
-    "feedback preserves arrival/opening outcomes, errors, tolerances, steps and stop reason. "
-    "Recovery, rejected/uncertain motion and publication failures retain their evidence; do not replay motion to fetch it. "
-    "observation.image_cameras identifies image attachments in order. observation.cameras contains their "
-    "image_path (a directly readable image file), image_size [height,width], intrinsic_K and "
-    "T_world_from_optical when available. Image paths remain available after old inline images leave context. "
-    "Each matrix describes that captured image, not a future view. Camera/physical values are rounded to "
-    "at most five decimals for display; observation.artifact_ref is snapshot JSON with original calibration, "
-    "not an image. Read images from observation.cameras[name].image_path; snapshot artifact IDs are not filenames. "
-    "Missing matrices do not imply known geometry. Static robot resources and initial poses remain in initial input."
+    "Clean result format: call_ok reports call validity, not object success. "
+    "state.arms[name].pose is measured world [x,y,z,roll,pitch,yaw] (metres, fixed-axis XYZ radians); "
+    "gripper is measured opening (0=closed, 1=open), gripper_command is retained drive intent (omit gripper to preserve grip). "
+    "Pose arrival does not establish object contact; artifact_error means image delivery failed, never replay acknowledged motion. "
+    "observation.cameras[name] holds image_path, image_size [h,w], and calibration matrices when available (rounded to 5 decimals; "
+    "observation.artifact_ref holds full snapshot JSON). Static calibration and robot resources are in the initial observation."
 ), source="tools/clean"),)
 
 
@@ -71,19 +55,29 @@ def state_view(state, *, initial=False):
 
 
 def feedback_view(feedback):
-    if (feedback.get("goal_recovery") or feedback.get("stop_evidence")
-            or feedback.get("no_execution") or feedback.get("targets_reached") is False
-            or (feedback.get("ik_statistics") or {}).get("ik_request_failures", 0)):
-        return deepcopy(feedback)
+    """Trim redundant pose echoes and zero-failure IK stats while keeping all error/recovery evidence."""
     result = deepcopy(feedback)
-    for key in ("goal_recovery", "ik_statistics", "control_frames", "profile",
-                "requested_max_steps", "requested_steps", "action", "stop_evidence", "no_execution"):
+    ik_stats = result.get("ik_statistics")
+    keep_ik = isinstance(ik_stats, dict) and bool(ik_stats.get("ik_request_failures", 0))
+    for key in ("control_frames", "profile", "requested_max_steps", "requested_steps", "action"):
         result.pop(key, None)
-    # Keep aggregate pose arrival: public tool descriptions explicitly name it.
+    if not keep_ik:
+        result.pop("ik_statistics", None)
+    if not result.get("goal_recovery"):
+        result.pop("goal_recovery", None)
+    if not result.get("stop_evidence"):
+        result.pop("stop_evidence", None)
+    if not result.get("no_execution"):
+        result.pop("no_execution", None)
+    has_recovery = bool(result.get("goal_recovery"))
     for arm in result.get("arms", {}).values():
-        for key in ("target_pose", "actual_pose", "target_position", "target_quaternion",
-                    "actual_position", "actual_quaternion", "execution_target_position",
-                    "execution_target_quaternion", "target_gripper", "actual_gripper"):
+        drop_keys = (
+            "target_pose", "actual_pose", "target_position", "target_quaternion",
+            "actual_position", "actual_quaternion", "target_gripper", "actual_gripper",
+        )
+        if not has_recovery:
+            drop_keys = (*drop_keys, "execution_target_position", "execution_target_quaternion")
+        for key in drop_keys:
             arm.pop(key, None)
         if arm.get("opening_reached") is None:
             arm.pop("opening_reached", None)

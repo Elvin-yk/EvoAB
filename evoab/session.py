@@ -163,9 +163,9 @@ def _capture_observation(
     else:
         raw_state = episode.state.model_dump(mode="json")
     metadata = {
-        "captured_at": captured_at,
         "state": without_evaluation_facts(raw_state),
         **snap_meta,
+        "captured_at": captured_at,
         "image_cameras": [image.name for image in images],
     }
     if persist_path is not None:
@@ -682,10 +682,8 @@ class Session:
         self._agent_started_at = time.time()
         args, assembly = self._args, self._assembly
         error_msg = None
-        entry_name = args.compiled_recipe.recipe.loop.entry
-        has_finish = "finish" in assembly.role_tools.get(entry_name, frozenset())
         episode = assembly.integration_session.episode
-        should_stop = (lambda: bool(episode.state.ended)) if not has_finish else None
+        should_stop = lambda: bool(episode.finished or episode.state.ended)
         try:
             logger.info("Task: %s", args.instruction)
             if assembly.delegation is not None:
@@ -709,6 +707,13 @@ class Session:
                     deadline=self._deadline,
                     on_abort=self._abort_active_work,
                 )
+            if (
+                self._agent_result is not None
+                and not self._agent_result.message
+                and isinstance(episode.finish_request, dict)
+                and episode.finish_request.get("summary")
+            ):
+                self._agent_result.message = str(episode.finish_request["summary"])
             _log_agent_result(self._agent_result)
         except KeyboardInterrupt as error:
             self.cancel()
@@ -750,8 +755,7 @@ class Session:
         )
         episode = assembly.integration_session.episode
         role_visible = assembly.role_tools.get(role, frozenset())
-        has_finish = "finish" in role_visible
-        should_stop = (lambda: bool(episode.state.ended)) if not has_finish else None
+        should_stop = lambda: bool(episode.finished or episode.state.ended)
         role_obs_tools = set(role_visible) | set(assembly.role_code_tools.get(role, ()))
         role_can_self_observe = bool(role_obs_tools & {"capture_scene", "view_env_state"})
         role_wants_initial_obs = bool(compiled.role.initial_observation) or (
@@ -819,6 +823,13 @@ class Session:
         finally:
             with self._role_lock:
                 self._role_agents.discard(agent)
+        if (
+            result is not None
+            and not result.message
+            and isinstance(episode.finish_request, dict)
+            and episode.finish_request.get("summary")
+        ):
+            result.message = str(episode.finish_request["summary"])
         finished_at = time.time()
         role_timing = None
         try:
@@ -1052,6 +1063,13 @@ def _finalize_run(
             failure_category="provider_transport",
             metadata=outcome.metadata,
         )
+    cancelled_run = bool(
+        (error_msg and "Interrupted by user" in error_msg)
+        or getattr(result, "stop_reason", None) == "cancelled"
+        or outcome.failure_category == "cancelled"
+    )
+    if cancelled_run and outcome.failure_category != "cancelled":
+        outcome = replace(outcome, failure_category="cancelled")
     if not assembly.allow_automatic_retry and outcome.retryable:
         outcome = replace(outcome, retryable=False)
     task_success = outcome.success
@@ -1095,7 +1113,8 @@ def _finalize_run(
     )
     verifier_url = getattr(args, "verifier_url", None)
     verifier_model = getattr(args, "verifier_model", None)
-    verify_requested = bool(verifier_url or verifier_model)
+    # Never block shutdown with a post-seal VLM verification call on a user-cancelled run.
+    verify_requested = bool(verifier_url or verifier_model) and not cancelled_run
     job = None
     if verify_requested:
         from evoab.servers.verifier.contracts import VerificationJob

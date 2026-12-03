@@ -33,12 +33,11 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
              "maxItems": len(cameras), "uniqueItems": True}
     specs = [
         ToolSpec("view_env_state",
-            "Read completed RGB/state records without depth capture or physics. Calibration may be unavailable; use the declared scene-capture tool for calibrated geometry. step=-1 selects the latest record; step=0 the initial record."
-            if depth_cameras else "Read completed RGB/state records without advancing physics. Calibration may be unavailable; use capture_scene for calibrated geometry. step=-1 selects the latest record; step=0 the initial record.",
+            "Read completed RGB/state records without advancing physics (step=-1 latest, step=0 initial). Use capture_scene for fresh calibrated geometry.",
             schema({"step": {"type": "integer", "minimum": -1, "default": -1}, "cameras": views}), True),
         ToolSpec("capture_scene",
-            "Freeze RGB, depth and calibration from one state without advancing action steps. Pass the returned immutable snapshot_id to the declared feature-localization tool; RGB is attached."
-            if depth_cameras else "Freeze RGB and calibration from one state without advancing action steps. RGB is attached; use its immutable snapshot_id for localization. Calibration belongs to each returned image grid.",
+            "Freeze RGB, depth, calibration and robot state without advancing steps; returns snapshot_id and attached RGB."
+            if depth_cameras else "Freeze RGB, calibration and robot state without advancing steps; returns snapshot_id and attached RGB.",
             schema({"cameras": views}), True),
     ]
     methods, properties, descriptions = [], {}, []
@@ -72,12 +71,8 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
         properties["observations"] = {"type": "array", "minItems": 2, "maxItems": min(3, len(calibrated_cameras)),
             "items": schema({"camera": {"type": "string", "enum": calibrated_cameras},
                              "pixel": PIXEL}, ("camera", "pixel"))}
-        descriptions.append("method=triangulate requires observations from 2-3 distinct cameras in this snapshot, "
-                            "each {camera,pixel:[row,col]} identifying the SAME physical point. "
-                            "Omit camera, points, prompt and point. Uses RGB pinhole calibration to return geometry.valid, "
-                            "reasons, ray_angle_deg and reprojection_errors_px; point_xyz exists only when valid. "
-                            "No automatic correspondence matching: low reprojection error does not prove identity. "
-                            "Do not match independent mask centers. Use distinct viewpoints and undistorted images.")
+        descriptions.append("method=triangulate: pass observations=[{camera,pixel:[row,col]},...] from 2-3 distinct cameras for the SAME physical point (omit camera/points/prompt/point). "
+                            "Returns geometry.valid, reprojection_errors_px, ray_angle_deg, point_xyz (or approximate_point_xyz + projected_pixels hints when reprojection exceeds threshold).")
     if scene_geometry and "triangulate" in methods:
         properties["correspondences"] = {"type": "array", "minItems": 1, "maxItems": 64,
                                           "items": properties["observations"]}
@@ -162,7 +157,10 @@ class SceneTools(ToolProvider):
         parts = [f"Scene tools: {', '.join(spec.name for spec in specs)}."]
         if methods:
             parts.append(f"Available `locate` methods: {method_description}.")
-        parts.append("Captured snapshots are immutable historical measurements; re-capture after motion.")
+        parts.append(
+            "Captured snapshots are immutable; re-capture after motion. "
+            "Initial observation and `capture_scene` already include full robot `state`—do not call `get_robot_status` alongside them."
+        )
         return (PromptContribution(system=" ".join(parts), source="tools/scene"),)
 
     def get_tools(self):
