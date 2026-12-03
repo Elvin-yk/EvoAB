@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- Unify all robot-agent paradigms (`tools`, `code`, `action`) under one
+  everything-is-a-tool `agent` method (`evoab/methods/agent/method.yaml`),
+  removing the separate `tools` / `code` / `action` methods, `Role.act`,
+  `Role.action`, `DirectPolicy`, `run_program`, and legacy `direct/` trace
+  replay:
+  - **Direct Control as a tool (`move_chunk`)**: added `move_chunk` alongside
+    `move` in `evoab/tools/gripper/` (`chunks.py`, `provider.py`) supporting
+    `abs_eef`, `delta_eef`, and `joint_abs` with unified `0 = closed, 1 = open`
+    gripper semantics, per-row step-limit clamping, and automatic multi-view RGB
+    feedback. Selecting only `move_chunk` (or `move`) automatically attaches
+    Step 0 visual observations and stops cleanly when `episode.state.ended`
+    becomes true.
+  - **Continuous Code as tools (`write_code` + `run_code`)**: added
+    `evoab/tools/code/` operating on one persistent episode workspace
+    (`<run_dir>/scratch/`, default `main.py`, with `write` / `append` / `edit`,
+    AST syntax checks and `.history/` snapshots) and one persistent Python
+    worker process that keeps variables, helper functions, and the connected
+    `robot` API client alive across turns.
+  - **Three-layer static prompt and corrected startup order**: reordered session
+    initialization to `deploy -> assemble 3-layer static prompt & tools ->
+    capture Step 0 observation -> agent turn 1`, persisting
+    `effective_prompt.md`, `prompt_sections.json`, and
+    `initial_observation.json`. The system prompt now cleanly separates
+    `## 1. Benchmark`, `## 2. Embodiment`, `## 3. Sensors`, and strictly
+    tool-gated notes, stripping leaked `robot_prompt`, raw `artifacts`,
+    `actor_observation_state`, and obsolete runtime instructions; user messages
+    carry only the user instruction (and optional Step 0 observation).
+  - **Unified Studio tool picker & timeline**: replaced the 3-method dropdown on
+    `#new` with a unified tool-toggle popover (quick presets for all tools,
+    direct `move_chunk`, pose `move`, and continuous code, per-tool checkboxes,
+    and inline `move_chunk` representation selector), reordered the right-hand
+    inspector to `deploy -> prompt (3-layer breakdown) -> Step 0 observe`,
+    removed misleading `场景原指令` from prompt metadata and legacy `direct/`
+    replay paths, and rendered rich drawers for `move_chunk`, `write_code`, and
+    `run_code`.
+  - **Migration**: replace `--recipe tools|code|action` with `--recipe agent`
+    (or `examples/recipes/direct.yaml` / `examples/recipes/code.yaml`), replace
+    `roles.<r>.act` / `roles.<r>.action.*` overrides with tool selection and
+    `roles.<r>.capabilities.gripper.options.chunk_*`, and remove legacy
+    `direct/` run directories produced by earlier builds.
+
 - Add visual scene selection and inline initial-scene preview on Studio's New Run
   screen (`evoab/apps/workbench/scene_previews.py`, `evoab/envs/libero/preview.py`,
   `evoab/envs/calvin/preview.py`, and

@@ -23,7 +23,7 @@ from evoab.agent.loop import agent_launch
 from evoab.agent.models.contracts import PresetCompatibilityError
 from evoab.embody import ROBOT_BACKENDS
 from evoab.apps.workbench.build import build_info
-from evoab.apps.workbench import benchmarks, direct_trace, jobs, recordings, trace
+from evoab.apps.workbench import benchmarks, jobs, recordings, trace
 from evoab.apps.workbench.launcher import (
     REASONING_EFFORTS, LaunchRequest, launch, methods, resolve_selection, tool_groups, validate,
 )
@@ -179,7 +179,7 @@ class Workbench:
         except (KeyError, ValueError, TypeError) as error:
             raise Invalid(str(error)) from error
 
-    def tool_groups(self, integration: str, method: str, agent: str) -> dict[str, list[str]]:
+    def tool_groups(self, integration: str, method: str = "agent", agent: str | None = None) -> dict[str, list[str]]:
         try:
             return tool_groups(integration, method, agent)
         except ValueError as error:
@@ -736,19 +736,12 @@ class Workbench:
 
     def trace(self, run_id: str) -> dict[str, Any]:
         run_dir = self.run_dir(run_id)
-        live_check = lambda: is_run_live(self.runs_root, run_dir, self._run_dirs)
-        return (
-            direct_trace.build(run_dir, live=live_check)
-            if direct_trace.is_direct(run_dir)
-            else trace.build_trace(run_dir, live=live_check)
-        )
+        return trace.build_trace(run_dir, live=lambda: is_run_live(self.runs_root, run_dir, self._run_dirs))
 
     def round(self, run_id: str, index: int) -> dict[str, Any]:
-        """One model round (agent runs) or one inference (Direct runs), 0-based."""
+        """One model round, 0-based."""
         run_dir = self.run_dir(run_id)
         try:
-            if direct_trace.is_direct(run_dir):
-                return direct_trace.call_detail(run_dir, index + 1)
             return trace.round_detail(
                 run_dir,
                 index,

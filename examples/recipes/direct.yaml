@@ -1,0 +1,17 @@
+# Pure Direct Control: disable all tools except move_chunk, with automatic initial visual observation.
+id: direct
+label: Direct control
+summary: Pure direct action-chunk control with only move_chunk enabled.
+roles:
+  main:
+    description: Emits direct action chunks row by row from multi-camera visual feedback.
+    initial_observation: true
+    capabilities:
+      - id: gripper
+        tools: [move_chunk]
+        options:
+          chunk_representation: abs_eef
+          chunk_horizon: [3, 15]
+          chunk_step_limits: [0.02, 0.1]
+loop: {entry: main}
+execution: {return_mode: immediate}

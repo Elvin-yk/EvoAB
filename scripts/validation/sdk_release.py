@@ -55,8 +55,7 @@ print('Installed SDK:', evoab.__file__)
     command([python, '-m', 'evoab', 'images', '--help'])
     # Offline method checks: the built-in agent needs no model or credential to validate a recipe.
     for integration in ('libero', 'libero_pro', 'calvin'):
-        for method in ('tools', 'code', 'action'):
-            command([python, '-m', 'evoab', 'methods', 'validate', method, '--benchmark', integration])
+        command([python, '-m', 'evoab', 'methods', 'validate', 'agent', '--benchmark', integration])
     command([python, '-I', '-c', """from pathlib import Path
 from importlib.util import find_spec
 import evoab
@@ -86,24 +85,24 @@ except ValueError:
 else:
     raise AssertionError('A model-service setup was accepted')
 assert not any(name in sys.modules for name in ("mujoco", "jax", "torch", "scipy"))
-resolved = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='tools').resolve()
-assert resolved.recipe_id == 'tools' and resolved.act == ('tools',)
-mixed = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='tools',
-                      recipe_overrides={'roles.main.act': ['tools', 'code', 'action']}).resolve()
-assert mixed.act == ('tools', 'code', 'action') and mixed.direct_config.representation == 'abs_eef'
-assert resolved.tool_modules == ('skills', 'scene', 'gripper', 'episode')
-clean = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='tools', recipe_overrides={
+resolved = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='agent').resolve()
+assert resolved.recipe_id == 'agent'
+assert resolved.tool_modules == ('skills', 'scene', 'gripper', 'code', 'episode')
+delta = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='agent',
+                      recipe_overrides={'roles.main.capabilities.gripper.options.chunk_representation': 'delta_eef'}).resolve()
+assert delta.recipe.entry.capability('gripper').options['chunk_representation'] == 'delta_eef'
+clean = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='agent', recipe_overrides={
     'roles.main.style': 'compact', 'execution.return_mode': 'immediate', 'roles.main.capabilities': [
         {'id': 'gripper', 'tools': ['move']}, {'id': 'scene', 'tools': ['capture_scene']}, 'episode']}).resolve()
 assert clean.selected_tools == ('move', 'capture_scene', 'finish')
 hybrid = SessionConfig(benchmark='calvin', env_url='http://127.0.0.1:18760',
-    recipe='tools', action_model_url='http://127.0.0.1:18769',
+    recipe='agent', action_model_url='http://127.0.0.1:18769',
     benchmark_options={'action_model_checkpoint_sha256': 'a' * 64},
     recipe_overrides={'roles.main.capabilities': ['skills', 'scene', 'gripper',
                                                   {'id': 'hybrid', 'options': {'review': False}}, 'episode']}).resolve()
 assert hybrid.tool_modules == ('skills', 'scene', 'gripper', 'hybrid', 'episode')
 pro_policy = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18782',
-    recipe='tools', action_model_url='http://127.0.0.1:18769',
+    recipe='agent', action_model_url='http://127.0.0.1:18769',
     benchmark_options={'action_model_checkpoint_sha256': 'a' * 64},
     recipe_overrides={'roles.main.capabilities': [
         'scene', {'id': 'hybrid', 'options': {'review': False}}, 'episode']}).resolve()
@@ -115,9 +114,9 @@ rmbench_actor = resolve_actor(dict(backend='simplememvla_rmbench', native_root='
 assert rmbench_actor.definition.name == 'simplememvla_rmbench'
 assert find_spec('evoab.envs.rmbench') is None
 assert not any(name in sys.modules for name in ('rmbench_sim', 'mujoco', 'torch', 'scipy'))
-assert {'tools', 'code', 'action'} == {
+assert {'agent'} == {
     m.id for m in __import__('evoab.recipe.methods', fromlist=['x']).list_methods()}
-for resource in ('methods/tools/method.yaml', 'methods/action/CARD.md', 'resources/prompts/runtime/tools_and_code.md'):
+for resource in ('methods/agent/method.yaml', 'methods/agent/CARD.md', 'resources/prompts/runtime/hybrid.md'):
     assert (root / resource).is_file(), resource
 for name in ('robodojo', 'robotwin', 'libero_plus', 'metaworld'):
     assert find_spec(f'evoab.envs.{name}') is None, name

@@ -9,18 +9,13 @@ from evoab.recipe.compiler import CompiledRole
 
 
 def role_namespace(args: Any, role: CompiledRole) -> Any:
-    """A copy of the run namespace with one role's brain and ways of acting applied.
-
-    A role without its own model preset uses the run's model.
-    """
+    """A copy of the run namespace with one role's brain and tool settings applied."""
     brain = role.role.brain
     namespace = copy.copy(args)
     namespace.agent_backend = "native"
     namespace.model = brain.model or brain.model_preset or args.model
     if brain.reasoning_effort is not None:
         namespace.reasoning_effort = brain.reasoning_effort
-    namespace.act = role.act
-    namespace.direct_config = role.direct
     namespace.max_turns = role.role.max_turns
     namespace.skill_writing = role.skill_writing
     namespace.tool_style = role.role.style

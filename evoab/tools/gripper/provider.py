@@ -9,6 +9,12 @@ from evoab.envs.protocol.contracts import (
     LIVE_ROBOT_STATE, POSE_PATH_IK, EpisodeInfo, PosePathCheckRequest, RequestRejected,
 )
 from evoab.tools.toolkit import ActionOutcome, ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
+from evoab.tools.gripper.chunks import (
+    MOVE_CHUNK,
+    REPRESENTATIONS,
+    ChunkConfig,
+    execute_chunk,
+)
 from evoab.tools.gripper.contracts import MOTION_PROFILES, MoveRequest, StationaryRequest, motion_profiles
 from evoab.tools.gripper.opening import native_opening, normalized_opening_tolerance
 from evoab.tools.gripper.motion import ClientPrimitiveBackend, MotionExecutor, motion_execution, nominal_pose_path
@@ -18,12 +24,12 @@ from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
 POSE6 = {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
          "description": "Absolute world grasp-site [x,y,z,roll,pitch,yaw]; metres and fixed-axis XYZ radians, R=Rz(yaw)@Ry(pitch)@Rx(roll)."}
 OPENING = {"type": "number", "minimum": 0, "maximum": 1, "description": "Normalized opening: 0=closed, 1=open."}
-NAMES = ("move",)
+NAMES = ("move", MOVE_CHUNK)
 CHECK_MOVE_FEASIBILITY = "check_move_feasibility"
 GRIPPER_COMMANDS = {"close": 0.0, "open": 1.0}
 # Motion stops after which the requested action did not finish as planned.
 INCOMPLETE_STOPS = frozenset({"planning_rejected", "unsafe_motion", "tracking_interrupted", "native_end",
-                              "operator_recovery_required",
+                              "operator_recovery_required", "cancelled",
                               # A whole path that ran only its verified reachable part.
                               "reachable_prefix"})
 # The step receipt's recovery facts (StepReceipt) that decide how a failed action may continue.
@@ -38,6 +44,8 @@ def tool_policies(names=NAMES):
     policies = {
         "move": ToolExecutionPolicy(resource_key="episode", return_mode="background",
                                     concurrency="exclusive", mutates_world=True),
+        MOVE_CHUNK: ToolExecutionPolicy(resource_key="episode", return_mode="background",
+                                        concurrency="exclusive", mutates_world=True, replan_observation=True),
         CHECK_MOVE_FEASIBILITY: ToolExecutionPolicy(resource_key="episode", concurrency="exclusive"),
     }
     return {name: policies[name] for name in names}
@@ -105,43 +113,74 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
 class GripperTools(ToolProvider):
     provider_id = "gripper"
 
-    def __init__(self, episode, *, names=NAMES):
+    def __init__(self, episode, *, names=NAMES, chunk_config: ChunkConfig | None = None):
         if not names or len(set(names)) != len(names) or not set(names) <= {*NAMES, CHECK_MOVE_FEASIBILITY}:
             raise ValueError("Select distinct supported gripper tools")
         can_check = supports_move_check(getattr(episode.description, "capabilities", ()))
         read_only = episode.description.environment.metadata.get("read_only", False)
-        self.names = tuple(name for name in names if (name != CHECK_MOVE_FEASIBILITY or can_check)
-                           and (name != "move" or not read_only))
+        self.names = tuple(
+            name for name in names
+            if (name != CHECK_MOVE_FEASIBILITY or can_check)
+            and (name not in ("move", MOVE_CHUNK) or not read_only)
+        )
         self.episode = episode
         self.opening_models = episode.description.environment.metadata.get("gripper_opening_models", {})
+        self.chunk_config = chunk_config or ChunkConfig()
+        self._cancel_event = None
+        self._chunk_representation = (
+            REPRESENTATIONS[self.chunk_config.representation].bind(episode.description.environment)
+            if MOVE_CHUNK in self.names
+            else None
+        )
+
+    def set_cancel_event(self, event) -> None:
+        self._cancel_event = event
 
     @property
     def prompt_contributions(self):
-        names = self.names
-        return (PromptContribution(system=(
-            "Gripper operation labels (not fixed callable names): " + ", ".join(names) + ". "
-            "Tool schemas define parameters, defaults, limits and returned evidence. "
-            "Read each arm's control_frame and grasp_site_description in the environment description. "
-            "call_ok reports call validity, not motion or object success. "
-            "Direct feedback reports the whole call: steps_executed counts accepted control commands; executed_native_steps counts environment steps. "
-            "Read state.native_steps and state.ended for episode progress. "
-            "Environment state uses arms[arm].control_pose, joints, gripper (normalized measured opening) and gripper_command (complete normalized drive intent, retained across accepted actions). "
-            "When metric calibration is available, arm metadata.gripper_opening_m is the actual signed pad gap in metres; gripper_target_opening_m describes the retained intent, and gripper_applied_target_opening_m describes the native slew-limited target. "
-            "To preserve grip, omit the gripper argument; copying measured opening changes the command. "
-            "control_pose and feedback.actual_position measure the registered grasp site. State control_pose keeps its position and wxyz quaternion; move inputs and feedback.arms[arm].target_pose/actual_pose use six values in metres and XYZ radians. Grasp-site arrival does not establish object attachment. "
-            "Direct action snapshot_id identifies the returned RGB observation. camera_calibration contains same-frame intrinsic_K and T_world_from_optical for calibrated cameras; disabled or unsupported cameras have no metric calibration. An artifact_error means observation delivery failed, not that acknowledged motion failed; do not repeat an action to recover its images."
-        ), source="tools/gripper"),)
+        if not self.names:
+            return ()
+        lines = []
+        if "move" in self.names:
+            lines.append(
+                "move: targets use [x,y,z,roll,pitch,yaw] (world metres, fixed-axis XYZ radians) and normalized gripper "
+                "opening (0=closed, 1=open, or 'open'/'close' when pose is omitted). Omit gripper during transport to "
+                "preserve grip intent; use separate calls for close-then-lift or open-then-retreat. Check feedback "
+                "(targets_reached, stop_reason, opening_status) and returned RGB images; pose arrival is not object attachment."
+            )
+        if MOVE_CHUNK in self.names and self._chunk_representation is not None:
+            env = self.episode.description.environment
+            lines.append(
+                self._chunk_representation.guidance(
+                    self.chunk_config.horizon, self.chunk_config.limits, env.control_frequency_hz
+                )
+            )
+        if CHECK_MOVE_FEASIBILITY in self.names:
+            lines.append("check_move_feasibility: verifies nominal waypoint IK without executing motion.")
+        lines.append(
+            "An artifact_error means image delivery failed, not that acknowledged motion failed; never replay an "
+            "acknowledged or uncertain motion."
+        )
+        return (PromptContribution(system="\n".join(lines), source="tools/gripper"),)
 
     def get_tools(self):
         return self._bind_tools()
 
     def _bind_tools(self):
-        metadata = self.episode.description.environment.metadata
-        specs = tool_specs([arm.name for arm in self.episode.description.environment.arms],
+        env = self.episode.description.environment
+        metadata = env.metadata
+        arm_names = tuple(arm.name for arm in env.arms)
+        specs = tool_specs(list(arm_names),
                            opening_models=self.opening_models,
                            profiles=motion_profiles(metadata.get("motion_profiles")),
                            normalized_opening_tolerance=normalized_opening_tolerance(metadata),
                            execution=motion_execution(metadata))
+        if MOVE_CHUNK in self.names and self._chunk_representation is not None:
+            specs.append(
+                self._chunk_representation.tool_spec(
+                    self.chunk_config.horizon, arm_names, self.chunk_config.limits, env.control_frequency_hz
+                )
+            )
         if CHECK_MOVE_FEASIBILITY in self.names:
             specs.append(ToolSpec(
                 CHECK_MOVE_FEASIBILITY,
@@ -240,11 +279,23 @@ class GripperTools(ToolProvider):
         self.episode.require_active()
         start_state = self.episode.state.model_copy(deep=True)
         backend = ClientPrimitiveBackend(self.episode.env, start_state, on_reply=self.episode.accept_primitive)
-        feedback = getattr(MotionExecutor(backend), method)(request)
+        feedback = getattr(MotionExecutor(backend, cancel_event=self._cancel_event), method)(request)
         if opening_feedback:
             feedback["opening_requests"] = opening_feedback
         reply = backend.last_reply
         if reply is None:
+            if feedback.get("stop_reason") == "cancelled":
+                return ToolOutput(
+                    success=False,
+                    error="move cancelled before execution",
+                    extra={
+                        "state": state_for_model(self.episode.state.model_dump(mode="json")),
+                        "feedback": round_physical(feedback),
+                        "no_execution": True,
+                        "cancelled": True,
+                    },
+                    action=ActionOutcome(complete=False, executed="none"),
+                )
             raise RequestRejected("The motion program did not execute a primitive step")
         # The final receipt's recovery facts decide how the executor may continue.
         facts = {key: reply.feedback.get(key) for key in RECOVERY_FACTS}
@@ -254,7 +305,16 @@ class GripperTools(ToolProvider):
             "state_before": start_state,
             "feedback": feedback,
         })
-        return self.action_output(reply, cameras=cameras, facts=facts)
+        output = self.action_output(reply, cameras=cameras, facts=facts)
+        if feedback.get("stop_reason") == "cancelled":
+            output = ToolOutput(
+                success=False,
+                error="move cancelled",
+                extra={**output.extra, "cancelled": True},
+                images=output.images,
+                action=output.action,
+            )
+        return output
 
     def _move_targets(self, targets):
         converted, feedback = [], {}
@@ -324,6 +384,21 @@ class GripperTools(ToolProvider):
         return self._run_motion_program(request, "move",
                                         cameras=self._action_cameras([target.arm for target in request.targets]),
                                         opening_feedback=opening_feedback)
+
+    def move_chunk(self, actions, note=None):
+        if self._chunk_representation is None:
+            raise RequestRejected("move_chunk is not enabled in this session")
+        arguments = {"actions": actions}
+        if note is not None:
+            arguments["note"] = note
+        return execute_chunk(
+            self.episode,
+            self._chunk_representation,
+            self.chunk_config,
+            arguments,
+            stopped_fn=self._stopped,
+            cancel_event=self._cancel_event,
+        )
 
     def check_move_feasibility(self, **arguments) -> ToolOutput:
         request, _ = self._motion_request(**arguments)

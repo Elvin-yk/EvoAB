@@ -1,6 +1,5 @@
 """Pinned LIBERO-family native observations, OSC actions and task outcomes."""
 import time
-from importlib import resources
 
 import numpy as np
 
@@ -52,14 +51,16 @@ class LiberoAdapter:
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                                  joint_names=self.binding.joint_names,
                                  grasp_site_description="Midpoint of the Panda finger pads; opening is normalized 0 closed, 1 open.")],
-            cameras=[CameraDescription(name=name,
+            cameras=[CameraDescription(
+                name=name,
+                role="wrist" if "eye_in_hand" in name else "scene",
                 has_depth=depth_enabled and not (name == "agentview" and self.distorted_agentview),
-                has_calibration=not (name == "agentview" and self.distorted_agentview)) for name in CAMERAS],
+                has_calibration=not (name == "agentview" and self.distorted_agentview),
+            ) for name in CAMERAS],
             control_frequency_hz=20.0, max_episode_steps=max_steps,
             metadata={"image_recording_stride": image_recording_stride(20),
-                      "control_constraints": self.binding.constraint, "observation_source": "native_libero_wrapper",
-                      "robot_prompt": resources.files("evoab.resources").joinpath(
-                          "prompts/direct/libero_panda.md").read_text(encoding="utf-8")},
+                      "control_constraints": self.binding.constraint,
+                      "observation_source": "native_libero_wrapper"},
         )
 
         from evoab.envs.robot_resources import add_robot_resources, mujoco_robot_model

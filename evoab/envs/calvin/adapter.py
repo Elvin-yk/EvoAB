@@ -51,7 +51,11 @@ class CalvinAdapter:
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                 joint_names=joint_names,
                 grasp_site_description="Native Panda TCP between the longer finger pads; binary opening, 0 closed and 1 open.")],
-            cameras=[CameraDescription(name=name, has_depth=depth_enabled) for name in self.cameras],
+            cameras=[CameraDescription(
+                name=name,
+                role="wrist" if name == "gripper" else "scene",
+                has_depth=depth_enabled,
+            ) for name in self.cameras],
             control_frequency_hz=float(env.control_freq), max_episode_steps=max_steps,
             action_binding=BINDING_NAME,
             metadata={"control_constraints": "World-frame absolute TCP poses; gripper targets below 0.5 close, otherwise open.",

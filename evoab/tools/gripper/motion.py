@@ -251,10 +251,14 @@ def _rejection_evidence(diagnostics: dict) -> dict:
 class MotionExecutor:
     """Run one bounded model action against a primitive-step backend."""
 
-    def __init__(self, backend: Any, on_step: Callable[[EnvironmentState], None] | None = None) -> None:
+    def __init__(self, backend: Any, on_step: Callable[[EnvironmentState], None] | None = None, *, cancel_event=None) -> None:
         self.backend = backend
         self.on_step = on_step
         self.arms = {arm.name: arm for arm in backend.description.arms}
+        self._cancel_event = cancel_event
+
+    def _cancelled(self) -> bool:
+        return self._cancel_event is not None and self._cancel_event.is_set()
 
     def _participants(self, names: list[str]) -> list[str]:
         if not names or len(names) != len(set(names)) or not set(names) <= self.arms.keys():
@@ -353,6 +357,9 @@ class MotionExecutor:
         while executed < request.max_steps:
             if state.ended:
                 reason = "native_end"
+                break
+            if self._cancelled():
+                reason = "cancelled"
                 break
             command_arms = self._held(start, moving=participants)
             waypoints = {name: tracker.waypoint() for name, tracker in trackers.items()}
@@ -475,6 +482,20 @@ class MotionExecutor:
                 openings[name] = opening
                 opening.update(arm)
         # Idle arms hold their measured joints; a path is never retried inside this call.
+        if self._cancelled():
+            return {
+                "execution": "wholepath", "targets_reached": False,
+                "hold_reports": {},
+                "control_frames": {name: self.arms[name].control_frame for name in participants},
+                "profile": request.profile,
+                "arms": {name: {**tracker.feedback(), "target_gripper": tracker.gripper,
+                                "actual_gripper": start.arms[name].gripper, "gripper_command_submitted": False,
+                                "opening_reached": None, "opening_status": "not_requested"}
+                         for name, tracker in trackers.items()},
+                "steps_executed": 0, "requested_max_steps": request.max_steps,
+                "executed_native_steps": 0, "pose_reached": False,
+                "stop_reason": "cancelled", "stop_evidence": None, "no_execution": True,
+            }
         arms: dict[str, ArmCommand | JointTarget] = dict(self._held_joints(start))
         arms.update({name: ArmCommand(pose=_pose(np.r_[tracker.target_xyz, tracker.target_quaternion]),
                                       gripper=tracker.gripper) for name, tracker in trackers.items()})
@@ -524,6 +545,16 @@ class MotionExecutor:
         for name, opening in openings.items():
             opening.update(start.arms[name])
         duration = steps / self.backend.description.control_frequency_hz
+        if self._cancelled():
+            return {
+                "execution": "wholepath_joint_hold",
+                "arms": {name: {"target_gripper": value, "actual_gripper": start.arms[name].gripper,
+                                "opening_reached": None, "opening_status": "unavailable"}
+                         for name, value in grippers.items()},
+                "hold_reports": {}, "requested_steps": steps, "requested_duration_s": duration,
+                "steps_executed": 0, "executed_native_steps": 0,
+                "stop_reason": "cancelled", "stop_evidence": None, "no_execution": True,
+            }
         receipt = self._advance(PathCommand(
             arms=self._held_joints(start, grippers), max_segments=1,
             segment_m=motion_profiles(metadata.get("motion_profiles"))["standard"].max_step_m,
@@ -567,6 +598,9 @@ class MotionExecutor:
         for _ in range(steps):
             if state.ended:
                 reason = "native_end"
+                break
+            if self._cancelled():
+                reason = "cancelled"
                 break
             receipt = self._advance(PoseCommand(arms=self._held(state, grippers)))
             if receipt.accepted or receipt.execution_outcome in {"partial", "unknown"}:

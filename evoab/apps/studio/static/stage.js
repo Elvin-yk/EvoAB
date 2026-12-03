@@ -264,13 +264,6 @@
     }
     Stage.trace = data;
     const frames = data.frames || [];
-    if (data.kind === "direct") {
-      const arms = data.policy?.arms || [];
-      if (arms.length > 1 && !arms.includes(Stage.arm)) Stage.arm = arms[0];
-      if (first && data.calls?.length && !Stage.expanded.size) {
-        Stage.expanded.add(`d-call-${data.calls[0].index}`);
-      }
-    }
     if (first || (Stage.follow && !Stage.playing)) {
       Stage.frameIdx = Math.max(0, frames.length - 1);
     } else if (Stage.frameIdx >= frames.length) {
@@ -309,12 +302,12 @@
 
     const title = runDisplayTitle(run);
     const sceneLabel = runSceneTag(run);
-    const methodBadge = run.method_id || (Stage.trace?.kind === "direct" ? "action" : null);
+    const toolsBadge = typeof runToolsBadge === "function" ? runToolsBadge(run, Stage.trace) : run.method_id;
 
     put(titleWrap,
       el("span", { class: "ch-title", title, text: title }),
       sceneLabel ? el("span", { class: "ch-badge", text: sceneLabel }) : null,
-      methodBadge ? el("span", { class: "ch-badge", text: methodBadge }) : null,
+      toolsBadge ? el("span", { class: "ch-badge", text: toolsBadge }) : null,
       run.custom_instruction ? el("span", { class: "ch-badge custom", text: "自定义指令" }) : null,
       run.archived ? el("span", { class: "ch-badge archived", text: "已归档" }) : null,
     );
@@ -359,39 +352,6 @@
   }
 
   // ── Center Stage (User Instruction + Dual Cameras + Telemetry + Outcome) ──
-  function resolveDirectFrame(trace, idx) {
-    const frames = trace.frames || [];
-    if (!frames.length) return null;
-    const cur = frames[Math.max(0, Math.min(idx, frames.length - 1))];
-    let imgFrame = cur;
-    if (!cur.images || !Object.keys(cur.images).length) {
-      imgFrame = null;
-      for (let i = idx; i >= 0; i--) {
-        if (frames[i].images && Object.keys(frames[i].images).length) { imgFrame = frames[i]; break; }
-      }
-      if (!imgFrame) imgFrame = frames.find((f) => f.images && Object.keys(f.images).length) || cur;
-    }
-    const hz = trace.policy?.control_hz || 20;
-    const step = cur.step ?? 0;
-    const proprio = Stage.arm ? cur.proprio?.arms?.[Stage.arm] : cur.proprio;
-    const pos = proprio?.ee_pos;
-    const grip = proprio?.gripper_closure;
-    const call = (trace.calls || []).find((c) => step >= (c.start_step ?? 0) && step <= (c.end_step ?? c.start_step ?? 0));
-    const phase = call
-      ? `推理 #${call.index}${call.safe_hold ? " · 原地保持" : " · 执行动作"}`
-      : trace.ending
-        ? `已结束 (${trace.ending.stop_reason || "done"})`
-        : "准备中";
-    return {
-      cameras: imgFrame?.images || {},
-      caption: `Step ${step}${imgFrame && imgFrame.step !== step ? ` (图 @${imgFrame.step})` : ""}`,
-      clock: `${simClock(step / hz)} · 帧 ${idx + 1}/${frames.length}`,
-      phase,
-      pos: Array.isArray(pos) ? `(${pos.slice(0, 3).map((v) => Number(v).toFixed(3)).join(", ")}) m` : "—",
-      grip: grip != null ? `${Number(grip).toFixed(2)} (${grip > 0.5 ? "闭合" : "张开"})` : "—",
-    };
-  }
-
   function resolveAgentFrame(trace, idx) {
     const frames = trace.frames || [];
     if (!frames.length) return null;
@@ -431,8 +391,7 @@
     if (!run) return;
 
     const instruction = run.instruction || tr?.instruction || (run.recording_only ? "归档录像回放" : runDisplayTitle(run));
-    const defaultInstr = run.default_instruction || tr?.default_instruction;
-    const methodText = methodLabel(run.method);
+    const toolsText = typeof runToolsBadge === "function" ? runToolsBadge(run, tr) : methodLabel(run.method);
 
     // 1. User Task Instruction Banner
     const banner = el("div", { class: "task-banner" },
@@ -445,22 +404,19 @@
         ),
         el("span", {
           class: "task-banner-ref",
-          text: `${run.started_at ? `发起于 ${fmtTime(run.started_at)}` : ""}${methodText ? ` · ${methodText}` : ""}`,
+          text: `${run.started_at ? `发起于 ${fmtTime(run.started_at)}` : ""}${toolsText ? ` · ${toolsText}` : ""}`,
         }),
       ),
       el("div", { class: "task-banner-text", text: instruction }),
       !run.recording_only ? el("div", {
         class: "task-banner-ref",
-        text: `场景初始环境：${runTarget(run)}${run.task ? ` / ${run.task}` : ""}`
-          + (run.custom_instruction && defaultInstr ? `（原生参考任务：${defaultInstr}）` : ""),
+        text: `场景初始环境：${runTarget(run)}${run.task ? ` / ${run.task}` : ""}`,
       }) : null,
     );
 
     // 2. Large Multi-Camera Live / Replay Stage
     const frames = tr?.frames || [];
-    const viewFrame = tr
-      ? (tr.kind === "direct" ? resolveDirectFrame(tr, Stage.frameIdx) : resolveAgentFrame(tr, Stage.frameIdx))
-      : null;
+    const viewFrame = tr ? resolveAgentFrame(tr, Stage.frameIdx) : null;
 
     const stageHeadRight = el("div", { class: "stage-head-right" });
     if (Stage.videos?.length) {
@@ -566,7 +522,7 @@
       }
 
       // Physical Telemetry Bar
-      const armsList = tr?.kind === "direct" ? (tr.policy?.arms || []) : Object.keys(tr?.frames?.[Stage.frameIdx]?.arms || {});
+      const armsList = Object.keys(tr?.frames?.[Stage.frameIdx]?.arms || {});
       stageCard.append(el("div", { class: "telemetry-bar" },
         el("span", { class: "tel-item" }, el("span", { class: "tel-k", text: "当前阶段" }), el("span", { class: "tel-v", text: viewFrame.phase })),
         el("span", { class: "tel-item" }, el("span", { class: "tel-k", text: "末端 XYZ" }), el("span", { class: "tel-v", text: viewFrame.pos })),
@@ -617,11 +573,7 @@
       bestIdx = frames.findIndex((f) => f.event_seq === eventSeq);
     }
     if (bestIdx < 0 && stepNum != null) {
-      if (tr.kind === "direct") {
-        bestIdx = frames.findIndex((f) => f.step >= stepNum);
-      } else {
-        bestIdx = frames.findIndex((f) => f.steps != null && f.steps >= stepNum);
-      }
+      bestIdx = frames.findIndex((f) => f.steps != null && f.steps >= stepNum);
       if (bestIdx < 0) bestIdx = frames.length - 1;
     }
     if (bestIdx >= 0) {
@@ -721,7 +673,7 @@
       } else {
         headline = liveAct?.headline || (run.status === "starting"
           ? "启动中：正在准备 Benchmark 场景容器与环境服务"
-          : `运行中：${tr?.kind === "direct" ? `已完成 ${tr.calls?.length || 0} 轮推理 · ${tr.totals?.steps || 0} 步` : `已进行 ${(tr?.rounds || []).filter((r) => r.complete !== false).length} 轮模型调用`}`);
+          : `运行中：已进行 ${(tr?.rounds || []).filter((r) => r.complete !== false).length} 轮模型调用`);
         verdictTag = run.live?.steps != null
           ? `步数 ${run.live.steps}${run.live.max_steps ? `/${run.live.max_steps}` : ""}`
           : (liveAct?.short || "实时同步中");
@@ -815,9 +767,7 @@
     if (Stage.frameIdx >= frames.length - 1) Stage.frameIdx = 0;
     Stage.playing = true;
     renderCenterStage();
-    const stepMs = Stage.trace?.kind === "direct"
-      ? Math.max(40, Math.round(1000 / ((Stage.trace.policy?.control_hz || 10) * Stage.speed)))
-      : Math.max(150, Math.round(700 / Stage.speed));
+    const stepMs = Math.max(150, Math.round(700 / Stage.speed));
     Stage.playTimer = setInterval(() => {
       const len = (Stage.trace?.frames || []).length;
       if (!len || Stage.frameIdx >= len - 1) {
@@ -841,8 +791,8 @@
     }
     insp.hidden = false;
 
-    const modelName = (tr?.kind === "direct" ? tr.policy?.model?.model : null) || tr?.model || run.model || "未指定模型";
-    const effort = (tr?.kind === "direct" ? tr.policy?.model?.reasoning_effort : null) || run.reasoning_effort;
+    const modelName = tr?.model || run.model || "未指定模型";
+    const effort = run.reasoning_effort;
     const avatarChar = String(modelName).replace(/^[^A-Za-z0-9]+/, "").charAt(0).toUpperCase() || "E";
 
     put($("inspectorTitleWrap"),
@@ -888,7 +838,7 @@
     dBtn.setAttribute("aria-expanded", String(Stage.detailsOpen));
 
     const liveAct = isLive(run) ? Steps.describeLiveActivity(run, tr) : null;
-    const stepsCount = run.environment_steps ?? (tr?.kind === "direct" ? tr.totals?.steps : null);
+    const stepsCount = run.environment_steps ?? null;
     const statusParts = [
       run.verifying ? "VLM 验证中" : (RUN_STATUS[run.status] || run.status),
       liveAct?.short && !run.verifying ? liveAct.short : null,
@@ -928,7 +878,7 @@
           Stage.videoTrack = "";
           if (item.stepNum != null) {
             jumpToStep(item.stepNum, item.eventSeq ?? null);
-          } else if (tr.kind !== "direct" && item.timeAt != null) {
+          } else if (item.timeAt != null) {
             let bestIdx = 0;
             tr.frames.forEach((f, idx) => { if (f.t <= item.timeAt + 0.5) bestIdx = idx; });
             Stage.frameIdx = bestIdx;
@@ -951,33 +901,26 @@
   }
 
   function renderDetailsTab(container, run, tr) {
-    const direct = tr?.kind === "direct";
     const u = run.usage || {};
     const tm = run.timing || {};
-    const policy = direct ? (tr.policy || {}) : {};
-    const totals = direct ? (tr.totals || {}) : {};
 
-    const steps = run.environment_steps ?? (direct ? totals.steps : null);
+    const steps = run.environment_steps ?? null;
     const maxSteps = tr?.max_steps ?? run.max_steps;
-    const totalTok = u.total_tokens || totals.total_tokens || 0;
-    const inputTok = u.input_tokens || totals.input_tokens || 0;
-    const cachedTok = u.cached_input_tokens || totals.cached_input_tokens || 0;
-    const cacheWriteTok = u.cache_write_tokens || totals.cache_write_tokens || 0;
-    const outputTok = u.output_tokens || totals.output_tokens || 0;
-    const reasoningTok = u.reasoning_tokens || totals.reasoning_tokens || 0;
+    const totalTok = u.total_tokens || 0;
+    const inputTok = u.input_tokens || 0;
+    const cachedTok = u.cached_input_tokens || 0;
+    const cacheWriteTok = u.cache_write_tokens || 0;
+    const outputTok = u.output_tokens || 0;
+    const reasoningTok = u.reasoning_tokens || 0;
     const liveNow = isLive(run);
-    const completedAgentRounds = direct ? 0 : (tr?.rounds || []).filter((r) => r.complete !== false).length;
-    const hasLiveAgentRound = !direct && liveNow && Boolean((tr?.rounds || []).some((r) => r.complete === false));
-    const requests = u.requests || (direct ? totals.calls : completedAgentRounds) || 0;
+    const completedAgentRounds = (tr?.rounds || []).filter((r) => r.complete !== false).length;
+    const hasLiveAgentRound = liveNow && Boolean((tr?.rounds || []).some((r) => r.complete === false));
+    const requests = u.requests || completedAgentRounds || 0;
 
     // 1. 3 KPI cards
-    const kpiStepsSub = direct && totals.execution_s != null
-      ? `物理 ${secsShort(totals.execution_s)}`
-      : (maxSteps ? `上限 ${maxSteps} 步` : "环境控制步");
+    const kpiStepsSub = maxSteps ? `上限 ${maxSteps} 步` : "环境控制步";
     const kpiTokSub = run.usage_complete === false ? "记录不完整" : `${requests} 次调用`;
-    const kpiTimeSub = direct
-      ? `${totals.calls || 0} 轮推理${liveNow && tr?.live_call ? ` · 进行中 #${tr.live_call.index}` : ""}`
-      : `${completedAgentRounds} 轮模型${hasLiveAgentRound ? ` · 第 ${completedAgentRounds + 1} 轮进行中` : ""}`;
+    const kpiTimeSub = `${completedAgentRounds} 轮模型${hasLiveAgentRound ? ` · 第 ${completedAgentRounds + 1} 轮进行中` : ""}`;
 
     const kpiGrid = el("div", { class: "kpi-grid" },
       el("div", { class: "kpi-card" },
@@ -996,9 +939,9 @@
 
     // 2. Config & Gauge Card
     const modelLabel = [
-      policy.model?.model || tr?.model || run.model || "—",
-      (policy.model?.reasoning_effort || run.reasoning_effort) ? effortLabel(policy.model?.reasoning_effort || run.reasoning_effort) : null,
-      policy.model?.provider || run.provider || null,
+      tr?.model || run.model || "—",
+      run.reasoning_effort ? effortLabel(run.reasoning_effort) : null,
+      run.provider || null,
     ].filter(Boolean).join(" · ");
 
     const gauges = [];
@@ -1015,10 +958,11 @@
       gauges.push({ label: "缓存命中", val: `${pct}%`, pct });
     }
 
+    const badgeText = typeof runToolsBadge === "function" ? runToolsBadge(run, tr) : (run.method_id || "agent");
     const configCard = el("div", { class: "config-card" },
       el("div", { class: "config-top" },
         el("span", { class: "config-model", text: modelLabel }),
-        el("span", { class: "config-badge", text: run.method_id || (direct ? "action" : "tools") }),
+        el("span", { class: "config-badge", text: badgeText }),
       ),
       gauges.length ? el("div", { class: "gauge-row" },
         ...gauges.map((g) => el("span", { class: "gauge-chip" },
@@ -1042,21 +986,19 @@
       );
     };
 
-    const robotActionCount = !tr || direct ? null
+    const robotActionCount = !tr ? null
       : (tr.calls || []).filter((c) => c.executor === "robot").length
         + (tr.calls || []).reduce((n, c) => n + (c.nested?.length || 0), 0);
+    const promptTools = (tr?.stages || []).find((s) => s.id === "prompt")?.detail?.tool_names || run.visible_tools || [];
 
     const runtimeRows = [
-      ["方法配方", methodLabel(run.method) + (direct && policy.representation ? ` (${policy.representation})` : "")],
+      ["工具模式", badgeText],
+      promptTools.length ? ["启用工具", promptTools.join(", "), true] : null,
       ["执行状态", `${RUN_STATUS[run.status] || run.status}${tr?.ending?.stop_reason ? `（${tr.ending.stop_reason}）` : ""}`],
-      direct
-        ? ["耗时拆分", `模型 ${secsShort(totals.api_s)} · 物理执行 ${secsShort(totals.execution_s)}`]
-        : (tm.llm_s != null || tm.tools_s != null
-            ? ["耗时拆分", [tm.llm_s != null && `模型 ${secsShort(tm.llm_s)}`, tm.tools_s != null && `工具 ${secsShort(tm.tools_s)}`].filter(Boolean).join(" · ")]
-            : null),
-      direct
-        ? ["修复与限幅", `自动修复 ${totals.repairs || 0} 次 · 限幅 ${totals.clamped_calls || 0} 轮 · 保持 ${totals.safe_holds || 0}`]
-        : (robotActionCount != null ? ["机器人动作", `${robotActionCount} 次调用`] : null),
+      tm.llm_s != null || tm.tools_s != null
+        ? ["耗时拆分", [tm.llm_s != null && `模型 ${secsShort(tm.llm_s)}`, tm.tools_s != null && `工具 ${secsShort(tm.tools_s)}`].filter(Boolean).join(" · ")]
+        : null,
+      robotActionCount != null ? ["机器人动作", `${robotActionCount} 次调用`] : null,
       ["运行编号", `#${run.short_id}${run.attempt ? ` · 同配置第 ${run.attempt} 次` : ""}`, true],
     ].filter(Boolean);
 
@@ -1076,10 +1018,8 @@
         : [],
     ].filter(Boolean);
 
-    const camList = direct
-      ? (policy.cameras || Object.keys(tr?.frames?.find((f) => Object.keys(f.images || {}).length)?.images || {}))
-      : Object.keys(tr?.frames?.[0]?.cameras || {});
-    const hz = direct ? policy.control_hz : tr?.control_hz;
+    const camList = Object.keys(tr?.frames?.[0]?.cameras || {});
+    const hz = tr?.control_hz;
 
     const envRows = [
       ["Benchmark", `${runTarget(run)}${run.benchmark ? ` · ${run.benchmark}` : ""}`],

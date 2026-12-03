@@ -112,7 +112,7 @@ class ToolAssembly:
     def prompt_contributions(self):
         return self.contributions_for(None)
 
-    def contributions_for(self, names):
+    def contributions_for(self, names, *, role: str | None = None):
         """Prompt contributions of the named modules (all modules when ``names`` is None)."""
         result = []
         for item, provider in zip(self.selected, self.providers):
@@ -123,6 +123,8 @@ class ToolAssembly:
                 result.extend(module.compact_prompt_contributions)
             elif module.prompt_contributions is not None:
                 result.extend(module.prompt_contributions)
+            elif role is not None and callable(getattr(provider, "prompt_contributions_for", None)):
+                result.extend(provider.prompt_contributions_for(role))
             else:
                 result.extend(provider.prompt_contributions)
         return tuple(result)

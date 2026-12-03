@@ -121,7 +121,7 @@ image serves all of its suites: a task ID is `SUITE/TASK`, as
 
 ```bash
 evoab run --benchmark libero_pro \
-  --task libero_object/pick_up_the_cream_cheese_and_place_it_in_the_basket --recipe action --model my-model
+  --task libero_object/pick_up_the_cream_cheese_and_place_it_in_the_basket --recipe examples/recipes/direct.yaml --model my-model
 ```
 
 LIBERO and LIBERO-PRO can use `actor_act` with RoboScope's `starvla_libero_policy.py`

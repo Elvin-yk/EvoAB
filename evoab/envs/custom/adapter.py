@@ -85,7 +85,7 @@ class GymAdapter:
             control_frequency_hz=float(manifest["control_hz"]), max_episode_steps=self.max_steps,
             metadata={"image_recording_stride": image_recording_stride(manifest["control_hz"]),
                       "observation_source": "custom_gym", "benchmark": manifest["name"],
-                      **({"robot_prompt": manifest["prompt"]} if manifest.get("prompt") else {})})
+                      **({"benchmark_prompt": manifest["prompt"]} if manifest.get("prompt") else {})})
 
     # -- identity and state ---------------------------------------------------
 

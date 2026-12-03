@@ -119,11 +119,80 @@ const RUN_STATUS = {
   running: "运行中", starting: "启动中", failed: "启动失败", interrupted: "已中断",
 };
 const BENCH_STATUS = { ready: "已就绪", not_prepared: "未部署", preparing: "部署中", setup_failed: "部署失败" };
-const METHOD_CN = {
-  tools: { label: "工具控制", sub: "多轮视觉观察 + 定位 / 移动 / 抓取工具" },
-  code: { label: "代码控制", sub: "编写并运行 Python 控制脚本调用机械臂" },
-  action: { label: "Direct Control", sub: "无状态视觉闭环，直接预测连续末端动作块" },
+const TOOL_GROUP_CN = {
+  gripper: "运动与直控",
+  code: "连续代码",
+  scene: "场景与视觉感知",
+  skills: "操作技能库",
+  episode: "回合控制",
+  jobs: "异步队列",
 };
+const TOOL_DESC_CN = {
+  move: "笛卡尔末端位姿 + 夹爪移动控制",
+  move_chunk: "直接预测连续动作块（Direct Control）",
+  check_move_feasibility: "仅校验运动学 / IK 可行性（不移动）",
+  write_code: "在持续工作区创建、追加或局部修改脚本",
+  run_code: "在持久 Python 进程中运行脚本并调用 robot API",
+  capture_scene: "采集多视角 RGB-D 画面与标定快照",
+  view_env_state: "读取当前环境与机械臂状态",
+  get_robot_status: "读取机械臂末端位姿与夹爪状态",
+  locate: "根据自然语言描述定位场景物体 3D 坐标",
+  list_skills: "列出可用操作技能清单",
+  read_skill: "读取指定操作技能指南",
+  finish: "提交任务完成/失败结果并结束回合",
+  wait_for_tool: "等待后台异步工具执行完成",
+  tool_status: "查询后台异步工具执行状态",
+  cancel_tool: "取消排队中或执行中的异步工具",
+};
+const CHUNK_REP_OPTIONS = [
+  { id: null, label: "沿用当前配方默认值", short: "默认" },
+  { id: "abs_eef", label: "末端绝对位姿", short: "abs_eef" },
+  { id: "delta_eef", label: "末端增量", short: "delta_eef" },
+  { id: "joint_abs", label: "绝对关节角", short: "joint_abs" },
+];
+
+function extractChunkRepresentationParam(params) {
+  if (!params || typeof params !== "object") return null;
+  for (const [key, val] of Object.entries(params)) {
+    if (key.endsWith(".capabilities.gripper.options.chunk_representation") && typeof val === "string" && val) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function summarizeToolSet(tools, chunkRep = null) {
+  const list = Array.isArray(tools) ? [...new Set(tools.filter(Boolean))] : [];
+  if (!list.length) return null;
+  const set = new Set(list);
+  const nonFinish = list.filter((n) => n !== "finish");
+  if (nonFinish.length === 1 && nonFinish[0] === "move_chunk") {
+    return chunkRep ? `纯直控 · move_chunk (${chunkRep})` : "纯直控 · move_chunk";
+  }
+  if (nonFinish.length === 1 && nonFinish[0] === "move") {
+    return "纯位姿直控 · move";
+  }
+  if (nonFinish.length > 0 && nonFinish.every((n) => n === "write_code" || n === "run_code")) {
+    return "连续代码";
+  }
+  return `自定义 · ${set.size} 工具`;
+}
+
+function runToolsBadge(run, trace = null) {
+  const chunkRep = extractChunkRepresentationParam(run?.params);
+  if (Array.isArray(run?.visible_tools) && run.visible_tools.length) {
+    return summarizeToolSet(run.visible_tools, chunkRep);
+  }
+  const traceTools = (trace?.stages || []).find((s) => s.id === "prompt")?.detail?.tool_names;
+  if (Array.isArray(traceTools) && traceTools.length) {
+    const nonFinish = traceTools.filter((n) => n !== "finish");
+    if (nonFinish.length === 1 && nonFinish[0] === "move_chunk") return summarizeToolSet(traceTools, chunkRep);
+    if (nonFinish.length === 1 && nonFinish[0] === "move") return "纯位姿直控 · move";
+    if (nonFinish.length > 0 && nonFinish.every((n) => n === "write_code" || n === "run_code")) return "连续代码";
+  }
+  if (!run?.method_id || run.method_id === "agent") return "全部工具";
+  return run.method_id;
+}
 
 const pad2 = (v) => String(v).padStart(2, "0");
 const fmtInt = (n) => (n == null ? "—" : Number(n).toLocaleString("zh-CN"));
@@ -371,6 +440,7 @@ const S = {
   models: null, // /api/models payload
   tasksCache: new Map(), // "integration/profile" -> Task[]
   methodsCache: new Map(), // integration -> Method[]
+  toolsCache: new Map(), // "integration::method" -> { group: string[] }
   previewStatus: new Map(), // "integration/profile" -> status payload
   previewGen: new Map(), // "integration/profile" -> monotonic request generation
   previewRequested: new Set(), // "integration/profile::taskId" auto-triggered once
@@ -384,7 +454,9 @@ const S = {
     profile: null,
     taskId: null,
     seed: null,
-    method: "tools",
+    method: "agent",
+    visibleTools: null, // null = all default tools enabled; string[] = explicit subset
+    chunkRepresentation: null, // null = inherit recipe default; string = explicit override (including "abs_eef")
     model: null,
     effort: "low",
     instruction: "",
@@ -564,6 +636,112 @@ async function ensureMethods(integration) {
   return S.methodsCache.get(integration);
 }
 
+async function ensureTools(integration, methodId = "agent", { force = false } = {}) {
+  if (!integration) return { status: "idle", groups: {}, error: null };
+  const key = `${integration}::${methodId}`;
+  if (force) S.toolsCache.delete(key);
+  if (!S.toolsCache.has(key)) {
+    try {
+      const groups = await api(`/api/targets/${encodeURIComponent(integration)}/tools?method=${encodeURIComponent(methodId)}`);
+      S.toolsCache.set(key, {
+        status: "ok",
+        groups: groups && typeof groups === "object" ? groups : {},
+        error: null,
+      });
+    } catch (err) {
+      return { status: "error", groups: {}, error: err?.message || "工具清单加载失败" };
+    }
+  }
+  return S.toolsCache.get(key) || { status: "ok", groups: {}, error: null };
+}
+
+function allToolsFromGroups(groups) {
+  const out = [];
+  const seen = new Set();
+  for (const names of Object.values(groups || {})) {
+    for (const name of names || []) {
+      if (!seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+  }
+  return out;
+}
+
+function evaluateToolSelection(toolCatalog) {
+  const status = toolCatalog?.status || "idle";
+  const groups = toolCatalog?.groups || {};
+  const all = allToolsFromGroups(groups);
+  const explicit = Array.isArray(S.draft.visibleTools);
+  const explicitChunkRep = Boolean(S.draft.chunkRepresentation);
+  if (!explicit) {
+    if (status === "error" && explicitChunkRep) {
+      return {
+        status,
+        groups,
+        all,
+        explicit: false,
+        valid: false,
+        narrowed: false,
+        selected: [],
+        missing: [],
+        error: toolCatalog?.error || "工具清单加载失败，为避免丢失已选 move_chunk 动作表示已阻止启动",
+      };
+    }
+    return {
+      status,
+      groups,
+      all,
+      explicit: false,
+      valid: true,
+      narrowed: false,
+      selected: all,
+      missing: [],
+      error: status === "error" ? (toolCatalog?.error || "工具清单加载失败") : null,
+    };
+  }
+  if (status === "error") {
+    return {
+      status,
+      groups,
+      all,
+      explicit: true,
+      valid: false,
+      narrowed: false,
+      selected: [],
+      missing: [...S.draft.visibleTools],
+      error: toolCatalog?.error || "工具清单加载失败，已阻止按默认工具集启动",
+    };
+  }
+  const allowed = new Set(all);
+  const kept = [];
+  const missing = [];
+  const seen = new Set();
+  for (const name of S.draft.visibleTools) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    if (allowed.has(name)) kept.push(name);
+    else missing.push(name);
+  }
+  const valid = all.length > 0 && missing.length === 0 && kept.length > 0;
+  return {
+    status,
+    groups,
+    all,
+    explicit: true,
+    valid,
+    narrowed: valid && kept.length < all.length,
+    selected: kept,
+    missing,
+    error: valid
+      ? null
+      : (missing.length
+        ? `当前目标/配方不包含已选工具：${missing.join(", ")}`
+        : "至少需要保留一个可用工具"),
+  };
+}
+
 async function loadWorkspace() {
   const [config, benchmarks, runsData, models] = await Promise.all([
     api("/api/config"),
@@ -588,7 +766,12 @@ function applySavedDefaults() {
     S.draft.integration = targets[0].integration;
     S.draft.profile = targets[0].profile;
   }
-  if (settings.default_method) S.draft.method = settings.default_method;
+  const knownMethods = new Set((S.config?.methods || []).map((m) => m.id));
+  if (settings.default_method && knownMethods.has(settings.default_method)) {
+    S.draft.method = settings.default_method;
+  } else {
+    S.draft.method = knownMethods.has("agent") ? "agent" : (S.config?.methods?.[0]?.id || "agent");
+  }
   if (settings.default_effort) S.draft.effort = settings.default_effort;
   if (settings.default_model && (S.models?.presets || []).some((p) => p.name === settings.default_model)) {
     S.draft.model = settings.default_model;
@@ -850,7 +1033,7 @@ function renderSidebar() {
         const live = isLive(r);
         const sub = [
           runTarget(r),
-          r.method_id || "—",
+          runToolsBadge(r) || "—",
           r.verdict_source === "vlm" ? "VLM判定" : (r.custom_instruction ? "自定义" : null),
           r.model || "—",
         ].filter(Boolean).join(" · ");
@@ -1128,7 +1311,7 @@ function buildInlineStageCard(activeTarget, activeTask, { onInsertObject, onUseD
   );
 }
 
-async function renderNewRun({ focusPrompt = false } = {}) {
+async function renderNewRun({ focusPrompt = false, forceToolsReload = false } = {}) {
   const rev = ++S.newRunRev;
   S.inlineStageRefresh = null;
   StageUI.closeRun();
@@ -1140,6 +1323,12 @@ async function renderNewRun({ focusPrompt = false } = {}) {
 
   const body = $("centerBody");
   body.classList.remove("flush");
+  // Disable any previously mounted form controls while async catalogs load so stale
+  // submit handlers can never fire with a half-switched recipe/target draft.
+  for (const ctrl of body.querySelectorAll(".send-btn, .composer-input, .capsule-pill")) {
+    ctrl.disabled = true;
+    ctrl.classList.remove("ready");
+  }
 
   const targets = launchableTargets();
   const isRobot = S.draft.mode === "robot";
@@ -1147,6 +1336,8 @@ async function renderNewRun({ focusPrompt = false } = {}) {
   let tasks = [];
   let activeTask = null;
   let availMethods = S.config?.methods || [];
+
+  let toolCatalog = { status: "idle", groups: {}, error: null };
 
   if (!isRobot) {
     activeTarget = targets.find((t) => t.integration === S.draft.integration && t.profile === S.draft.profile) || targets[0] || null;
@@ -1157,7 +1348,7 @@ async function renderNewRun({ focusPrompt = false } = {}) {
       S.draft.profile = reqProfile;
       const cacheKey = `${reqIntegration}/${reqProfile}`;
       if (!S.tasksCache.has(cacheKey) || !S.methodsCache.has(reqIntegration)) {
-        put(body, el("div", { class: "new-run-wrap" }, el("div", { class: "s-muted", text: "加载场景与方法…" })));
+        put(body, el("div", { class: "new-run-wrap" }, el("div", { class: "s-muted", text: "加载场景与工具清单…" })));
         await Promise.all([
           ensureTasks(reqIntegration, reqProfile).catch(() => []),
           ensureMethods(reqIntegration).catch(() => []),
@@ -1201,10 +1392,16 @@ async function renderNewRun({ focusPrompt = false } = {}) {
   }
 
   if (availMethods.length && !availMethods.some((m) => m.id === S.draft.method)) {
-    S.draft.method = (availMethods.find((m) => m.id === "tools") || availMethods[0]).id;
+    S.draft.method = (availMethods.find((m) => m.id === "agent") || availMethods[0]).id;
   }
   const activeMethod = availMethods.find((m) => m.id === S.draft.method) || availMethods[0] || null;
   pruneAgentOptions(activeMethod);
+  const reqToolIntegration = isRobot ? S.draft.robot?.integration : activeTarget?.integration;
+  if (reqToolIntegration && activeMethod && (activeMethod.roles?.length || 1) === 1) {
+    toolCatalog = await ensureTools(reqToolIntegration, activeMethod.id, { force: forceToolsReload });
+    if (rev !== S.newRunRev || S.route.page !== "new") return;
+  }
+  const toolSel = evaluateToolSelection(toolCatalog);
   const presets = S.models?.presets || [];
   if (presets.length && !presets.some((p) => p.name === S.draft.model)) {
     S.draft.model = presets[0].name;
@@ -1221,19 +1418,21 @@ async function renderNewRun({ focusPrompt = false } = {}) {
 
   const canSubmit = () => Boolean(
     !S.submitting
+    && rev === S.newRunRev
     && ta.value.trim()
     && activeMethod
     && activePreset
+    && toolSel.valid
     && (isRobot ? Boolean(S.draft.robot) : Boolean(activeTarget && activeTask)),
   );
 
   const sendBtn = el("button", {
     class: `send-btn${canSubmit() ? " ready" : ""}`,
     type: "button",
-    disabled: S.submitting,
-    title: "启动运行",
+    disabled: S.submitting || !toolSel.valid,
+    title: toolSel.valid ? "启动运行" : (toolSel.error || "工具配置需确认"),
     "aria-label": "启动运行",
-    onclick: () => submitLaunch(sendBtn, activeTarget, activeTask, activeMethod, activePreset),
+    onclick: () => submitLaunch(sendBtn, activeTarget, activeTask, activeMethod, activePreset, toolCatalog, rev),
   }, ico("arrowUp"));
 
   ta.addEventListener("input", () => {
@@ -1243,7 +1442,7 @@ async function renderNewRun({ focusPrompt = false } = {}) {
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      submitLaunch(sendBtn, activeTarget, activeTask, activeMethod, activePreset);
+      submitLaunch(sendBtn, activeTarget, activeTask, activeMethod, activePreset, toolCatalog, rev);
     }
   });
 
@@ -1356,27 +1555,43 @@ async function renderNewRun({ focusPrompt = false } = {}) {
     el("span", { class: "pill-chev" }, ico("chevDown")),
   ) : null;
 
-  const mInfo = METHOD_CN[activeMethod?.id] || { label: activeMethod?.label || "方法" };
-  const pillMethod = el("button", {
-    class: "capsule-pill", type: "button",
-    onclick: (e) => openSimplePopover(e.currentTarget, "执行方法（Recipe）",
-      availMethods.map((m) => ({
-        id: m.id,
-        title: `${m.id} · ${(METHOD_CN[m.id]?.label || m.label)}`,
-        sub: METHOD_CN[m.id]?.sub || m.summary || "",
-        tag: (m.act || []).join("+"),
-      })),
-      activeMethod?.id,
-      (id) => {
-        S.draft.method = id;
-        pruneAgentOptions(availMethods.find((m) => m.id === id));
-        renderNewRun();
-      }),
+  const allTools = toolSel.all;
+  const chosenTools = toolSel.selected;
+  const narrowed = toolSel.narrowed;
+  let toolsPrimary = "全部工具";
+  let toolsSub = allTools.length ? ` · ${allTools.length} 项` : "";
+  if (!toolSel.valid) {
+    toolsPrimary = toolSel.status === "error" ? "工具清单异常" : "工具选择失效";
+    toolsSub = toolSel.missing.length ? ` · 缺 ${toolSel.missing.length} 项` : "";
+  } else if (activeMethod && activeMethod.id !== "agent" && !narrowed) {
+    toolsPrimary = activeMethod.id;
+    toolsSub = activeMethod.label ? ` · ${activeMethod.label}` : "";
+  } else if (narrowed) {
+    const nonFinish = chosenTools.filter((n) => n !== "finish");
+    if (nonFinish.length === 1 && nonFinish[0] === "move_chunk") {
+      toolsPrimary = "纯直控";
+      toolsSub = S.draft.chunkRepresentation
+        ? ` · move_chunk (${S.draft.chunkRepresentation})`
+        : " · move_chunk";
+    } else if (nonFinish.length === 1 && nonFinish[0] === "move") {
+      toolsPrimary = "纯位姿直控";
+      toolsSub = " · move";
+    } else if (nonFinish.length > 0 && nonFinish.every((n) => n === "write_code" || n === "run_code")) {
+      toolsPrimary = "连续代码";
+      toolsSub = ` · ${chosenTools.join(" + ")}`;
+    } else {
+      toolsPrimary = "自定义工具";
+      toolsSub = ` · ${chosenTools.length}/${allTools.length} 项`;
+    }
+  }
+  const pillTools = el("button", {
+    class: `capsule-pill${!toolSel.valid ? " warn" : ""}`, type: "button",
+    onclick: (e) => openToolsPopover(e.currentTarget, toolCatalog, activeMethod, availMethods),
   },
     ico("sliders"),
     el("span", { class: "pill-text" },
-      activeMethod?.id || "方法",
-      el("span", { class: "pill-muted", text: ` · ${mInfo.label}` }),
+      toolsPrimary,
+      toolsSub ? el("span", { class: "pill-muted", text: toolsSub }) : null,
     ),
     el("span", { class: "pill-chev" }, ico("chevDown")),
   );
@@ -1462,7 +1677,7 @@ async function renderNewRun({ focusPrompt = false } = {}) {
         : "选择 Benchmark 场景与方法后直接输入任务指令；启动后中间展示多视角实时画面，右侧完整呈现每一步执行记录与用量。",
     }),
     stageSlot,
-    el("div", { class: "capsule-row" }, pillBench, pillScene, pillSeed, pillMethod, pillModel),
+    el("div", { class: "capsule-row" }, pillBench, pillScene, pillSeed, pillTools, pillModel),
     el("div", { class: "composer-box" }, ta, sendBtn),
     foot,
     advDrawer,
@@ -1473,8 +1688,17 @@ async function renderNewRun({ focusPrompt = false } = {}) {
   }
 }
 
-async function submitLaunch(button, activeTarget, activeTask, activeMethod, activePreset) {
+async function submitLaunch(
+  button,
+  activeTarget,
+  activeTask,
+  activeMethod,
+  activePreset,
+  toolCatalog = { status: "idle", groups: {}, error: null },
+  formRev = null,
+) {
   if (S.submitting) return;
+  if (formRev != null && formRev !== S.newRunRev) return;
   const instruction = S.draft.instruction.trim();
   if (!instruction) { toast("请先输入任务指令，或点上方「填入默认指令」", true); return; }
   if (!activeMethod) { toast("请先选择有效的执行方法", true); return; }
@@ -1485,6 +1709,12 @@ async function submitLaunch(button, activeTarget, activeTask, activeMethod, acti
     return;
   }
 
+  const toolSel = evaluateToolSelection(toolCatalog);
+  if (!toolSel.valid) {
+    toast(toolSel.error || "所选工具暂不可用，请先在工具开关中重试或重新选择", true);
+    return;
+  }
+  const chosenTools = toolSel.selected;
   const payload = {
     integration: isRobot ? S.draft.robot.integration : activeTarget.integration,
     profile: isRobot ? S.draft.robot.backend : activeTarget.profile,
@@ -1494,6 +1724,15 @@ async function submitLaunch(button, activeTarget, activeTask, activeMethod, acti
     reasoning_effort: activeMethod.fixed_effort || S.draft.effort,
     method: activeMethod.id,
   };
+  if (toolSel.narrowed) {
+    payload.visible_tools = chosenTools;
+  }
+  const entryRole = activeMethod.roles?.[0] || "main";
+  if (chosenTools.includes("move_chunk") && S.draft.chunkRepresentation) {
+    payload.params = {
+      [`roles.${entryRole}.capabilities.gripper.options.chunk_representation`]: S.draft.chunkRepresentation,
+    };
+  }
   if (isRobot) {
     payload.env_url = S.draft.robot.url;
     payload.episode_id = S.draft.robot.info.episode_id;
@@ -1860,6 +2099,192 @@ function openScenePopover(anchor, target, activeTask) {
     renderList();
     setTimeout(() => search.focus(), 10);
   }, { className: "visual-popover", width: popWidth, maxHeight: popHeight, onClose });
+}
+
+function openToolsPopover(anchor, toolCatalog, activeMethod, availMethods) {
+  const groups = toolCatalog?.groups || {};
+  const all = allToolsFromGroups(groups);
+  const groupOrder = ["gripper", "code", "scene", "skills", "episode", "jobs"];
+  const orderedEntries = [
+    ...groupOrder.filter((g) => Array.isArray(groups[g]) && groups[g].length).map((g) => [g, groups[g]]),
+    ...Object.entries(groups || {}).filter(([g, list]) => !groupOrder.includes(g) && Array.isArray(list) && list.length),
+  ];
+
+  showPopover(anchor, (pop, close) => {
+    const draw = () => {
+      const toolSel = evaluateToolSelection(toolCatalog);
+      const selected = new Set(toolSel.selected);
+      const allSelected = toolSel.valid && all.length > 0 && selected.size === all.length;
+      const nonFinish = [...selected].filter((n) => n !== "finish");
+      const isChunkOnly = toolSel.valid && nonFinish.length === 1 && nonFinish[0] === "move_chunk";
+      const isMoveOnly = toolSel.valid && nonFinish.length === 1 && nonFinish[0] === "move";
+      const isCodeOnly = toolSel.valid && nonFinish.length > 0 && nonFinish.every((n) => n === "write_code" || n === "run_code");
+      const hasMoveChunk = selected.has("move_chunk");
+      const hasFinish = all.includes("finish");
+
+      const applyTools = (nextList) => {
+        if (nextList === null) {
+          S.draft.visibleTools = null;
+        } else {
+          const valid = nextList.filter((n) => all.includes(n));
+          S.draft.visibleTools = valid.length === all.length ? null : valid;
+        }
+        draw();
+        renderNewRun();
+      };
+
+      const statusBanner = (!toolSel.valid || toolSel.status === "error") ? el("div", { class: "notice error", style: "margin:0 0 8px;font-size:12px;" },
+        el("div", { text: toolSel.error || "工具清单加载失败或所选工具暂不可用" }),
+        el("div", { style: "display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;" },
+          toolSel.status === "error"
+            ? el("button", {
+                class: "chip-btn", type: "button",
+                onclick: () => { close(); renderNewRun({ forceToolsReload: true }); },
+                text: "重新加载工具清单",
+              })
+            : null,
+          toolSel.status === "error" && !toolSel.explicit && S.draft.chunkRepresentation
+            ? el("button", {
+                class: "chip-btn", type: "button",
+                onclick: () => { S.draft.chunkRepresentation = null; draw(); renderNewRun(); },
+                text: "改用配方默认动作表示",
+              })
+            : null,
+          toolSel.selected.length > 0 && toolSel.explicit
+            ? el("button", {
+                class: "chip-btn", type: "button",
+                onclick: () => applyTools(toolSel.selected),
+                text: `仅保留可用工具 (${toolSel.selected.length})`,
+              })
+            : null,
+          all.length > 0 && toolSel.explicit
+            ? el("button", {
+                class: "chip-btn", type: "button",
+                onclick: () => applyTools(null),
+                text: "恢复全部默认工具",
+              })
+            : null,
+        ),
+      ) : null;
+
+      const presetsRow = all.length ? el("div", { class: "tools-presets" },
+        el("button", {
+          class: `pop-chip${allSelected ? " active" : ""}`, type: "button",
+          onclick: () => applyTools(null),
+          text: "全部工具",
+        }),
+        all.includes("move_chunk") ? el("button", {
+          class: `pop-chip${isChunkOnly ? " active" : ""}`, type: "button",
+          onclick: () => {
+            if (S.draft.chunkRepresentation === null && activeMethod?.id === "agent") {
+              S.draft.chunkRepresentation = "abs_eef";
+            }
+            applyTools(["move_chunk"]);
+          },
+          text: "纯直控 (move_chunk)",
+        }) : null,
+        all.includes("move") ? el("button", {
+          class: `pop-chip${isMoveOnly ? " active" : ""}`, type: "button",
+          onclick: () => applyTools(["move"]),
+          text: "纯位姿直控 (move)",
+        }) : null,
+        all.includes("write_code") && all.includes("run_code") ? el("button", {
+          class: `pop-chip${isCodeOnly ? " active" : ""}`, type: "button",
+          onclick: () => applyTools(["write_code", "run_code", ...(hasFinish ? ["finish"] : [])]),
+          text: "连续代码",
+        }) : null,
+      ) : null;
+
+      const chunkBar = hasMoveChunk ? el("div", { class: "pop-effort-bar tools-chunk-bar" },
+        el("span", { class: "s-muted", text: "move_chunk 表示" }),
+        el("div", { class: "pop-effort-btns" }, ...CHUNK_REP_OPTIONS.map((opt) => el("button", {
+          class: `pop-effort-btn${S.draft.chunkRepresentation === opt.id ? " active" : ""}`,
+          type: "button",
+          title: opt.label,
+          onclick: () => {
+            S.draft.chunkRepresentation = opt.id;
+            draw();
+            renderNewRun();
+          },
+          text: opt.short,
+        }))),
+      ) : null;
+
+      const list = el("div", { class: "pop-list tools-list" });
+      if (!orderedEntries.length) {
+        list.append(el("div", {
+          class: "sb-empty",
+          text: toolSel.status === "error" ? "工具清单加载失败，请重试" : "当前配方不支持单独勾选工具",
+        }));
+      } else {
+        for (const [groupName, names] of orderedEntries) {
+          list.append(el("div", { class: "pop-group", text: TOOL_GROUP_CN[groupName] || groupName }));
+          for (const toolName of names) {
+            const checked = selected.has(toolName);
+            const isLastOne = checked && selected.size <= 1;
+            const row = el("label", { class: `tool-check-row${checked ? " checked" : ""}${isLastOne ? " locked" : ""}` },
+              el("input", {
+                type: "checkbox",
+                checked,
+                disabled: isLastOne,
+                onchange: (e) => {
+                  const next = new Set(toolSel.selected);
+                  if (e.target.checked) next.add(toolName);
+                  else if (next.size > 1) next.delete(toolName);
+                  applyTools([...next]);
+                },
+              }),
+              el("div", { class: "tool-check-main" },
+                el("span", { class: "tool-check-name", text: toolName }),
+                TOOL_DESC_CN[toolName] ? el("span", { class: "tool-check-desc", text: TOOL_DESC_CN[toolName] }) : null,
+              ),
+            );
+            list.append(row);
+          }
+        }
+      }
+
+      const needsInitialObs = toolSel.valid && !selected.has("capture_scene") && !selected.has("view_env_state") && !selected.has("run_code");
+      const hintText = !toolSel.valid
+        ? "显式工具限制未生效时不会退回默认工具集；请重试加载或调整勾选。"
+        : needsInitialObs
+          ? "未勾选观测工具：系统将在组装提示词后自动采集并注入 Step 0 视觉画面，动作完成后即时返回。"
+          : isCodeOnly
+            ? "连续代码模式：工作区脚本（main.py）与 Python 进程状态整次持续保留，robot 客户端自动连接底层能力。"
+            : "自由组合任意工具：关闭其他工具仅保留 move_chunk / move 即为 Direct Control。";
+
+      const methodFoot = (availMethods || []).length > 1 ? el("div", { class: "pop-foot" },
+        el("div", { class: "pop-group", style: "padding-top:2px;", text: "自定义配方（Recipe）" }),
+        ...availMethods.map((m) => el("button", {
+          class: `pop-item${m.id === activeMethod?.id ? " active" : ""}`, type: "button",
+          onclick: () => {
+            S.draft.method = m.id;
+            S.draft.visibleTools = null;
+            S.draft.chunkRepresentation = null;
+            pruneAgentOptions(m);
+            close();
+            renderNewRun();
+          },
+        },
+          el("div", { class: "pop-item-main" },
+            el("span", { class: "pop-item-title", text: `${m.id} · ${m.label}` }),
+            m.summary ? el("span", { class: "pop-item-sub", text: m.summary }) : null,
+          ),
+        )),
+      ) : null;
+
+      put(pop,
+        el("div", { class: "pop-title", text: `工具开关（已选 ${selected.size}/${all.length}）` }),
+        statusBanner,
+        presetsRow,
+        chunkBar,
+        list,
+        el("div", { class: "tools-hint", text: hintText }),
+        methodFoot,
+      );
+    };
+    draw();
+  }, { className: "tools-popover", width: 456, maxHeight: 540 });
 }
 
 function openModelPopover(anchor, activeMethod) {
@@ -2346,10 +2771,14 @@ function parseHash() {
 async function route() {
   const prev = S.route;
   S.route = parseHash();
-  const mr = $("modalRoot");
-  if (mr && !mr.hidden && (prev.page !== S.route.page || prev.arg !== S.route.arg)) {
-    mr.hidden = true;
-    put(mr);
+  const routeChanged = prev.page !== S.route.page || prev.arg !== S.route.arg;
+  if (routeChanged) {
+    closePopover();
+    const mr = $("modalRoot");
+    if (mr && !mr.hidden) {
+      mr.hidden = true;
+      put(mr);
+    }
   }
   const leavingModels = prev.page === "settings" && prev.arg === "models"
     && !(S.route.page === "settings" && S.route.arg === "models");
@@ -2385,7 +2814,9 @@ function prefillFromRun(run) {
   S.draft.taskId = run.task || null;
   S.draft.seed = run.seed ?? null;
   S.draft.agentOptions = {};
-  if (run.method_id) S.draft.method = run.method_id;
+  S.draft.method = run.method_id || "agent";
+  S.draft.visibleTools = Array.isArray(run.visible_tools) && run.visible_tools.length ? [...run.visible_tools] : null;
+  S.draft.chunkRepresentation = extractChunkRepresentationParam(run.params);
   if (run.model) S.draft.model = run.model;
   if (run.reasoning_effort) S.draft.effort = run.reasoning_effort;
   S.draft.instruction = run.instruction || "";

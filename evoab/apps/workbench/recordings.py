@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from evoab.apps.web.reader import RunReader
-from evoab.apps.workbench import direct_trace, trace
+from evoab.apps.workbench import trace
 from evoab.records.artifacts.discovery import recorded_videos
 from evoab.records.artifacts.trajectory import read_run_records
 
@@ -45,11 +45,6 @@ def sources(root: Path, *, runs_root: Path) -> dict[str, Path | Frames]:
     for event in trace._jsonl(root / "trajectory.jsonl"):
         if event.get("type") == "observation_sampled":
             add(event["native_step"] / hz if hz else event["captured_at"], event["image_paths"])
-    if not tracks and direct_trace.is_direct(root):
-        policy = trace._read_json(root / "direct" / "policy.json") or {}
-        rate = policy.get("control_hz")
-        for frame in trace._jsonl(root / "direct" / "frames.jsonl"):
-            add(frame["step"] / rate if rate else frame.get("captured_at"), frame["images"])
     if not tracks:
         for frame in trace._frames(root):
             at = frame["steps"] / hz if hz and frame["steps"] is not None else frame["t"]

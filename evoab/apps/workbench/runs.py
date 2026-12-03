@@ -52,8 +52,6 @@ def _last_change(run_dir: Path) -> float:
         "service.log",
         "agent/rounds.jsonl",
         "agent/live_state.json",
-        "direct/calls.jsonl",
-        "direct/live_state.json",
     ):
         try:
             latest = max(latest, (run_dir / name).stat().st_mtime)
@@ -220,9 +218,9 @@ def summarize_run(
         "provider": launch.get("provider_label"),
         "model": (result or {}).get("model_preset") or (result or {}).get("model") or launch.get("model"),
         "agent": (result or {}).get("agent_backend") or launch.get("agent"),
-        "method_id": (result or {}).get("recipe") or launch.get("method") or (
-            "action" if (run_dir / "direct" / "policy.json").is_file() else None),
-        "act": (result or {}).get("act") or launch.get("act"),
+        "method_id": (result or {}).get("recipe") or launch.get("method"),
+        "visible_tools": launch.get("visible_tools"),
+        "params": launch.get("params"),
         "roles": (result or {}).get("roles") or [],
         "reasoning_effort": (result or {}).get("reasoning_effort") or launch.get("reasoning_effort"),
         "seed": (result or {}).get("seed"),
@@ -272,7 +270,8 @@ def _pending(launch: dict[str, Any], now: float) -> dict[str, Any]:
         "model": launch.get("model"),
         "agent": launch.get("agent"),
         "method_id": launch.get("method"),
-        "act": launch.get("act"),
+        "visible_tools": launch.get("visible_tools"),
+        "params": launch.get("params"),
         "roles": [],
         "reasoning_effort": launch.get("reasoning_effort"),
         "seed": None,

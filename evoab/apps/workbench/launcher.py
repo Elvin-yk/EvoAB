@@ -32,8 +32,8 @@ class LaunchRequest:
     task: str
     model: str
     reasoning_effort: str = "low"
-    method: str = "tools"
-    # Recipe overrides by dotted path, e.g. {"roles.main.action.horizon": [16, 32]}.
+    method: str = "agent"
+    # Recipe overrides by dotted path, e.g. {"roles.main.capabilities.gripper.options.chunk_representation": "delta_eef"}.
     params: dict | None = None
     # Overrides the entry role's agent runtime; None keeps the recipe's.
     agent: str | None = None
@@ -89,7 +89,8 @@ def methods(integration: str | None = None) -> tuple[dict, ...]:
             "file": _recipe_file(method),
             "external_evaluator": False,
             "fixed_effort": None,
-            "act": list(entry.act), "stateless": entry.stateless, "agent": default_agent, "roles": list(recipe.roles),
+            "capabilities": [cap.id for cap in entry.capabilities],
+            "agent": default_agent, "roles": list(recipe.roles),
             "references": [reference.model_dump(mode="json") for reference in recipe.references],
             "episodes": recipe.loop.episodes.model_dump(mode="json"),
             "agents": agents if unavailable is None else [], "unavailable": unavailable,
@@ -113,13 +114,13 @@ def _recipe_file(method) -> str:
 def preferred_choice(integration: str, method: str | None, agent: str | None) -> tuple[str, str | None]:
     """Pick a usable saved selection for the current benchmark."""
     available = {item["id"]: item for item in methods(integration)}
-    for candidate in dict.fromkeys((method, "tools", "action", *available)):
+    for candidate in dict.fromkeys((method, "agent", *available)):
         item = available.get(candidate)
         if item is None or not item["agents"]:
             continue
         ids = [choice["id"] for choice in item["agents"]]
         return candidate, agent if candidate == method and agent in ids else None
-    return "tools", None
+    return "agent", None
 
 
 def _normalize_instruction(value: str | None) -> str | None:
@@ -168,17 +169,17 @@ def _override_flags(request: LaunchRequest) -> list[str]:
     return flags
 
 
-def tool_groups(integration: str, method_id: str, agent_id: str) -> dict[str, list[str]]:
-    """The entry role's tools by capability, for Studio's per-run tool picker (written into the run recipe)."""
+def tool_groups(integration: str, method_id: str = "agent", agent_id: str | None = None) -> dict[str, list[str]]:
+    """The entry role's tools by capability, for Studio's unified per-run tool picker."""
     from evoab.recipe.compiler import compile_recipe
     from evoab.recipe.methods import get_method
     from evoab.envs import load_integration
     from evoab.tools.selection import TOOL_GROUPS
 
     request = LaunchRequest(integration, "", "", "", method=method_id, agent=agent_id)
-    _, method, agent = resolve_selection(request)
-    if method["stateless"] or len(method["roles"]) > 1:
-        raise ValueError("Tool selection applies to one-role methods that act through tools or code")
+    _, method, _ = resolve_selection(request)
+    if len(method["roles"]) > 1:
+        raise ValueError("Tool selection applies to one-role methods")
     entry = get_method(method_id)
     compiled = compile_recipe(entry.recipe, load_integration(integration).get_integration_spec(),
                               base_dir=entry.root).entry
@@ -321,8 +322,8 @@ def resolve_run_recipe(request: LaunchRequest, method: dict) -> Recipe:
         from evoab.apps.workbench.team import team_roles
         if request.params or request.visible_tools is not None:
             raise ValueError("Agent cards already define the tools and role parameters")
-        if recipe.entry.act != ["tools"] or len(recipe.roles) != 1:
-            raise ValueError("Agent cards require a single role that acts through tools")
+        if len(recipe.roles) != 1:
+            raise ValueError("Agent cards require a single-role recipe")
         roles = team_roles(request.integration, request.team)
         return_mode = "background" if any(role.get("job_tools") for role in roles.values()) else "immediate"
         recipe = with_overrides(recipe, {"roles": roles, "execution.return_mode": return_mode})
@@ -335,14 +336,16 @@ def resolve_run_recipe(request: LaunchRequest, method: dict) -> Recipe:
 
 
 def _narrow_entry_tools(recipe: Recipe, compiled, chosen: set[str]) -> Recipe:
-    """The picker's choice written into the recipe: capabilities keep only the chosen tools."""
+    """Write the tool picker's selection into the recipe: capabilities keep only the chosen tools."""
     from evoab.tools.selection import TOOL_GROUPS
 
+    if not chosen:
+        raise ValueError("Select at least one tool")
     entry = compiled.entry
     available = {item.name: item.selection.tools or item.module.tools for item in entry.modules}
     capabilities = []
     for capability in entry.role.capabilities:
-        if capability.id not in available:  # harness capabilities (delegate) are not narrowed
+        if capability.id not in available:
             capabilities.append(capability)
             continue
         kept = [name for name in available[capability.id] if name in chosen]
@@ -350,8 +353,20 @@ def _narrow_entry_tools(recipe: Recipe, compiled, chosen: set[str]) -> Recipe:
             capabilities.append(capability.model_copy(update={"tools": kept}))
     jobs = [name for name in TOOL_GROUPS["@jobs"] if name in chosen] \
         if recipe.execution.return_mode == "background" else None
-    role = entry.role.model_copy(update={"capabilities": capabilities, "job_tools": jobs})
-    return recipe.model_copy(update={"roles": {**recipe.roles, recipe.loop.entry: role}})
+    execution = recipe.execution
+    if execution.return_mode == "background" and not jobs:
+        execution = execution.model_copy(update={"return_mode": "immediate"})
+        jobs = None
+    needs_initial_obs = not bool(chosen & {"capture_scene", "view_env_state", "run_code"})
+    role = entry.role.model_copy(update={
+        "capabilities": capabilities,
+        "job_tools": jobs,
+        "initial_observation": entry.role.initial_observation or needs_initial_obs,
+    })
+    return recipe.model_copy(update={
+        "roles": {**recipe.roles, recipe.loop.entry: role},
+        "execution": execution,
+    })
 
 
 def _mark_hardware_claim(fd: int) -> None:
@@ -432,7 +447,6 @@ def launch(request: LaunchRequest, task: dict, runs_root: Path, *, episode_fd: i
         reasoning_effort=request.reasoning_effort,
         method=request.method,
         method_label=method["label"],
-        act=method["act"],
         params=request.params,
         agent_options=request.agent_options,
         visible_tools=request.visible_tools,

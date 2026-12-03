@@ -1,23 +1,11 @@
 """The recipe: one serializable description of how agents control a robot.
 
-A recipe is the single source of truth for a run's method. It names one or more
-roles (each an agent with a brain, the ways it acts, capabilities and a context
-policy), the loop that connects them, and the execution settings shared by their
-tools. Recipes are validated offline, before any environment or model service starts.
-
-An agent acts in three ways, in any combination (``act``):
-
-* ``tools``: call registered tools (motion, perception, a policy, ``@tool`` functions);
-* ``code``: write Python programs that call the same tools (``run_program``);
-* ``action``: emit an action chunk that the environment controller executes row
-  by row. Alone, every inference is one stateless request with a window of recent
-  frames; next to tools or code, the chunk is one more call in the agent's session.
-
-``capabilities`` select the tools that ``tools`` and ``code`` reach.
-
-The loop connects roles: the entry role runs the episode and other roles are
-reachable only through ``delegate`` capabilities. ``loop.episodes`` repeats
-whole episodes while carrying experience (skills, programs) between them.
+A recipe is the single source of truth for a run's configuration. Every role runs
+on EvoAB's unified tool-calling agent: motion (``move`` and direct action chunks
+``move_chunk``), continuous code authoring/execution (``write_code``, ``run_code``),
+scene perception, skills, external policies, delegation and episode completion are
+all composable capabilities (tools). Turning off all capabilities except ``move``
+or ``move_chunk`` naturally yields Direct Control inside the same unified loop.
 """
 
 from __future__ import annotations
@@ -30,7 +18,6 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-Act = Literal["tools", "code", "action"]
 Style = Literal["full", "compact"]
 ROLE_NAME = r"^[a-z][a-z0-9_]{0,31}$"
 
@@ -40,11 +27,7 @@ class Spec(BaseModel):
 
 
 class Brain(Spec):
-    """The model of one role: a model preset and effort, both optional (the run's by default).
-
-    Every role runs on EvoAB's built-in agent; a role that acts only through
-    ``action`` has no transcript: each inference is one request to the role's model.
-    """
+    """The model of one role: a model preset and reasoning effort (defaults to the run's)."""
 
     model: str | None = None
     model_preset: str | None = Field(default=None, min_length=1)
@@ -74,35 +57,8 @@ class Capability(Spec):
         return value
 
 
-class ActionSpec(Spec):
-    """Action chunks: representation, size, step limits and, when acting only this way, the frame window."""
-
-    representation: str = "abs_eef"
-    horizon: tuple[int, int] = (3, 15)
-    history: tuple[int, int] = (15, 7)
-    step_limits: tuple[float, float] = (0.02, 0.1)
-    joint_step_limit_rad: float = Field(default=0.05, gt=0)
-    blocks: list[str] | None = None
-    robot_prompt_file: str | None = None
-    custom_prompt: str = ""
-    repair_attempts: int = Field(default=2, ge=0)
-    max_calls: int = Field(default=0, ge=0)
-
-    @model_validator(mode="after")
-    def valid_ranges(self):
-        low, high = self.horizon
-        if not 1 <= low <= high <= 64:
-            raise ValueError("action.horizon must satisfy 1 <= MIN <= MAX <= 64")
-        length, stride = self.history
-        if length < 1 or stride < 1:
-            raise ValueError("action.history values must be positive")
-        if min(self.step_limits) <= 0:
-            raise ValueError("action.step_limits must be positive")
-        return self
-
-
 class PromptSpec(Spec):
-    """Method text appended to the environment prompt of a role."""
+    """Optional extra method text appended to a role's system prompt."""
 
     append: str = ""
     files: list[str] = Field(default_factory=list)
@@ -111,13 +67,11 @@ class PromptSpec(Spec):
 class Role(Spec):
     description: str = ""
     brain: Brain = Field(default_factory=Brain)
-    act: list[Act] = Field(default_factory=lambda: ["tools"])
     capabilities: list[Capability] = Field(default_factory=list)
     # None inherits the executor's controls. An empty list requests completed results.
     job_tools: list[str] | None = None
     style: Style = "full"
     initial_observation: bool = False
-    action: ActionSpec | None = None
     prompt: PromptSpec = Field(default_factory=PromptSpec)
     max_turns: int = Field(default=0, ge=0)
 
@@ -127,37 +81,16 @@ class Role(Spec):
         """Accept ``- scene`` as shorthand for ``- {id: scene}``."""
         return [{"id": item} if isinstance(item, str) else item for item in (value or [])]
 
-    @field_validator("act")
-    @classmethod
-    def distinct_ways(cls, value):
-        if not value or len(set(value)) != len(value):
-            raise ValueError("act must list one or more of tools, code and action, each once")
-        return [way for way in ("tools", "code", "action") if way in value]
-
-    @property
-    def stateless(self) -> bool:
-        """Acting only through action chunks: no transcript, one request per chunk."""
-        return self.act == ["action"]
-
     @model_validator(mode="after")
-    def act_requirements(self):
+    def check_role_consistency(self):
         if self.job_tools is not None:
             from evoab.tools.selection import TOOL_GROUPS
-            if self.stateless or set(self.job_tools) - set(TOOL_GROUPS["@jobs"]):
-                raise ValueError("job_tools must select executor controls for a role that acts through tools or code")
+
+            if set(self.job_tools) - set(TOOL_GROUPS["@jobs"]):
+                raise ValueError("job_tools must select executor controls from @jobs")
         ids = [capability.id for capability in self.capabilities]
         if len(set(ids)) != len(ids):
             raise ValueError("a role selects each capability at most once")
-        if self.stateless and self.capabilities:
-            raise ValueError("a role that acts only through action has no tools; remove its capabilities "
-                             "or add tools or code to act")
-        if "action" in self.act:
-            if self.action is None:
-                self.action = ActionSpec()
-        elif self.action is not None:
-            raise ValueError("action settings require action in act")
-        if self.initial_observation and self.stateless:
-            raise ValueError("a stateless action role always observes; initial_observation applies to agent sessions")
         return self
 
     def capability(self, name: str) -> Capability | None:
@@ -186,13 +119,8 @@ class ExecutionSpec(Spec):
     observation_profile: str = "none"
 
 
-
 class Inputs(Spec):
-    """What the episode gives every role. ``None`` keeps the environment's default.
-
-    ``depth`` is applied when EvoAB starts the environment and checked against
-    the description of a connected one.
-    """
+    """What the episode gives every role. ``None`` keeps the environment's default."""
 
     depth: bool | None = None
 
@@ -220,6 +148,7 @@ class Recipe(Spec):
     @model_validator(mode="after")
     def roles_and_loop(self):
         import re
+
         if not self.roles:
             raise ValueError("a recipe needs at least one role")
         for name in self.roles:
@@ -230,8 +159,8 @@ class Recipe(Spec):
         if self.execution.return_mode != "background" and any(role.job_tools for role in self.roles.values()):
             raise ValueError("job tools require execution.return_mode: background")
         entry = self.roles[self.loop.entry]
-        if "programs" in self.loop.episodes.carry and "code" not in entry.act:
-            raise ValueError("carrying programs requires code in the entry role's act")
+        if "programs" in self.loop.episodes.carry and entry.capability("code") is None:
+            raise ValueError("carrying programs requires the entry role's code capability")
         if "skills" in self.loop.episodes.carry:
             skills = entry.capability("skills")
             if skills is None or not skills.options.get("write"):
@@ -311,11 +240,11 @@ def set_path(data: dict, path: str, value: Any) -> None:
 
 
 def parse_value(text: str) -> Any:
-    """Read a path override as a YAML 1.2-style scalar or list (``3``, ``true``, ``[3, 15]``, ``low``)."""
+    """Read a path override as a YAML 1.2-style scalar or list."""
     if text == "":
         return ""
     if re_sexagesimal(text):
-        return text  # PyYAML would read "3:10" as a base-60 integer.
+        return text
     try:
         return yaml.safe_load(text)
     except yaml.YAMLError:
@@ -324,6 +253,7 @@ def parse_value(text: str) -> Any:
 
 def re_sexagesimal(text: str) -> bool:
     import re
+
     return re.fullmatch(r"[-+]?\d+(:\d+)+(\.\d*)?", text.strip()) is not None
 
 
@@ -336,10 +266,7 @@ def parse_assignment(text: str) -> tuple[str, str]:
 
 
 def with_overrides(recipe: Recipe, assignments: dict[str, Any]) -> Recipe:
-    """Return a new validated recipe with values replaced at dotted paths.
-
-    Text values are read as YAML (``--set roles.main.act=[tools,action]``).
-    """
+    """Return a new validated recipe with values replaced at dotted paths."""
     if not assignments:
         return recipe
     data = copy.deepcopy(recipe.model_dump(mode="json"))
@@ -348,8 +275,10 @@ def with_overrides(recipe: Recipe, assignments: dict[str, Any]) -> Recipe:
     try:
         return Recipe.model_validate(data)
     except ValidationError as error:
-        problems = "; ".join(f"{'.'.join(map(str, item['loc'])) or 'recipe'}: {item['msg']}"
-                             for item in error.errors())
+        problems = "; ".join(
+            f"{'.'.join(map(str, item['loc'])) or 'recipe'}: {item['msg']}"
+            for item in error.errors()
+        )
         raise ValueError(f"invalid recipe override ({', '.join(assignments)}): {problems}") from None
 
 
@@ -362,7 +291,6 @@ def read_recipe_file(path: str | Path) -> Recipe:
     data = json.loads(text) if path.suffix == ".json" else yaml.safe_load(text)
     if not isinstance(data, dict):
         raise ValueError(f"{path} must contain a mapping")
-    # Method directories describe the card next to the recipe; only the recipe is validated here.
     data.pop("card", None)
     try:
         return Recipe.model_validate(data)
@@ -371,5 +299,8 @@ def read_recipe_file(path: str | Path) -> Recipe:
 
 
 def recipe_document(recipe: Recipe) -> str:
-    return yaml.safe_dump(recipe.model_dump(mode="json", exclude_defaults=True), sort_keys=False,
-                          allow_unicode=True)
+    return yaml.safe_dump(
+        recipe.model_dump(mode="json", exclude_defaults=True),
+        sort_keys=False,
+        allow_unicode=True,
+    )

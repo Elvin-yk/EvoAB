@@ -6,11 +6,10 @@ label: Tools + policy
 summary: The agent hands contact-rich motion to an action model through actor_act and checks the result.
 roles:
   main:
-    act: [tools]
     capabilities:
       - skills
       - scene
       - {id: gripper, optional: true}
-      - hybrid                     # actor_act: the VLA served at --action-model-url
+      - hybrid
       - episode
 loop: {entry: main}

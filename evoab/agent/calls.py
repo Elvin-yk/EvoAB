@@ -159,6 +159,14 @@ def _scrub(content: Any) -> Any:
     return content
 
 
+class _LoopAborted(asyncio.CancelledError):
+    """Internal cancellation carrying whether abort came from cancellation or episode deadline."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class RecordingHook(AgentHook):
     """Append one record per model round to ``rounds.jsonl`` and mirror active progress to ``live_state.json``."""
 
@@ -170,6 +178,9 @@ class RecordingHook(AgentHook):
         role_run: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        should_stop=None,
+        is_cancelled=None,
+        is_expired=None,
     ):
         super().__init__()
         self.root = root
@@ -177,6 +188,13 @@ class RecordingHook(AgentHook):
         self.role_run = role_run or ""
         self.model = model
         self.reasoning_effort = reasoning_effort
+        self._should_stop = should_stop
+        self._is_cancelled = is_cancelled
+        self._is_expired = is_expired
+        self._spec = None
+        self.stopped_by_episode = False
+        self.completed_rounds = 0
+        self.completed_tool_calls = 0
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "rounds.jsonl"
         self.live_path = root / "live_state.json"
@@ -206,6 +224,9 @@ class RecordingHook(AgentHook):
         self._retry: dict[str, Any] | None = None
         self._compacting: bool = False
         self._last_live_flush: float = 0.0
+
+    def bind_spec(self, spec: Any) -> None:
+        self._spec = spec
 
     def wants_streaming(self) -> bool:
         return True
@@ -283,6 +304,86 @@ class RecordingHook(AgentHook):
             except OSError:
                 pass
 
+    def finalize_aborted_iteration(self, reason: str) -> None:
+        """Persist an explicitly incomplete round record when the loop aborts mid-iteration."""
+        with self._lock:
+            iteration = self._iteration
+            phase = self._phase
+            if iteration is None or phase in ("idle", "between_rounds"):
+                return
+            started = self.started
+            reasoning = self._stream_reasoning or None
+            content = self._stream_content or None
+            live_tools = [dict(item) for item in self._live_tools]
+            pending_timings = dict(self._tool_timings)
+            queue_wait_s = round(self._round_queue_wait_s, 4)
+            model_intervals = list(self._model_intervals)
+            self._phase = "idle"
+            self._iteration = None
+
+        finished_at = time.time()
+        end_clock = time.perf_counter()
+        round_s = round(max(0.0, end_clock - self._iter_clock), 4) if self._iter_clock else 0.0
+        model_start = self._model_clock if self._model_clock is not None else self._iter_clock
+        if model_intervals:
+            llm_s = round(interval_duration(model_intervals), 4)
+        elif self._tools_clock is not None and model_start:
+            llm_s = round(max(0.0, self._tools_clock - model_start), 4)
+        elif model_start:
+            llm_s = round(max(0.0, end_clock - model_start), 4)
+        else:
+            llm_s = 0.0
+        tool_s = round(max(0.0, end_clock - self._tools_clock), 4) if self._tools_clock is not None else 0.0
+
+        tool_calls: list[dict[str, Any]] = []
+        for item in live_tools:
+            status = item.get("status")
+            outcome_state = (
+                "completed" if status == "completed"
+                else "failed" if status == "failed"
+                else "unconfirmed" if status == "running"
+                else "not_started"
+            )
+            entry: dict[str, Any] = {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "arguments": item.get("arguments"),
+                "status": outcome_state,
+            }
+            if item.get("result_preview"):
+                entry["result_preview"] = item["result_preview"]
+            if item.get("error"):
+                entry["error"] = item["error"]
+            entry.update(pending_timings.get(item.get("id"), {}))
+            tool_calls.append(entry)
+
+        record = {
+            "iteration": iteration,
+            "incomplete": True,
+            "aborted_phase": phase,
+            "started_at": started,
+            "finished_at": finished_at,
+            "timing": {
+                "round_s": round_s,
+                "llm_s": llm_s,
+                "tool_s": tool_s,
+                "queue_wait_s": queue_wait_s,
+            },
+            "input": [],
+            "content": content,
+            "reasoning": reasoning,
+            "finish_reason": reason,
+            "tool_calls": tool_calls,
+            "tool_events": [],
+            "stop_reason": reason,
+            "error": "Episode timeout budget exhausted" if reason == "timeout" else None,
+        }
+        try:
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except OSError:
+            pass
+
     def observe_model_attempt(self, start: float, duration: float) -> None:
         with self._lock:
             self._model_intervals.append((start, start + duration))
@@ -305,8 +406,15 @@ class RecordingHook(AgentHook):
             elif phase == "started" and eid in self._queued_exec:
                 self._round_queue_wait_s += max(0.0, float(ts) - self._queued_exec.pop(eid))
 
+    def _check_cancelled(self) -> None:
+        if self._is_cancelled is not None and self._is_cancelled():
+            raise _LoopAborted("cancelled")
+        if self._is_expired is not None and self._is_expired():
+            raise _LoopAborted("timeout")
+
     async def before_execute_tool(self, context, tool_call, tool, params) -> None:
         del context, tool
+        self._check_cancelled()
         # nanobot invokes this in the task which executes this validated call.
         self._call_id.set(tool_call.id)
         now = time.time()
@@ -326,6 +434,8 @@ class RecordingHook(AgentHook):
         is_error = bool(getattr(result, "is_error", False))
         preview = _preview_tool_result(result)
         with self._lock:
+            if not is_error:
+                self.completed_tool_calls += 1
             for item in self._live_tools:
                 if item["id"] == tool_call.id:
                     item["status"] = "failed" if is_error else "completed"
@@ -363,6 +473,7 @@ class RecordingHook(AgentHook):
             })
 
     async def before_iteration(self, context) -> None:
+        self._check_cancelled()
         self.started = time.time()
         self._iter_clock = time.perf_counter()
         self._model_clock = None
@@ -387,6 +498,7 @@ class RecordingHook(AgentHook):
         self._flush_live_state(force=True)
 
     async def before_model_request(self) -> None:
+        self._check_cancelled()
         now = time.time()
         if self._model_clock is None:
             self._model_clock = time.perf_counter()
@@ -432,6 +544,7 @@ class RecordingHook(AgentHook):
         self._flush_live_state(force=True)
 
     async def before_execute_tools(self, context) -> None:
+        self._check_cancelled()
         self._tools_clock = time.perf_counter()
         now = time.time()
         response = getattr(context, "response", None)
@@ -511,6 +624,10 @@ class RecordingHook(AgentHook):
         }
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        self.completed_rounds += 1
+        if self._should_stop is not None and self._spec is not None and self._should_stop():
+            self.stopped_by_episode = True
+            self._spec.max_iterations = context.iteration + 1
         with self._lock:
             self._phase = "between_rounds"
         with self._live_write_lock:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import threading
 from uuid import uuid4
 from typing import Any
 
 from evoab.runtime import ExecutionResult, ToolExecutor, execution_context
+from evoab.runtime.correlation import active_held_leases, resource_lease
 from evoab.records.telemetry import NullTracer
 from evoab.tools.toolkit import Toolkit
 
@@ -30,26 +32,35 @@ class SerialToolExecutor(ToolExecutor):
         # Execution locking belongs to runtime, not MCP; parallel runtimes choose
         # which resources require exclusion and which calls may overlap.
         execution_id = uuid4().hex
+        lease_key = f"serial:{id(self)}"
         self.emit_execution("queued", execution_id, name, arguments, "serial")
-        with self._lock, execution_context(execution_id):
-            self.emit_execution("started", execution_id, name, arguments, "serial")
-            output = None
-            error = None
-            try:
-                if not self._tracer.enabled:
-                    output = self._toolkit.execute_tool(name, arguments)
-                else:
-                    with self._tracer.span("tool.execute", tool=name,
-                            provider=self._toolkit.get_tool_provider_id(name), mode="immediate"):
+        outer_lease = active_held_leases().get(lease_key)
+        borrowed = outer_lease is not None and outer_lease.try_enter_nested()
+        try:
+            lock_ctx = nullcontext() if borrowed else self._lock
+            lease_ctx = nullcontext() if borrowed else resource_lease(lease_key, execution_id)
+            with lock_ctx, lease_ctx, execution_context(execution_id):
+                self.emit_execution("started", execution_id, name, arguments, "serial")
+                output = None
+                error = None
+                try:
+                    if not self._tracer.enabled:
                         output = self._toolkit.execute_tool(name, arguments)
-                return ExecutionResult.completed(output)
-            except Exception as exc:
-                error = str(exc)
-                raise
-            finally:
-                self.emit_execution("finished", execution_id, name, arguments, "serial",
-                    success=output.success if output is not None else False,
-                    error=output.error if output is not None else error)
+                    else:
+                        with self._tracer.span("tool.execute", tool=name,
+                                provider=self._toolkit.get_tool_provider_id(name), mode="immediate"):
+                            output = self._toolkit.execute_tool(name, arguments)
+                    return ExecutionResult.completed(output)
+                except Exception as exc:
+                    error = str(exc)
+                    raise
+                finally:
+                    self.emit_execution("finished", execution_id, name, arguments, "serial",
+                        success=output.success if output is not None else False,
+                        error=output.error if output is not None else error)
+        finally:
+            if borrowed and outer_lease is not None:
+                outer_lease.exit_nested()
 
     @property
     def tool_execution_seq(self) -> int:

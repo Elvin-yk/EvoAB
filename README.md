@@ -21,29 +21,33 @@ VLAs, EvoAB aims to be for robot agents.
 Robot-use agents keep a frozen general-purpose model and differ in the harness
 around it. EvoAB makes that harness out of shared parts:
 
-- **Three ways to act, in any combination.** An agent calls tools, writes
-  programs that call the same tools, or emits action chunks directly; a recipe
-  enables any mix of the three (`act: [tools, code, action]`).
-- **Everything else is a tool.** Motion, perception, a VLA or world-action
-  policy, and your own Python functions (`@tool`) plug in the same way.
-- **The recipe is the method.** How it acts, inputs, roles, tools, budgets and
-  experience across episodes live in one file; the command line only picks the run.
+- **Everything is a tool.** Motion (`move`), direct action chunks (`move_chunk`),
+  continuous code authoring & persistent execution (`write_code`, `run_code`),
+  perception (`locate`), VLA/WAM policies (`actor_act`), and your own Python
+  functions (`@tool`) all live inside one unified agent session. Turning off
+  all other tools and keeping only `move_chunk` (or `move`) yields direct control
+  automatically; keeping `write_code` + `run_code` yields continuous Code as Policies.
+- **Clean 3-layer static prompt.** After environment deployment, EvoAB assembles
+  a static system prompt across three layers (**Benchmark**, **Embodiment**,
+  **Sensors**, plus concise notes scoped only to enabled tools) before capturing
+  the Step 0 visual observation. User messages carry only the user instruction.
+- **The recipe is the method.** Inputs, roles, capabilities, enabled tools,
+  budgets and experience across episodes live in one YAML file; the command line
+  only picks the run.
 - **Same environments for everyone.** Benchmarks run in their published Docker
   images with native scoring; EvoAB's code is mounted, never baked in, and the
   agent never sees the verdict.
 
 ```mermaid
 flowchart LR
-    R["recipe<br/>act: tools · code · action"] --> A["Built-in agent<br/>+ model preset"]
-    A -- "tool calls" --> T["Tools<br/>motion · perception · policy · @tool"]
-    A -- "programs" --> T
-    A -- "action chunks" --> E
+    R["recipe<br/>unified tool selection"] --> A["Built-in agent<br/>+ model preset"]
+    A -- "tool calls" --> T["Tools<br/>move · move_chunk · write_code/run_code · perception · policy · @tool"]
     T --> E["Environment<br/>Docker simulator"]
 ```
 
 ## News
 
-- **2026/11** Tools, code and action combine freely in one agent session; the method library is the three of them.
+- **2026/12** Everything is a tool: merged `tools`, `code` and `action` into one unified `agent` method (`move_chunk` for direct control, continuous `write_code` + persistent `run_code` for code policies) with a clean 3-layer static prompt assembled before Step 0 observation.
 - **2026/11** One agent: every method runs on the built-in agent over your model presets.
 - **2026/11** Your own tools: decorate a Python function with `@tool` and select it in a recipe.
 - **2026/11** Benchmarks run in published images only (LIBERO, LIBERO-PRO, CALVIN); code changes never rebuild an image.
@@ -64,7 +68,7 @@ evoab models add-preset my-model --provider my_api --model MODEL_ID
 evoab images pull libero                              # AllenAI's LIBERO image + EvoAB's dependencies, once
 evoab benchmarks tasks libero                         # 5 suites, 130 tasks: what each suite tests
 evoab benchmarks tasks libero --suite libero_spatial  # its 10 task IDs (SUITE/TASK)
-evoab run --benchmark libero --recipe tools --model my-model \
+evoab run --benchmark libero --recipe agent --model my-model \
   --task libero_spatial/pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate
 evoab replay "${EVOAB_RUNS_ROOT:-$HOME/evoab-runs}"                              # step through what the agent saw, did and spent
 ```
@@ -76,33 +80,27 @@ Or paste this into a coding agent on the target machine:
 
 | Command | What it does |
 |---|---|
-| `evoab run --benchmark calvin --task open_drawer --recipe tools --model my-model` | One agent calls robot tools on a CALVIN task |
-| `… --recipe code` | The agent writes and runs Python programs against the robot API |
-| `… --recipe action` | The model emits action chunks itself, as in Astranomy's Direct form |
-| `… --set 'roles.main.act=[tools,code,action]'` | One agent that may call a tool, run a program or emit a chunk at each step |
+| `evoab run --benchmark calvin --task open_drawer --recipe agent --model my-model` | Unified agent with all default robot, perception and code tools |
+| `… --recipe examples/recipes/code.yaml` | Continuous code authoring (`write_code`) and persistent execution (`run_code`) |
+| `… --recipe examples/recipes/direct.yaml` | Direct action-chunk control (`move_chunk` only, auto Step 0 observation) |
+| `… --set 'roles.main.capabilities.gripper.options.chunk_representation=delta_eef'` | Switch `move_chunk` to stepwise delta-EEF representation |
 | `… --set inputs.depth=false` | Same method, RGB-only observations |
 | `… --recipe examples/recipes/policy.yaml` | A VLA policy as one more tool (`actor_act`) |
 | `evoab benchmarks tasks calvin` | Tasks with their instruction and step limit |
-| `evoab methods list` | Every method and where its `method.yaml` lives |
+| `evoab methods list` | Built-in and custom methods and where each `method.yaml` lives |
 
 ## Methods
 
-An agent acts in three ways. Each is a built-in method (`method.yaml`, commented
-line by line, and `CARD.md`), and a recipe can enable any combination:
+EvoAB ships one unified built-in method (`agent`, `evoab/methods/agent/method.yaml`)
+where every capability is a toggleable tool. Narrowing its tool list produces
+classic robotics paradigms directly—no separate loops or method branches:
 
-| Method | `act` | What the model does |
+| Pattern | Enabled tools | What the model does |
 |---|---|---|
-| `tools` | `[tools]` | Observes, calls tools and decides from their feedback |
-| `code` | `[code]` | Writes programs that call the same tools ([Code as Policies](https://arxiv.org/abs/2209.07753)) |
-| `action` | `[action]` | Emits action chunks, one stateless request each ([Astranomy](https://research.nvidia.com/labs/srl/projects/astranomy/)) |
-
-Everything else is a recipe option over these three: a VLA policy as a tool
-([`policy.yaml`](examples/recipes/policy.yaml)), programs kept across episodes
-as in RAX ([`code_iterate.yaml`](examples/recipes/code_iterate.yaml)), a
-three-tool baseline ([`clean.yaml`](examples/recipes/clean.yaml)), all three ways
-in one session ([`all.yaml`](examples/recipes/all.yaml)), or several roles that
-delegate to each other. More reproductions are on the
-[method roadmap](https://github.com/Elvin-yk/EvoAB/issues/34).
+| Full agent (`agent`) | `skills`, `scene`, `gripper`, `code`, `episode` | Freely combines perception, pose moves, action chunks and persistent Python code |
+| Direct control ([`direct.yaml`](examples/recipes/direct.yaml)) | `move_chunk` only (or `move` only) | Emits action chunks directly from Step 0 + returned camera images |
+| Continuous code ([`code.yaml`](examples/recipes/code.yaml)) | `write_code`, `run_code`, `finish` | Incrementally builds scripts in one episode workspace and runs them in one persistent Python session |
+| Policy / RAX / minimal | [`policy.yaml`](examples/recipes/policy.yaml), [`code_iterate.yaml`](examples/recipes/code_iterate.yaml), [`clean.yaml`](examples/recipes/clean.yaml) | VLA policy tool (`actor_act`), cross-episode program memory, or minimal observation + motion |
 
 ## Environments
 

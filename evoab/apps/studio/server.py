@@ -137,7 +137,7 @@ def create_app(runs_root: Path) -> FastAPI:
         return bench.team_preview(integration, payload, graph=graph)
 
     @app.get("/api/targets/{integration}/tools")
-    def benchmark_tools(integration: str, method: str, agent: str) -> dict[str, list[str]]:
+    def benchmark_tools(integration: str, method: str = "agent", agent: str | None = None) -> dict[str, list[str]]:
         return bench.tool_groups(integration, method, agent)
 
     @app.get("/api/benchmarks/{integration}/{profile}/tasks")
@@ -331,7 +331,7 @@ def create_app(runs_root: Path) -> FastAPI:
                 raise HTTPException(400, "unsupported preview size")
             return Response(preview_image(str(path), path.stat().st_mtime_ns, width),
                             media_type="image/jpeg", headers=headers)
-        if path.suffix in (".md", ".json", ".log"):
+        if path.suffix in (".md", ".json", ".log", ".py"):
             headers["Cache-Control"] = "no-cache"
             return FileResponse(path, media_type="text/plain; charset=utf-8", headers=headers)
         return FileResponse(path, headers=headers)

@@ -20,8 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from evoab.agent.act.action.runner import DirectConfig, DirectPolicy
-from evoab.agent.act.code.runner import ProgramTools
+from evoab.tools.code import CodeTools
 from evoab.agent.contracts import AgentResult
 from evoab.agent.loop import _scoped_compaction
 from evoab.apps.workbench import Workbench
@@ -304,18 +303,25 @@ class PhysicalLLMCallLedgerTests(unittest.TestCase):
 
 
 class PerStepTimingAndHookTests(unittest.TestCase):
-    def test_program_tools_records_duration_and_timing_avoids_nested_double_count(self):
+    def test_code_tools_records_duration_and_timing_avoids_nested_double_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             images = root / "images"
             images.mkdir()
-            tools = ProgramTools(SerialToolExecutor(Toolkit()), cwd=root, env={}, image_dir=images)
-            out = tools.call("run_program", {"code": "import time; time.sleep(0.02); print('done')"}).output
-            assert out is not None
-            self.assertTrue(out.success)
-            self.assertNotIn("duration_s", json.loads(out.model_json()))
+            provider = CodeTools(root / "scratch", images)
+            provider.bind_executor(SerialToolExecutor(Toolkit()))
+            try:
+                tk = Toolkit()
+                tk.register_tools(provider.get_tools())
+                ex = SerialToolExecutor(tk)
+                out = ex.call("run_code", {"code": "import time; time.sleep(0.02); print('done')"}).output
+                assert out is not None
+                self.assertTrue(out.success)
+                self.assertNotIn("duration_s", json.loads(out.model_json()))
+            finally:
+                provider.close()
 
-            # Simulate code-mode run_dir where run_program [10.0, 12.0] wraps nested move [10.4, 11.2].
+            # Simulate code-mode run_dir where run_code [10.0, 12.0] wraps nested move [10.4, 11.2].
             run_dir = root / "code_run"
             run_dir.mkdir()
             _record(run_dir, "main", "agent", {}, start=9.6, duration=0.4)
@@ -335,7 +341,7 @@ class PerStepTimingAndHookTests(unittest.TestCase):
                 "finished_at": 12.0,
                 "timing": {"round_s": 2.4, "llm_s": 0.4, "tool_s": 2.0, "queue_wait_s": 0.05},
                 "tool_calls": [{
-                    "id": "c1", "name": "run_program", "arguments": {"code": "robot.move()"},
+                    "id": "c1", "name": "run_code", "arguments": {"code": "robot.tools.move()"},
                     "started_at": 10.0, "finished_at": 12.0, "duration_s": 2.0,
                 }],
                 "usage": {"input_tokens": 300, "output_tokens": 50, "total_tokens": 350},
@@ -351,10 +357,10 @@ class PerStepTimingAndHookTests(unittest.TestCase):
             # Merged [10.0, 12.0] and [10.4, 11.2] -> 2.0s (NOT 2.8s!).
             self.assertAlmostEqual(timing["tools_s"], 2.0, places=2)
             self.assertAlmostEqual(timing["queue_wait_s"], 0.05, places=2)
-            self.assertAlmostEqual(timing["tools_by_name"]["run_program"]["duration_s"], 2.0, places=2)
+            self.assertAlmostEqual(timing["tools_by_name"]["run_code"]["duration_s"], 2.0, places=2)
             self.assertAlmostEqual(timing["tools_by_name"]["move"]["duration_s"], 0.8, places=2)
 
-            # Trace attaches nested move under run_program as a script call.
+            # Trace attaches nested move under run_code as a script call.
             tr = build_trace(run_dir)
             self.assertEqual(len(tr["rounds"]), 1)
             self.assertEqual(tr["rounds"][0]["timing"]["llm_s"], 0.4)
@@ -559,82 +565,32 @@ class PerRunAggregationTests(unittest.TestCase):
         self.assertEqual(rr.timing["llm_s"], 0.5)
 
 
-class DirectPolicyObsVerifierAndSequenceTests(unittest.TestCase):
-    def test_direct_policy_tracks_fine_grained_tokens(self):
+class ObsVerifierAndSequenceTests(unittest.TestCase):
+    def test_recording_hook_stops_cleanly_when_episode_ends(self):
+        from evoab.agent.calls import RecordingHook
+
         with tempfile.TemporaryDirectory() as tmp:
-            from PIL import Image
-            from evoab.envs.protocol.contracts import (
-                ArmControlCapabilities, ArmDescription, CameraDescription, EnvironmentDescription,
+            ended = False
+            hook = RecordingHook(Path(tmp), should_stop=lambda: ended)
+            spec = SimpleNamespace(max_iterations=20)
+            hook.bind_spec(spec)
+            ctx0 = SimpleNamespace(
+                iteration=0, messages=[],
+                response=SimpleNamespace(content="", reasoning_content="", tool_calls=[], usage={}),
+                tool_calls=[], tool_events=[], usage={}, error=None, stop_reason=None, final_content=None,
             )
-            desc = EnvironmentDescription(
-                arms=[ArmDescription(
-                    name="arm", control_frame="grasp", grasp_site_description="grasp",
-                    rotation_radius_m=0.1, joint_names=["j1", "j2"],
-                    control=ArmControlCapabilities(commands=["joints"], gripper="continuous"),
-                )],
-                cameras=[CameraDescription(name="front", has_depth=False, has_calibration=False)],
-                control_frequency_hz=10.0, max_episode_steps=2,
+            asyncio.run(hook.before_iteration(ctx0))
+            asyncio.run(hook.after_iteration(ctx0))
+            self.assertEqual(spec.max_iterations, 20)
+            ended = True
+            ctx1 = SimpleNamespace(
+                iteration=1, messages=[],
+                response=SimpleNamespace(content="", reasoning_content="", tool_calls=[], usage={}),
+                tool_calls=[], tool_events=[], usage={}, error=None, stop_reason=None, final_content=None,
             )
-            img = Path(tmp) / "f.png"
-            Image.new("RGB", (8, 8)).save(img)
-
-            class _Env:
-                def capture(self, req):
-                    del req
-                    return {
-                        "state_version": 0, "captured_at": 1.0,
-                        "cameras": {"front": {}},
-                        "state": {"native_steps": 0, "ended": False, "arms": {
-                            "arm": {"control_pose": {"position": [0, 0, 0], "quaternion": [1, 0, 0, 0]},
-                                    "joints": [0.0, 0.0], "gripper": 1.0, "gripper_command": 1.0}
-                        }},
-                    }
-
-                def step(self, req):
-                    del req
-                    ep.state.state_version += 1
-                    ep.state.native_steps += 1
-                    ep.state.ended = True
-                    return SimpleNamespace(execution_status="completed", feedback={}, snapshot=None, state=ep.state)
-
-            ep = SimpleNamespace(
-                description=SimpleNamespace(environment=desc),
-                env=_Env(),
-                state=SimpleNamespace(state_version=0, native_steps=0, ended=False),
-                latest_snapshot=None,
-                image_paths=lambda snap: {"front": str(img)},
-                accept_primitive=lambda reply: None,
-            )
-
-            class _Model:
-                def describe(self):
-                    return {"preset": "p", "model": "m"}
-
-                def complete(self, messages, tools=None, tool_choice=None):
-                    del messages, tools, tool_choice
-                    reply = SimpleNamespace(
-                        content="", reasoning="", finish_reason="tool_calls", error=None,
-                        started_at=1.0, latency_s=0.12,
-                        tool_calls=[{"name": "emit_joint_actions", "arguments": {"actions": [[0.01, 0.01, 0.0]], "note": "ok"}}],
-                        usage={"input_tokens": 500, "cached_input_tokens": 200, "cache_write_tokens": 40,
-                               "output_tokens": 60, "reasoning_tokens": 25, "total_tokens": 560},
-                    )
-                    record_run_llm_call({"usage": reply.usage, "started_at_ms": 1000, "duration_ms": 120})
-                    return reply
-
-            policy = DirectPolicy(
-                ep, _Model(), integration="calvin", instruction="test", output_dir=Path(tmp),
-                config=DirectConfig(representation="joint_abs", min_horizon=1, max_horizon=2, history_length=1, history_stride=1, max_calls=1),
-            )
-            with llm_call_scope(Path(tmp), role="main", phase="direct"):
-                outcome = policy.run()
-            self.assertEqual(outcome.usage["cache_write_tokens"], 40)
-            self.assertEqual(outcome.usage["uncached_input_tokens"], 260)
-            totals, by_source = collect_run_usage(Path(tmp))
-            self.assertEqual(totals, outcome.usage)
-            self.assertEqual(list(by_source), ["direct"])
-            timing = collect_run_timing(Path(tmp))
-            self.assertAlmostEqual(timing["llm_s"], 0.12, places=2)
+            asyncio.run(hook.before_iteration(ctx1))
+            asyncio.run(hook.after_iteration(ctx1))
+            self.assertEqual(spec.max_iterations, 2)
 
     def test_obs_toolpackage_and_verifier_and_sequence_summary(self):
         class _FakeResp:
@@ -800,24 +756,19 @@ class SessionFinalizeUsageAndTimingTests(unittest.TestCase):
             recipe_path = root / "delegation.yaml"
             recipe_path.write_text(json.dumps(delegation_recipe().model_dump(mode="json")), encoding="utf-8")
 
-            def fake_run_direct(agent, *, episode, integration, instruction, session_dir):
-                del episode, integration, instruction
+            def fake_run_role(agent, *, prompt, task, toolkit, executor, session_dir, **kwargs):
+                del prompt, task, toolkit, executor, kwargs
                 self.assertEqual(agent.role, "controller")
-                _record(agent.accounting_dir, agent.role, "direct", {"input_tokens": 300, "output_tokens": 40},
+                _record(agent.accounting_dir, agent.role, "agent", {"input_tokens": 300, "output_tokens": 40},
                         role_run=Path(session_dir).name, start=101, duration=0.3)
-                _write_jsonl(Path(session_dir) / "direct" / "calls.jsonl", [
-                    {"index": 1, "attempts": [
-                        {"attempt": 1, "latency_s": 0.25,
-                         "usage": {"input_tokens": 300, "cached_input_tokens": 50, "output_tokens": 40, "reasoning_tokens": 10, "total_tokens": 340}},
-                    ]},
-                ])
                 return AgentResult(
                     success=True, message="moved", turns_used=1, steps_used=1,
                     usage={"requests": 1, "input_tokens": 300, "cached_input_tokens": 50, "output_tokens": 40, "reasoning_tokens": 10, "total_tokens": 340},
                 )
 
-            with assembled(config(recipe=str(recipe_path)), run_dir) as (assembly, *_), \
-                    patch.object(NativeAgent, "run_direct", fake_run_direct), \
+            with patch("evoab.envs.prepared_episode.Episode.observation", return_value={"snapshot_id": "s_ctrl", "cameras": {}}), \
+                    assembled(config(recipe=str(recipe_path)), run_dir) as (assembly, *_), \
+                    patch.object(NativeAgent, "run", fake_run_role), \
                     patch.object(NativeAgent, "validate_config", classmethod(lambda cls, args, explicit: None)):
                 args = assembly.integration_session.args
                 args.agent_backend, args.model = "native", "preset-a"
@@ -852,8 +803,7 @@ class SessionFinalizeUsageAndTimingTests(unittest.TestCase):
                 self.assertEqual(result.usage["cache_write_tokens"], 20)
                 self.assertEqual(collect_run_accounting(assembly.session_dir)["usage_by_role"]["planner"]["total_tokens"], 780)
                 self.assertEqual(collect_run_accounting(assembly.session_dir)["usage_by_role"]["controller"]["total_tokens"], 340)
-                self.assertEqual(collect_run_accounting(assembly.session_dir)["usage_by_phase"]["agent"]["total_tokens"], 780)
-                self.assertEqual(collect_run_accounting(assembly.session_dir)["usage_by_phase"]["direct"]["total_tokens"], 340)
+                self.assertEqual(collect_run_accounting(assembly.session_dir)["usage_by_phase"]["agent"]["total_tokens"], 1120)
                 self.assertGreaterEqual(result.timing["llm_s"], 0.5)
                 if "get_robot_status" in tool_names:
                     self.assertIn("get_robot_status", result.timing["tools_by_name"])
@@ -1081,8 +1031,8 @@ class AccountingReviewTests(unittest.TestCase):
             run_dir = Path(directory)
             _write_jsonl(run_dir / "agent/rounds.jsonl", [
                 {"started_at": 100, "finished_at": 110, "tool_calls": [
-                    {"name": "run_program", "started_at": 102, "finished_at": 104},
-                    {"name": "run_program", "started_at": 105, "finished_at": 109},
+                    {"name": "run_code", "started_at": 102, "finished_at": 104},
+                    {"name": "run_code", "started_at": 105, "finished_at": 109},
                     {"name": "capture", "execution_id": "background"}]},
                 {"started_at": 110.01, "finished_at": 115, "tool_calls": []},
             ])
@@ -1096,8 +1046,7 @@ class AccountingReviewTests(unittest.TestCase):
             self.assertEqual(calls[1]["nested"][0]["transport_id"], "nested")
             self.assertEqual((calls[2]["queue_wait_s"], calls[2]["duration_s"]), (4, 2))
 
-    def test_replay_details_agree_with_ledger_and_direct_intervals(self):
-        from evoab.apps.workbench import direct_trace
+    def test_replay_details_agree_with_ledger(self):
         from evoab.apps.workbench.trace import round_detail
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1108,22 +1057,11 @@ class AccountingReviewTests(unittest.TestCase):
             _record(root, "main", "agent", {"total_tokens": 9}, start=10.02)
             self.assertEqual(round_detail(root, 0)["meta"]["usage"]["total_tokens"], 7)
             self.assertEqual(round_detail(root, 1)["meta"]["usage"]["total_tokens"], 9)
-            (root / "request.json").write_text("{}", encoding="utf-8")
-            _write_jsonl(root / "direct/calls.jsonl", [{"index": 1, "request": "request.json",
-                         "attempts": [{"attempt": 1}], "execution_started_at": 3, "execution_finished_at": 9}])
-            with (root / LLM_CALLS_FILE).open("a") as ledger:
-                ledger.write(json.dumps({"phase": "direct", "role": "main", "inference": 1, "attempt": 1,
-                                         "usage": {"requests": 1, "total_tokens": 13}}) + "\n")
-            detail = direct_trace.call_detail(root, 1)
-            self.assertEqual(detail["attempts"][0]["usage"]["total_tokens"], 13)
-            sub = root / "roles/002_worker"
-            _write_jsonl(sub / "direct/calls.jsonl", [{"execution_started_at": 7, "execution_finished_at": 13}])
-            _write_jsonl(root / TRAJECTORY, [{"type": "ToolExecution", "execution_id": "nested", "tool_name": "chunk",
+            _write_jsonl(root / TRAJECTORY, [{"type": "ToolExecution", "execution_id": "nested", "tool_name": "move_chunk",
                     "phase": phase, "timestamp": stamp} for phase, stamp in (("started", 4), ("finished", 8))])
             timing = collect_run_timing(root, started_at=100, agent_started_at=102, finalize_started_at=108, finished_at=103)
-            self.assertEqual(timing["tools_s"], 10)
+            self.assertEqual(timing["tools_s"], 4)
             self.assertEqual(timing["total_s"], timing["startup_s"] + timing["agent_s"] + timing["finalize_s"])
-            self.assertEqual(collect_run_timing(sub, call_directory=root, role_run=sub.name)["tools_s"], 6)
 
     def test_sequence_returns_child_status_when_unique_directory_is_unwritable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1146,7 +1084,7 @@ class AccountingReviewTests(unittest.TestCase):
                       for phase, stamp in (("queued", 4), ("started", 7), ("finished", 9))]
             _write_jsonl(root / TRAJECTORY, events)
             _write_jsonl(role / "agent/rounds.jsonl", [{"tool_calls": [
-                {"name": "run_program", "started_at": 1, "finished_at": 2, "duration_s": 1},
+                {"name": "run_code", "started_at": 1, "finished_at": 2, "duration_s": 1},
                 {"name": "inspect", "started_at": 2, "finished_at": 3, "duration_s": 1},
                 {"name": "inspect", "started_at": 9, "finished_at": 13, "duration_s": 4}]}])
             timing = collect_run_timing(role, call_directory=root, role_run=role.name)
@@ -1283,7 +1221,7 @@ class ArchiveAndProviderTests(unittest.TestCase):
         from evoab.apps.workbench.trace import _native_timeline
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            calls = [{"name": "run_program", "started_at": 103, "finished_at": 109},
+            calls = [{"name": "run_code", "started_at": 103, "finished_at": 109},
                      {"name": "capture", "execution_id": "background"},
                      {"name": "inspect", "id": "provider", "started_at": 110, "finished_at": 112}]
             _write_jsonl(root / "agent/rounds.jsonl", [{"started_at": 100, "finished_at": 113, "tool_calls": calls}])
@@ -1601,25 +1539,17 @@ class ArchiveAndProviderTests(unittest.TestCase):
 
     def test_independent_role_attempts_and_invalid_archived_model(self):
         from scripts.migrate_run_usage import migrate
-        from evoab.apps.workbench.direct_trace import build
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             _record(root, "worker", "agent", {"total_tokens": 100}, role_run="001_worker")
-            role = root / "roles/002_worker"
-            _write_jsonl(role / "direct/calls.jsonl", [{"index": 1, "attempts": [{"attempt": 1, "usage": {"total_tokens": 15}}]}])
             meta = root / "q0/sessions/s/api/a/attempt_0/meta.json"
             meta.parent.mkdir(parents=True)
             meta.write_text('{"model":17,"usage":{"total_tokens":18}}')
-            self.assertEqual((migrate(root), migrate(root)), (2, 0))
+            self.assertEqual((migrate(root), migrate(root)), (1, 0))
             info = collect_run_accounting(root)
             self.assertFalse(info["usage_complete"])
-            self.assertEqual(info["usage_by_source"]["roles"]["total_tokens"], 115)
-            self.assertEqual(info["usage"]["total_tokens"], 133)
-            self.assertEqual(build(role)["calls"][0]["usage"]["total_tokens"], 15)
-            with (root / LLM_CALLS_FILE).open("ab") as stream:
-                stream.write(b'{"phase":')
-            self.assertIsNone(build(role)["calls"][0]["usage"])
-            self.assertEqual(collect_run_accounting(root)["usage"]["total_tokens"], 133)
+            self.assertEqual(info["usage_by_source"]["roles"]["total_tokens"], 100)
+            self.assertEqual(info["usage"]["total_tokens"], 118)
 
     def test_verifier_receipt_survives_loss_of_its_process_before_the_verdict(self):
         from evoab.records.artifacts.trajectory import append_verification
@@ -1690,26 +1620,6 @@ class ArchiveAndProviderTests(unittest.TestCase):
             info = collect_run_accounting(root)
             self.assertFalse(info["usage_complete"])
             self.assertEqual((info["usage"]["requests"], info["usage"]["total_tokens"]), (2, 42))
-
-    def test_direct_archive_retains_attempt_ids_without_duplicate_totals(self):
-        from evoab.apps.workbench.direct_trace import build
-        from scripts.migrate_run_usage import migrate
-        for already_migrated in (False, True):
-            with self.subTest(already_migrated=already_migrated), tempfile.TemporaryDirectory() as name:
-                root = Path(name)
-                _write_jsonl(root / "direct/calls.jsonl", [{"index": 1, "attempts": [
-                    {"attempt": 1, "usage": {"total_tokens": 15}}, {"attempt": 2}]}])
-                (root / "result.json").write_text(json.dumps({"usage_by_source": {"direct": {"requests": 1, "total_tokens": 15}}}))
-                if already_migrated:
-                    _write_jsonl(root / LLM_CALLS_FILE, [{"phase": "direct", "role": "unattributed",
-                                                          "usage": {"requests": 1, "total_tokens": 15}, "origin": "archived"}])
-                self.assertIsNone(build(root)["calls"][0]["attempts"][0]["usage"])
-                self.assertEqual((migrate(root), migrate(root)), (1, 0))
-                trace = build(root)
-                self.assertEqual(trace["calls"][0]["attempts"][0]["usage"]["total_tokens"], 15)
-                self.assertIsNone(trace["calls"][0]["attempts"][1]["usage"])
-                self.assertIsNone(trace["totals"]["total_tokens"])
-                self.assertEqual(collect_run_accounting(root)["usage"]["total_tokens"], 15)
 
     def test_interrupted_session_end_and_pending_verifier_receipts(self):
         from evoab.records.artifacts.usage import pending_verifier_calls

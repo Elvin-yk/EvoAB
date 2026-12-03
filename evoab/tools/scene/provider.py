@@ -152,17 +152,18 @@ class SceneTools(ToolProvider):
     @property
     def prompt_contributions(self):
         specs = self._specs()
+        if not specs:
+            return ()
         methods = next((spec.input_schema["properties"]["method"]["enum"]
                         for spec in specs if spec.name == "locate"), [])
         method_description = ", ".join(methods)
         if "pixels" in methods and "triangulate" not in methods:
-            method_description = "segment and pixels" if "segment" in methods else "pixels only; segmentation is unavailable"
-        return (PromptContribution(system=(
-            "Scene operation labels (not fixed callable names): " + ", ".join(spec.name for spec in specs) + ". "
-            + (f"Available locate methods: {method_description}. " if methods else "Feature localization is unavailable. ")
-            + "See the tool schema for arguments and result fields. "
-            "Snapshots are immutable historical measurements, not promises that objects remain in those locations."
-        ), source="tools/scene"),)
+            method_description = "segment and pixels" if "segment" in methods else "pixels only"
+        parts = [f"Scene tools: {', '.join(spec.name for spec in specs)}."]
+        if methods:
+            parts.append(f"Available `locate` methods: {method_description}.")
+        parts.append("Captured snapshots are immutable historical measurements; re-capture after motion.")
+        return (PromptContribution(system=" ".join(parts), source="tools/scene"),)
 
     def get_tools(self):
         return bind_tools(self._specs(), provider_id=self.provider_id,

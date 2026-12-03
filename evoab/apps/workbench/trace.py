@@ -378,6 +378,10 @@ def _robot_summary(output: Any) -> dict[str, Any]:
         "ended": state.get("ended"),
         "remaining_steps": output.get("remaining_steps"),
         "steps_executed": feedback.get("steps_executed"),
+        "representation": feedback.get("representation") or output.get("representation"),
+        "requested_rows": feedback.get("requested_rows") or output.get("requested_rows"),
+        "executed_rows": feedback.get("executed_rows") or output.get("executed_rows"),
+        "safety_clamped": feedback.get("safety_clamped") if "safety_clamped" in feedback else output.get("safety_clamped"),
         "stop_reason": feedback.get("stop_reason"),
         "pose_reached": feedback.get("pose_reached"),
         "arms": arms,
@@ -588,11 +592,10 @@ def _prompt_preview(text: str, limit: int = 360) -> str:
 def _prompt_metadata(
     run_dir: Path,
     *,
-    prompt_file: str,
+    prompt_file: str = "effective_prompt.md",
     tools_file: str | None = "tools.json",
-    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Summarize assembled prompt size/excerpt and registered tool names on disk."""
+    """Summarize assembled 3-layer prompt sections, size/excerpt and registered tool names on disk."""
     prompt_path = _contained_file(run_dir, prompt_file)
     exists = prompt_path is not None
     chars: int | None = None
@@ -606,8 +609,24 @@ def _prompt_metadata(
             preview = _prompt_preview(text)
         except OSError:
             exists = False
+    sections_path = _contained_file(run_dir, "prompt_sections.json")
+    raw_sections = _read_json(sections_path) if sections_path else None
+    sections: list[dict[str, Any]] = []
+    assembled_at: float | None = None
+    if isinstance(raw_sections, dict):
+        if isinstance(raw_sections.get("assembled_at"), (int, float)):
+            assembled_at = float(raw_sections["assembled_at"])
+        for entry in raw_sections.get("sections") or []:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            sections.append({
+                "id": str(entry["id"]),
+                "title": str(entry.get("title") or entry["id"]),
+                "chars": int(entry.get("chars") or len(str(entry.get("text") or ""))),
+                "preview": _prompt_preview(str(entry.get("text") or ""), limit=220),
+            })
     tools_path = _contained_file(run_dir, tools_file) if tools_file is not None else None
-    raw_tools = (policy or {}).get("tools") if tools_file is None else (_read_json(tools_path) if tools_path else None)
+    raw_tools = _read_json(tools_path) if tools_path else None
     tool_names: list[str] = []
     if isinstance(raw_tools, list):
         for item in raw_tools:
@@ -624,6 +643,8 @@ def _prompt_metadata(
         "prompt_chars": chars,
         "prompt_lines": lines,
         "prompt_preview": preview,
+        "assembled_at": assembled_at,
+        "sections": sections,
         "tool_names": tool_names,
         "tool_count": len(tool_names),
         "initial_cameras": initial_cameras,
@@ -649,9 +670,8 @@ def _deployment_summary(deployment: dict[str, Any]) -> dict[str, Any] | None:
 
 def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, Any]],
             frames: list[dict[str, Any]], first_request: float | None,
-            result: dict[str, Any] | None, *, live: bool = False, direct: bool = False,
-            policy: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Harness stages before the agent's first model request (fixed code, no model involved)."""
+            result: dict[str, Any] | None, *, live: bool = False) -> list[dict[str, Any]]:
+    """Harness stages before the agent's first model request: deploy -> prompt -> Step 0 observe -> agent."""
     monitor = _read_json(run_dir / "monitor.json") or {}
     deployment = _read_json(run_dir / "deployment.json") or {}
     started = monitor.get("started_at") or deployment.get("started_at")
@@ -659,17 +679,12 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
     opened = next((e.get("timestamp") for e in events if e.get("type") == "SessionOpened"), None)
     session = next((e.get("timestamp") for e in events if e.get("type") == "SessionStart"), None)
     initial = frames[0] if frames else None
-    candidates = (
-        ("direct/prompt.md", "direct/policy.json")
-        if direct else
-        ("effective_prompt.md", "codex_base_instructions.md", "codex_user_input.md",
-         "tools.json", "initial_observation.json", "robot_resources.json")
-    )
+    candidates = ("effective_prompt.md", "prompt_sections.json", "tools.json", "initial_observation.json")
     files = [name for name in candidates if _contained_file(run_dir, name) is not None]
     identity = deployment.get("identity") or {}
     deploy_state = deployment.get("state")
     deploy_start = deployment.get("started_at") or started
-    deploy_end = deployment.get("ready_at") or service_up or (initial["t"] if initial else None) or opened
+    deploy_end = deployment.get("ready_at") or service_up or opened
     if deploy_state == "failed":
         deploy_status = "failed"
     elif deploy_state == "ready" or deploy_end is not None or opened is not None or first_request is not None:
@@ -705,25 +720,10 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
             "校验回合身份（套件、任务、种子、初始状态）。"
         )
 
-    observe_status = "done" if initial else ("running" if live and deploy_status == "done" else "pending")
-    initial_cams = list(((initial or {}).get("cameras") or (initial or {}).get("images") or {}).keys())
-    observe_summary = (
-        f"环境复位至 Step {initial.get('steps') if initial.get('steps') is not None else initial.get('step', 0)}，"
-        f"采集 {len(initial_cams)} 路相机图像（{', '.join(initial_cams)}）与机械臂初始状态。"
-        if initial else
-        "环境复位到初始状态，采集所有相机图像与机器人状态，写入首条提示词。"
-    )
-
-    prompt_file = "direct/prompt.md" if direct else "effective_prompt.md"
-    prompt_meta = _prompt_metadata(
-        run_dir,
-        prompt_file=prompt_file,
-        tools_file=None if direct else "tools.json",
-        policy=policy,
-    )
-    prompt_ready = bool(prompt_meta["prompt_file"] or prompt_meta["tool_count"] or opened or first_request or (direct and policy))
-    prompt_status = "done" if prompt_ready else ("running" if live and observe_status == "done" else "pending")
-    prompt_at = opened or ((policy or {}).get("started_at") if direct else None)
+    prompt_meta = _prompt_metadata(run_dir, prompt_file="effective_prompt.md", tools_file="tools.json")
+    prompt_ready = bool(prompt_meta["prompt_file"] or prompt_meta["tool_count"] or opened or first_request)
+    prompt_status = "done" if prompt_ready else ("running" if live and deploy_status == "done" else "pending")
+    prompt_at = prompt_meta.get("assembled_at") or opened
     if prompt_at is None and prompt_meta["prompt_file"]:
         prompt_path = _contained_file(run_dir, prompt_meta["prompt_file"])
         if prompt_path is not None:
@@ -732,8 +732,27 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
             except OSError:
                 prompt_at = None
 
+    initial_obs_path = _contained_file(run_dir, "initial_observation.json")
+    initial_obs_json = _read_json(initial_obs_path) if initial_obs_path else None
+    observe_at = (
+        float(initial_obs_json["captured_at"])
+        if isinstance(initial_obs_json, dict) and isinstance(initial_obs_json.get("captured_at"), (int, float))
+        else (initial["t"] if initial else None)
+    )
+    observe_done = bool(initial or isinstance(initial_obs_json, dict))
+    observe_status = "done" if observe_done else ("running" if live and prompt_status == "done" else "pending")
+    initial_cams = list(((initial or {}).get("cameras") or (initial or {}).get("images") or {}).keys())
+    if not initial_cams and isinstance(initial_obs_json, dict):
+        initial_cams = list(initial_obs_json.get("image_cameras") or [])
+    observe_summary = (
+        f"环境复位至 Step {(initial or {}).get('steps') if (initial or {}).get('steps') is not None else (initial or {}).get('step', 0)}，"
+        f"采集 {len(initial_cams)} 路相机图像（{', '.join(initial_cams)}）与机械臂初始状态。"
+        if observe_done else
+        "组装完提示词与工具后，采集环境 Step 0 初始观测（多视角图像与机械臂位姿）。"
+    )
+
     agent_at = session or first_request
-    agent_status = "done" if agent_at is not None else ("running" if live and prompt_status == "done" else "pending")
+    agent_status = "done" if agent_at is not None else ("running" if live and observe_status == "done" else "pending")
 
     stages = [
         {"id": "launch", "title": "启动运行", "origin": "code", "status": "done" if started else "pending", "at": started,
@@ -755,21 +774,20 @@ def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, A
              "has_service_log": has_service_log,
              "service_log_tail": service_log_tail or None,
          }},
-        {"id": "observe", "title": "读取初始观测", "origin": "code",
-         "status": observe_status, "at": initial["t"] if initial else None,
+        {"id": "prompt", "title": "组装提示词与工具", "origin": "code",
+         "status": prompt_status, "at": prompt_at,
+         "summary": "按 Benchmark / 本体 / 传感器三层结构组装系统提示词，并载入本次启用的工具清单。",
+         "detail": prompt_meta,
+         "files": [name for name in files if name != "initial_observation.json"]},
+        {"id": "observe", "title": "采集 Step 0 初始观测", "origin": "code",
+         "status": observe_status, "at": observe_at,
          "summary": observe_summary,
          "frame": initial,
          "detail": {"cameras": initial_cams, "arms": (initial or {}).get("arms")},
          "file": "initial_observation.json" if "initial_observation.json" in files else None},
-        {"id": "prompt", "title": "组装提示词与工具", "origin": "code",
-         "status": prompt_status, "at": prompt_at,
-         "summary": "按固定模板把任务指令、机器人资源、初始观测和工具规则拼成 Agent 的输入；"
-                    "载入本次运行的 EvoAB 工具清单。",
-         "detail": prompt_meta,
-         "files": files},
         {"id": "agent", "title": "启动 Agent 会话", "origin": "runtime",
          "status": agent_status, "at": agent_at, "end": first_request,
-         "summary": "Agent 载入任务指令与工具清单，开始模型调用。"},
+         "summary": "Agent 载入三层系统提示词、用户指令与工具清单，开始模型调用。"},
     ]
     return stages
 
@@ -1083,7 +1101,7 @@ def _native_timeline(
         }
         rounds.append(live_round)
 
-    # Attach nested robot calls made from inside run_program (code channel),
+    # Attach nested robot calls made from inside run_code,
     # and preserve in-flight executions from trajectory.jsonl during live runs.
     by_id = {c["call_id"]: c for c in calls}
     fallback_live: list[tuple[str, dict[str, Any], float]] = []
@@ -1107,7 +1125,7 @@ def _native_timeline(
         candidates = [by_id[cid] for cid in owner["calls"] if cid in by_id]
         parents = [
             c for c in candidates
-            if c["name"] == "run_program"
+            if c["name"] == "run_code"
             and c.get("started_at") is not None
             and c["started_at"] <= at
             and (c.get("finished_at") is None or at <= c["finished_at"])
@@ -1749,7 +1767,8 @@ def _provider_message(message: dict[str, Any]) -> dict[str, Any]:
 #: Files a reader may open from a run directory (relative paths, no traversal).
 READABLE = re.compile(
     r"^(?:images|monitor_media|environment/(?:artifacts/)?images)/[\w.\-/]+\.(png|jpe?g|webp)$"
-    r"|^(?:direct/)?[\w.\-]+\.(md|json)$"
+    r"|^[\w.\-]+\.(md|json)$"
+    r"|^scratch/[\w.\-/]+\.py$"
     r"|^service\.log$"
 )
 
