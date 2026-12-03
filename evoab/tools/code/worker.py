@@ -62,6 +62,11 @@ def _summarize_namespace(ns: dict[str, Any]) -> list[str]:
 
 
 def main() -> int:
+    # Pre-import client transport libraries before locking down filesystem/network access.
+    import evoab.tools.code.client  # noqa: F401
+    from evoab.tools.code.sandbox import apply_worker_sandbox_from_env
+
+    apply_worker_sandbox_from_env()
     rpc_in = sys.stdin
     rpc_out = sys.stdout
     cwd = Path.cwd().resolve()

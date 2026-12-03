@@ -196,13 +196,30 @@ class ReplanningToolExecutor(ParallelToolExecutor):
         policy = self._policies.get(name, ToolExecutionPolicy())
         if not policy.mutates_world:
             return self._call(name, arguments, background=background)
-        tracks_read = self._require_result_read and (background or self._tool_return_mode == "background")
+        from evoab.runtime.correlation import active_held_resources
+
+        held = active_held_resources()
         resource = self._resource_key(policy)
-        waits = not background and (self._tool_return_mode == "immediate" or policy.return_mode == "immediate")
-        inline = waits and policy.concurrency == "parallel" and self._resource_scheduling != "global-serial"
+        nested_on_held = resource in held
+        tracks_read = (
+            self._require_result_read
+            and not nested_on_held
+            and (background or self._tool_return_mode == "background")
+        )
+        waits = nested_on_held or (
+            not background and (self._tool_return_mode == "immediate" or policy.return_mode == "immediate")
+        )
+        inline = nested_on_held or (
+            waits and policy.concurrency == "parallel" and self._resource_scheduling != "global-serial"
+        )
         # Check and submit under one lock so two concurrent calls cannot both pass admission.
         with self._admission_lock:
-            refused = self._admission_refusal(policy, resource, tracks_read=tracks_read)
+            refused = self._admission_refusal(
+                policy,
+                resource,
+                tracks_read=tracks_read,
+                ignore_job_id=held.get(resource) if nested_on_held else None,
+            )
             if refused is not None:
                 self._toolkit.record_result(name, arguments, refused)
                 return ExecutionResult.completed(refused)
@@ -218,10 +235,10 @@ class ReplanningToolExecutor(ParallelToolExecutor):
             return self._wait_immediate(result.job_id)
         return result
 
-    def _admission_refusal(self, policy, resource, *, tracks_read) -> ToolOutput | None:
+    def _admission_refusal(self, policy, resource, *, tracks_read, ignore_job_id: str | None = None) -> ToolOutput | None:
         if self._gated(policy) and (refused := self._replan.rejection(resource)) is not None:
             return refused
-        if tracks_read and (job_id := self._unread_actions.get(resource)):
+        if tracks_read and (job_id := self._unread_actions.get(resource)) and job_id != ignore_job_id:
             return ToolOutput(success=False, error="The previous action's result has not been read", extra={
                 "no_execution": True, "reason": "unread_action_result", "blocked_by_job_id": job_id,
                 "next_action": f"Read job {job_id} with wait_for_tool or get_tool_result first."})

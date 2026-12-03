@@ -126,11 +126,15 @@ class GripperTools(ToolProvider):
         self.episode = episode
         self.opening_models = episode.description.environment.metadata.get("gripper_opening_models", {})
         self.chunk_config = chunk_config or ChunkConfig()
+        self._cancel_event = None
         self._chunk_representation = (
             REPRESENTATIONS[self.chunk_config.representation].bind(episode.description.environment)
             if MOVE_CHUNK in self.names
             else None
         )
+
+    def set_cancel_event(self, event) -> None:
+        self._cancel_event = event
 
     @property
     def prompt_contributions(self):
@@ -372,6 +376,7 @@ class GripperTools(ToolProvider):
             self.chunk_config,
             arguments,
             stopped_fn=self._stopped,
+            cancel_event=self._cancel_event,
         )
 
     def check_move_feasibility(self, **arguments) -> ToolOutput:

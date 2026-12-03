@@ -68,6 +68,7 @@ class SessionAssembly:
     obs_proxy: Any | None = None
     experience_lock: BinaryIO | None = None
     code_tools: Any | None = None
+    cancellable_providers: tuple[Any, ...] = ()
 
 
 class RoleDispatch:
@@ -108,22 +109,64 @@ def _union_modules(compiled) -> tuple:
     return tuple(merged.values())
 
 
-def _augment_code_backend_modules(selected: tuple, integration_spec) -> tuple:
-    """When ``code`` is enabled with no direct robot capabilities, instantiate standard robot APIs privately."""
+def _augment_code_backend_modules(selected: tuple, integration_spec, *, multi_role: bool = False) -> tuple[tuple, frozenset[str]]:
+    """For a single-role pure-code recipe (no direct robot capabilities), instantiate robot APIs privately."""
     names = {item.name for item in selected}
-    if "code" not in names:
-        return selected
+    if multi_role or "code" not in names:
+        return selected, frozenset()
     robot_names = names - {"code", "skills", "episode"}
     if robot_names:
-        return selected
+        return selected, frozenset()
     from evoab.envs.composition import module_catalog
 
     catalog = module_catalog(integration_spec)
     extra = []
+    added_names: list[str] = []
     for cap_id in ("skills", "scene", "gripper", "episode"):
         if cap_id not in names and cap_id in catalog:
             extra.append(catalog[cap_id].select())
-    return (*selected, *extra)
+            added_names.append(cap_id)
+    return (*selected, *extra), frozenset(added_names)
+
+
+def _capture_observation(
+    episode,
+    *,
+    capture_fresh: bool,
+    persist_path: Path | None = None,
+) -> tuple[tuple, str | None]:
+    """Capture a Step-0 or role-start observation and optionally persist its metadata."""
+    if getattr(episode, "description", None) is None:
+        return (), None
+    from evoab.tools.clean import result_view
+    from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
+
+    snapshot = episode.observation() if capture_fresh else episode.latest_snapshot
+    captured_at = time.time()
+    cameras_present = bool(isinstance(snapshot, dict) and snapshot.get("cameras"))
+    images = tuple(snapshot_images(episode.env, snapshot, mirror=episode.artifact_mirror)) if cameras_present else ()
+    snap_meta = (
+        snapshot_metadata(snapshot, [image.name for image in images], mirror=episode.artifact_mirror)
+        if cameras_present
+        else {}
+    )
+    metadata = {
+        "captured_at": captured_at,
+        "state": without_evaluation_facts(episode.state.model_dump(mode="json")),
+        **snap_meta,
+        "image_cameras": [image.name for image in images],
+    }
+    if persist_path is not None:
+        persist_path.parent.mkdir(parents=True, exist_ok=True)
+        persist_path.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
+    if not capture_fresh:
+        return (), None
+    model_metadata = result_view(metadata, initial=True)
+    obs_text = (
+        "Initial Step 0 observation (images in observation.image_cameras order):\n"
+        + json.dumps(model_metadata, allow_nan=False, separators=(",", ":"))
+    )
+    return images, obs_text
 
 
 def assemble_session(args) -> SessionAssembly:
@@ -168,7 +211,9 @@ def assemble_session(args) -> SessionAssembly:
         selected = _union_modules(compiled) if multi_role else compiled.entry.modules
         integration_mod = load_integration(args.integration)
         integration_spec = integration_mod.get_integration_spec()
-        selected_for_session = _augment_code_backend_modules(selected, integration_spec)
+        selected_for_session, augmented_code_modules = _augment_code_backend_modules(
+            selected, integration_spec, multi_role=multi_role
+        )
 
         if getattr(args, "obs_pipeline", None) and not getattr(args, "_obs_proxied", False):
             from evoab.envs.observation.toolpackage import ObservationProxyServer, load_pipeline_config
@@ -279,24 +324,37 @@ def assemble_session(args) -> SessionAssembly:
             resource_scheduling=args.resource_scheduling,
         )
 
-        # Bind CodeTools to the underlying robot API (excluding code/jobs/delegates to avoid recursion).
+        # Bind CodeTools per authorized role so a role's Python code can only invoke
+        # robot tools granted to that role (never tools belonging solely to another role).
+        delegate_tool_names = {f"delegate_{name}" for name in targets}
+        excluded_from_code = set(CODE_TOOL_NAMES) | set(TOOL_GROUPS["@jobs"]) | delegate_tool_names
+        augmented_code_tools = (
+            set().union(*(module_tools.get(mod, set()) for mod in augmented_code_modules))
+            if augmented_code_modules
+            else set()
+        )
+        cancellable_providers = []
         for provider in assembly.providers:
+            if callable(getattr(provider, "set_cancel_event", None)):
+                cancellable_providers.append(provider)
             if provider.provider_id == "code":
                 code_tools_provider = provider
-                robot_api_names = (
-                    set(toolkit.get_tool_names())
-                    - set(CODE_TOOL_NAMES)
-                    - set(TOOL_GROUPS["@jobs"])
-                    - {f"delegate_{name}" for name in targets}
-                )
-                code_view = ToolView(
-                    executor,
-                    frozenset(robot_api_names),
-                    registered=toolkit.get_tool_names(),
-                    job_tools=[],
-                    role="code",
-                )
-                provider.bind_executor(code_view)
+                role_code_views: dict[str, ToolExecutor] = {}
+                for role_name, granted in role_tools.items():
+                    if "run_code" not in granted:
+                        continue
+                    allowed_for_role = set(granted) - excluded_from_code
+                    if not multi_role and role_name == entry_name and augmented_code_tools:
+                        allowed_for_role |= augmented_code_tools - excluded_from_code
+                    role_code_views[role_name] = ToolView(
+                        executor,
+                        frozenset(allowed_for_role),
+                        registered=toolkit.get_tool_names(),
+                        job_tools=[],
+                        role=role_name,
+                    )
+                if role_code_views:
+                    provider.bind_role_executors(role_code_views, default_role=entry_name)
             elif hasattr(provider, "bind_executor"):
                 provider.bind_executor(executor)
 
@@ -366,7 +424,7 @@ def assemble_session(args) -> SessionAssembly:
                 )
             base_prompt = prompt_builder(context)
             role_contributions: list[PromptContribution] = list(
-                assembly.contributions_for(compiled_role.tool_modules)
+                assembly.contributions_for(compiled_role.tool_modules, role=compiled_role.name)
             )
             if compiled_role.prompt_text:
                 role_contributions.append(
@@ -396,50 +454,28 @@ def assemble_session(args) -> SessionAssembly:
         preassembled_entry_prompt = _assemble_static_prompt(entry_instruction)
 
         # Stage 3: Capture Step 0 initial observation AFTER prompt & tools are assembled.
-        initial_images: tuple = ()
-        initial_obs_text: str | None = None
         can_self_observe = bool(set(visible_schema_names) & {"capture_scene", "view_env_state", "run_code"})
         attach_initial_observation = bool(args.initial_observation) or not can_self_observe
+        initial_images, initial_obs_text = _capture_observation(
+            session.episode,
+            capture_fresh=attach_initial_observation,
+            persist_path=session_dir / "initial_observation.json",
+        )
 
-        if getattr(session.episode, "description", None) is not None:
-            from evoab.tools.clean import result_view
-            from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
-
-            episode = session.episode
-            snapshot = episode.observation() if attach_initial_observation else episode.latest_snapshot
-            captured_at = time.time()
-            cameras_present = bool(isinstance(snapshot, dict) and snapshot.get("cameras"))
-            if cameras_present:
-                initial_images = tuple(snapshot_images(episode.env, snapshot, mirror=episode.artifact_mirror))
-            snap_meta = (
-                snapshot_metadata(snapshot, [image.name for image in initial_images], mirror=episode.artifact_mirror)
-                if cameras_present
-                else {}
-            )
-            initial_metadata = {
-                "captured_at": captured_at,
-                "state": without_evaluation_facts(episode.state.model_dump(mode="json")),
-                **snap_meta,
-                "image_cameras": [image.name for image in initial_images],
-            }
-            (session_dir / "initial_observation.json").write_text(
-                json.dumps(initial_metadata, indent=2, allow_nan=False) + "\n"
-            )
-            if attach_initial_observation:
-                model_metadata = result_view(initial_metadata, initial=True)
-                initial_obs_text = (
-                    "Initial Step 0 observation (images in observation.image_cameras order):\n"
-                    + json.dumps(model_metadata, allow_nan=False, separators=(",", ":"))
-                )
-
-        def build_prompt(task: str, role: str | None = None):
+        def build_prompt(task: str, role: str | None = None, *, images=None, observation_text: str | None = None):
             compiled_role = compiled.roles[role or entry_name]
             is_entry = compiled_role.name == entry_name
             if is_entry and task == entry_instruction:
                 prompt = preassembled_entry_prompt
             else:
                 prompt = _assemble_static_prompt(task, role)
-            if is_entry and attach_initial_observation and (initial_images or initial_obs_text):
+            if images is not None or observation_text is not None:
+                prompt = replace(
+                    prompt,
+                    images=tuple(images) if images is not None else prompt.images,
+                    observation_text=observation_text if observation_text is not None else prompt.observation_text,
+                )
+            elif is_entry and attach_initial_observation and (initial_images or initial_obs_text):
                 prompt = replace(prompt, images=initial_images, observation_text=initial_obs_text)
             return prompt
 
@@ -459,6 +495,7 @@ def assemble_session(args) -> SessionAssembly:
             obs_proxy=obs_proxy,
             experience_lock=experience_lock,
             code_tools=code_tools_provider,
+            cancellable_providers=tuple(cancellable_providers),
         )
     except BaseException as exc:
         for resource in (
@@ -537,6 +574,7 @@ class Session:
         self._role_agents: set = set()
         self._role_runs = 0
         self._role_lock = threading.Lock()
+        self._cancel_event = threading.Event()
         self.result: RunResult | None = None
         self.events = EventBus()
         self._subscriptions = EventSubscriptions(self.events)
@@ -595,6 +633,8 @@ class Session:
             assembly.toolkit.set_event_bus(self.events)
             if assembly.code_tools is not None:
                 assembly.code_tools.set_event_bus(self.events)
+            for provider in assembly.cancellable_providers:
+                provider.set_cancel_event(self._cancel_event)
             connect_execution_events(assembly.executor, self.events)
             self._tools = ToolClient(assembly.executor, self._require_active)
             if args.instruction is None:
@@ -694,10 +734,32 @@ class Session:
             **NativeAgent.config_options(role_args),
         )
         episode = assembly.integration_session.episode
-        has_finish = "finish" in assembly.role_tools.get(role, frozenset())
+        role_visible = assembly.role_tools.get(role, frozenset())
+        has_finish = "finish" in role_visible
         should_stop = (lambda: bool(episode.state.ended)) if not has_finish else None
+        role_can_self_observe = bool(role_visible & {"capture_scene", "view_env_state", "run_code"})
+        role_wants_initial_obs = bool(compiled.role.initial_observation) or (
+            not role_can_self_observe and bool(role_visible & {"move", "move_chunk"})
+        )
+        role_images: tuple = ()
+        role_obs_text: str | None = None
+        if role_wants_initial_obs and callable(getattr(episode, "observation", None)):
+            role_images, role_obs_text = _capture_observation(
+                episode,
+                capture_fresh=True,
+                persist_path=run_dir / "initial_observation.json",
+            )
+            if role_obs_text:
+                role_obs_text = role_obs_text.replace(
+                    "Initial Step 0 observation",
+                    "Current observation at delegation start",
+                    1,
+                )
         with self._role_lock:
             self._role_agents.add(agent)
+            already_cancelled = self._cancel_event.is_set()
+        if already_cancelled:
+            agent.cancel("interrupted")
         try:
             with assembly.telemetry.tracer.span(
                 "role.run",
@@ -715,7 +777,12 @@ class Session:
                 )
                 result = _run_agent(
                     agent,
-                    prompt=assembly.build_prompt(instruction, role),
+                    prompt=assembly.build_prompt(
+                        instruction,
+                        role,
+                        images=role_images if (role_images or role_obs_text) else None,
+                        observation_text=role_obs_text,
+                    ),
                     task=instruction,
                     toolkit=assembly.toolkit,
                     executor=view,
@@ -775,6 +842,9 @@ class Session:
     def cancel(self) -> None:
         if self._closed:
             return
+        self._cancel_event.set()
+        if self._assembly is not None and self._assembly.code_tools is not None:
+            self._assembly.code_tools.cancel("interrupted")
         with self._role_lock:
             agents = [self._agent, *self._role_agents]
         for agent in agents:

@@ -766,7 +766,8 @@ class SessionFinalizeUsageAndTimingTests(unittest.TestCase):
                     usage={"requests": 1, "input_tokens": 300, "cached_input_tokens": 50, "output_tokens": 40, "reasoning_tokens": 10, "total_tokens": 340},
                 )
 
-            with assembled(config(recipe=str(recipe_path)), run_dir) as (assembly, *_), \
+            with patch("evoab.envs.prepared_episode.Episode.observation", return_value={"snapshot_id": "s_ctrl", "cameras": {}}), \
+                    assembled(config(recipe=str(recipe_path)), run_dir) as (assembly, *_), \
                     patch.object(NativeAgent, "run", fake_run_role), \
                     patch.object(NativeAgent, "validate_config", classmethod(lambda cls, args, explicit: None)):
                 args = assembly.integration_session.args

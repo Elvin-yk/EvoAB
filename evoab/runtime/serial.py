@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import threading
 from uuid import uuid4
 from typing import Any
 
 from evoab.runtime import ExecutionResult, ToolExecutor, execution_context
+from evoab.runtime.correlation import active_held_resources, resource_lease
 from evoab.records.telemetry import NullTracer
 from evoab.tools.toolkit import Toolkit
 
@@ -31,7 +33,8 @@ class SerialToolExecutor(ToolExecutor):
         # which resources require exclusion and which calls may overlap.
         execution_id = uuid4().hex
         self.emit_execution("queued", execution_id, name, arguments, "serial")
-        with self._lock, execution_context(execution_id):
+        lock_ctx = nullcontext() if "serial" in active_held_resources() else self._lock
+        with lock_ctx, execution_context(execution_id), resource_lease("serial", execution_id):
             self.emit_execution("started", execution_id, name, arguments, "serial")
             output = None
             error = None

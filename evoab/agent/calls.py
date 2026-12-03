@@ -171,6 +171,7 @@ class RecordingHook(AgentHook):
         model: str | None = None,
         reasoning_effort: str | None = None,
         should_stop=None,
+        is_cancelled=None,
     ):
         super().__init__()
         self.root = root
@@ -179,8 +180,11 @@ class RecordingHook(AgentHook):
         self.model = model
         self.reasoning_effort = reasoning_effort
         self._should_stop = should_stop
+        self._is_cancelled = is_cancelled
         self._spec = None
         self.stopped_by_episode = False
+        self.completed_rounds = 0
+        self.completed_tool_calls = 0
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "rounds.jsonl"
         self.live_path = root / "live_state.json"
@@ -312,8 +316,13 @@ class RecordingHook(AgentHook):
             elif phase == "started" and eid in self._queued_exec:
                 self._round_queue_wait_s += max(0.0, float(ts) - self._queued_exec.pop(eid))
 
+    def _check_cancelled(self) -> None:
+        if self._is_cancelled is not None and self._is_cancelled():
+            raise asyncio.CancelledError("cancelled")
+
     async def before_execute_tool(self, context, tool_call, tool, params) -> None:
         del context, tool
+        self._check_cancelled()
         # nanobot invokes this in the task which executes this validated call.
         self._call_id.set(tool_call.id)
         now = time.time()
@@ -370,6 +379,7 @@ class RecordingHook(AgentHook):
             })
 
     async def before_iteration(self, context) -> None:
+        self._check_cancelled()
         self.started = time.time()
         self._iter_clock = time.perf_counter()
         self._model_clock = None
@@ -394,6 +404,7 @@ class RecordingHook(AgentHook):
         self._flush_live_state(force=True)
 
     async def before_model_request(self) -> None:
+        self._check_cancelled()
         now = time.time()
         if self._model_clock is None:
             self._model_clock = time.perf_counter()
@@ -439,6 +450,7 @@ class RecordingHook(AgentHook):
         self._flush_live_state(force=True)
 
     async def before_execute_tools(self, context) -> None:
+        self._check_cancelled()
         self._tools_clock = time.perf_counter()
         now = time.time()
         response = getattr(context, "response", None)
@@ -518,6 +530,8 @@ class RecordingHook(AgentHook):
         }
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        self.completed_rounds += 1
+        self.completed_tool_calls += len(tool_calls)
         if self._should_stop is not None and self._spec is not None and self._should_stop():
             self.stopped_by_episode = True
             self._spec.max_iterations = context.iteration + 1

@@ -153,6 +153,17 @@ class ParallelToolExecutor(ToolExecutor):
             policy = replace(policy, return_mode="background")
         if self._resource_scheduling == "global-serial":
             policy = replace(policy, resource_key="__global__", concurrency="exclusive")
+        from evoab.runtime.correlation import active_held_resources
+
+        # A nested call from inside a tool that already holds this exclusive resource
+        # (e.g. robot.tools.* via ToolClient.call -> submit() inside run_code under global-serial)
+        # must run inline instead of queuing behind its own parent job and deadlocking.
+        nested_on_held = policy.resource_key in active_held_resources()
+        if nested_on_held:
+            policy = replace(policy, return_mode="immediate")
+            return ExecutionResult.completed(
+                self._execute_with_events(name, arguments, policy)
+            )
         # concurrency chooses execution placement; mode chooses whether the caller waits.
         if policy.return_mode == "immediate" and policy.concurrency == "parallel":
             return ExecutionResult.completed(
@@ -232,7 +243,14 @@ class ParallelToolExecutor(ToolExecutor):
             error: Exception | None = None
             try:
                 from evoab.runtime import execution_context
-                with execution_context(execution_id):
+                from evoab.runtime.correlation import resource_lease
+
+                lease = (
+                    resource_lease(policy.resource_key, execution_id)
+                    if policy.concurrency == "exclusive"
+                    else nullcontext()
+                )
+                with execution_context(execution_id), lease:
                     output = self._execute(name, arguments, policy, job_id, context)
                 return output
             except Exception as exc:

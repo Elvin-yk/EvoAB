@@ -366,11 +366,17 @@ class MultiRoleAssembly(unittest.TestCase):
         from evoab.agent.contracts import AgentResult
         from evoab.session import Session
         seen = []
+        obs_calls = []
 
         def run(agent, *, prompt, task, toolkit, executor, **kwargs):
             seen.append((sorted(spec["name"] for spec in executor.get_tool_schemas()), prompt.flatten(),
-                         Path(kwargs["session_dir"]).name, agent.preset))
+                         Path(kwargs["session_dir"]).name, agent.preset, prompt.observation_text))
             return AgentResult(success=True, message="helped", steps_used=4, turns_used=2)
+
+        def fake_observation(ep, cameras=None):
+            del cameras
+            obs_calls.append(ep.state.state_version)
+            return {"snapshot_id": f"snap_v{ep.state.state_version}", "cameras": {}}
 
         data = delegation_recipe().model_dump(mode="json")
         data["roles"]["helper"] = {"capabilities": [{"id": "gripper", "tools": ["move"]}]}
@@ -380,24 +386,202 @@ class MultiRoleAssembly(unittest.TestCase):
         from unittest import mock
         from evoab.agent.loop import NativeAgent
 
-        with assembled(config(recipe=str(path)), self.directory) as (assembly, *_), \
+        with mock.patch("evoab.envs.prepared_episode.Episode.observation", fake_observation), \
+                assembled(config(recipe=str(path)), self.directory) as (assembly, *_), \
                 mock.patch.object(NativeAgent, "run", run), \
                 mock.patch.object(NativeAgent, "validate_config", classmethod(lambda cls, args, explicit: None)):
             args = assembly.integration_session.args
             args.agent_backend, args.model = "native", "preset-a"
             session = Session._from_resolved(args)
             session._assembly = assembly
+            # Advance state before delegation to verify controller receives a FRESH observation, not entry Step 0.
+            ep = assembly.integration_session.episode
+            ep.state = ep.state.model_copy(update={"state_version": 5, "native_steps": 5})
             report = session._run_role("controller", "reach the cup")
             self.assertEqual(seen[0][0], ["move_chunk"])
             self.assertIn("reach the cup", seen[0][1])
             self.assertEqual((seen[0][2], seen[0][3]), ("001_controller", "preset-a"))
+            self.assertIsNotNone(seen[0][4])
+            self.assertIn('"native_steps":5', seen[0][4])
+            self.assertIn(5, obs_calls)
+            self.assertTrue((self.directory / "roles" / "001_controller" / "initial_observation.json").is_file())
             self.assertTrue(report["success"])
             self.assertEqual(report["steps"], 4)
             self.assertTrue((self.directory / "roles" / "001_controller" / "report.json").is_file())
             report = session._run_role("helper", "hold still")
             self.assertEqual(seen[1][0], ["move"])
             self.assertIn("hold still", seen[1][1])
+            self.assertIsNotNone(seen[1][4])
             self.assertEqual(report["message"], "helped")
+
+    def test_planner_rejects_run_code_and_role_code_bridge_enforces_scoping(self):
+        from evoab.apps.workbench.team import team_roles
+
+        with self.assertRaisesRegex(ValueError, "Planner cannot use execution tools"):
+            team_roles("libero", [{"role": "planner", "tools": ["capture_scene", "run_code"], "delegate_to": []}])
+
+        # Multi-role recipe: entry has code + capture_scene + delegate; worker owns gripper (move).
+        # Entry's run_code MUST be able to call capture_scene, and MUST be refused move!
+        data = recipe(
+            main={
+                "capabilities": [
+                    {"id": "scene", "tools": ["capture_scene"]},
+                    "code",
+                    "episode",
+                    {"id": "delegate", "options": {"roles": ["worker"]}},
+                ],
+            },
+            worker={
+                "capabilities": [{"id": "gripper", "tools": ["move"]}],
+            },
+        )
+        data["execution"] = {"return_mode": "immediate", "resource_scheduling": "per-resource"}
+        path = self.directory.parent / "scoped_code.yaml"
+        path.write_text(json.dumps(data))
+        with assembled(config(recipe=str(path)), self.directory) as (assembly, *_):
+            # Calling move from main's run_code must be rejected by main's role-scoped bridge,
+            # AND calling get_robot_status / finish under global-serial must complete without deadlock!
+            written = assembly.entry_executor.call("write_code", {
+                "path": "main.py",
+                "mode": "write",
+                "code": (
+                    "import os, httpx\n"
+                    "print('HAS_MOVE_ATTR', hasattr(robot.tools, 'move'))\n"
+                    "try:\n"
+                    "    robot.call('move', steps=1)\n"
+                    "except ValueError as err:\n"
+                    "    print('CLIENT_BLOCKED', err)\n"
+                    "# Also verify server-side CodePolicyBridge rejects raw MCP calls to another role's tool.\n"
+                    "with httpx.Client(trust_env=False) as hc:\n"
+                    "    resp = hc.post(os.environ['EVOAB_CODE_URL'], json={\n"
+                    "        'jsonrpc': '2.0', 'id': 99, 'method': 'tools/call',\n"
+                    "        'params': {'name': 'move', 'arguments': {'steps': 1}},\n"
+                    "    })\n"
+                    "print('SERVER_BLOCKED', resp.text)\n"
+                ),
+            }).output
+            self.assertTrue(written.success, written.error)
+            ran = assembly.entry_executor.call("run_code", {"path": "main.py", "timeout_s": 15}).output
+            self.assertTrue(ran.success, ran.error or ran.extra)
+            stdout = ran.extra.get("stdout", "")
+            self.assertIn("HAS_MOVE_ATTR False", stdout)
+            self.assertIn("CLIENT_BLOCKED Undeclared robot tool: move", stdout)
+            self.assertIn("SERVER_BLOCKED", stdout)
+            self.assertIn("not available to this role", stdout)
+
+    def test_run_code_global_serial_and_replanning_do_not_deadlock(self):
+        from evoab.runtime.replanning import ReplanningToolExecutor
+        from evoab.runtime.scheduler import ToolExecutionPolicy
+        from evoab.tools.code.provider import CodeTools, tool_policies as code_policies
+        from evoab.tools.toolkit import ToolDef, ToolOutput, Toolkit
+
+        toolkit = Toolkit()
+        code_tools = CodeTools(self.directory / "scratch", self.directory / "images")
+        status_calls = []
+        move_calls = []
+
+        def fake_status():
+            status_calls.append(1)
+            return ToolOutput(extra={"ok": True, "count": len(status_calls)})
+
+        def fake_move():
+            move_calls.append(1)
+            return ToolOutput(extra={"moved": True})
+
+        toolkit.register_tools([
+            *code_tools.get_tools(),
+            ToolDef(
+                "get_robot_status",
+                {"name": "get_robot_status", "description": "status", "input_schema": {"type": "object", "properties": {}}},
+                handler=fake_status,
+            ),
+            ToolDef(
+                "move",
+                {"name": "move", "description": "move", "input_schema": {"type": "object", "properties": {}}},
+                handler=fake_move,
+            ),
+        ])
+        policies = {
+            **code_policies(),
+            "get_robot_status": ToolExecutionPolicy(resource_key="episode", concurrency="exclusive", mutates_world=False),
+            "move": ToolExecutionPolicy(resource_key="episode", return_mode="background", concurrency="exclusive", mutates_world=True),
+        }
+        executor = ReplanningToolExecutor(
+            toolkit,
+            policies,
+            tool_return_mode="background",
+            resource_scheduling="global-serial",
+        )
+        code_tools.bind_executor(executor)
+        try:
+            job = executor.call("run_code", {
+                "code": (
+                    "r = robot.tools.get_robot_status()\n"
+                    "m = robot.tools.move()\n"
+                    "print('GS_STATUS', r.call_ok, 'MOVE', m.call_ok)\n"
+                ),
+                "timeout_s": 10,
+            })
+            if job.output is None and job.job_id:
+                job = executor.job_result(job.job_id, timeout=15)
+            self.assertIsNotNone(job.output)
+            self.assertTrue(job.output.success, job.output.error or job.output.extra)
+            self.assertIn("GS_STATUS True MOVE True", job.output.extra.get("stdout", ""))
+            self.assertEqual(len(status_calls), 1)
+            self.assertEqual(len(move_calls), 1)
+        finally:
+            code_tools.close()
+            executor.close()
+
+    def test_run_code_worker_isolates_credentials_writes_and_network(self):
+        from evoab.tools.code.provider import CodeTools
+
+        secret_dir = self.directory.parent / "fake_agent_home"
+        secret_dir.mkdir(parents=True, exist_ok=True)
+        secret_file = secret_dir / "config.json"
+        secret_file.write_text('{"api_key": "sk-top-secret-test"}', encoding="utf-8")
+        escape_file = self.directory.parent / "escape_write.txt"
+
+        with patch.dict(os.environ, {
+            "OPENAI_API_KEY": "sk-env-secret-test",
+            "EVOAB_AGENT_HOME": str(secret_dir),
+        }):
+            code_tools = CodeTools(self.directory / "scratch", self.directory / "images")
+            try:
+                snippet = f"""
+import os, socket
+results = {{}}
+results["env_key"] = os.environ.get("OPENAI_API_KEY")
+results["env_agent_home"] = os.environ.get("EVOAB_AGENT_HOME")
+try:
+    open({str(secret_file)!r}).read()
+    results["read_secret"] = "LEAKED"
+except PermissionError:
+    results["read_secret"] = "BLOCKED"
+try:
+    open({str(escape_file)!r}, "w").write("nope")
+    results["write_escape"] = "LEAKED"
+except PermissionError:
+    results["write_escape"] = "BLOCKED"
+try:
+    s = socket.create_connection(("1.1.1.1", 80), timeout=1)
+    s.close()
+    results["ext_net"] = "LEAKED"
+except OSError:
+    results["ext_net"] = "BLOCKED"
+print(results)
+"""
+                out = code_tools.run_code(code=snippet, timeout_s=15)
+                self.assertTrue(out.success, out.error or out.extra)
+                stdout = out.extra.get("stdout", "")
+                self.assertIn("'env_key': None", stdout)
+                self.assertIn("'env_agent_home': None", stdout)
+                self.assertIn("'read_secret': 'BLOCKED'", stdout)
+                self.assertIn("'write_escape': 'BLOCKED'", stdout)
+                self.assertIn("'ext_net': 'BLOCKED'", stdout)
+                self.assertFalse(escape_file.exists())
+            finally:
+                code_tools.close()
 
 
 class ToolViewChecks(unittest.TestCase):
@@ -514,7 +698,7 @@ class MoveChunkChecks(unittest.TestCase):
                 rep,
                 ChunkConfig(representation="joint_abs", min_horizon=1, max_horizon=3),
                 {"actions": [[0.01, 0.02, 0.0], [0.02, 0.03, 1.0]], "note": "close then open"},
-                stopped_fn=lambda _: True,
+                stopped_fn=lambda executed, facts=None: True,
             )
         self.assertTrue(out.success, out.error)
         self.assertEqual(len(sent), 2)
@@ -523,6 +707,133 @@ class MoveChunkChecks(unittest.TestCase):
         self.assertEqual(sent[0].arms["arm"].gripper, 0.0)
         self.assertEqual(sent[1].arms["arm"].gripper, 1.0)
         self.assertEqual(out.extra["executed_rows"], 2)
+
+    def test_move_chunk_partial_physical_receipts_and_cancellation(self):
+        import threading
+        from evoab.envs.protocol.contracts import ArmState, CameraDescription, EnvironmentState, EpisodeInfo, Pose
+        from evoab.tools.gripper.chunks import ChunkConfig, REPRESENTATIONS, execute_chunk
+        from evoab.tools.gripper.provider import GripperTools
+
+        desc = self.description()
+        desc.cameras.append(CameraDescription(name="front"))
+        desc.metadata["physical_hardware"] = True
+
+        def make_episode(replies, *, uncertain=False):
+            idx = {"i": 0}
+            env = SimpleNamespace(uncertain=uncertain)
+            def step(_request):
+                reply = replies[min(idx["i"], len(replies) - 1)]
+                idx["i"] += 1
+                return reply
+            env.step = step
+            info = EpisodeInfo(episode_id="phys", task="t", integration="custom", environment=desc)
+            state = EnvironmentState(
+                arms={"arm": ArmState(
+                    control_pose=Pose(position=[0.0, 0.0, 0.0], quaternion=[1.0, 0.0, 0.0, 0.0]),
+                    joints=[0.0, 0.0], gripper=1.0, gripper_command=1.0,
+                )},
+                state_version=0, native_steps=0, ended=False,
+            )
+            ep = SimpleNamespace(
+                env=env, description=info, state=state, latest_snapshot=None,
+                artifact_mirror=None, latest_feedback=None, recent_observations=[],
+                require_active=lambda: None,
+                observation=lambda cameras: {"snapshot_id": "s1", "cameras": {}},
+            )
+            def accept_primitive(_reply):
+                ep.state = ep.state.model_copy(update={
+                    "state_version": ep.state.state_version + 1,
+                    "native_steps": ep.state.native_steps + 1,
+                })
+            ep.accept_primitive = accept_primitive
+            return ep
+
+        rep = REPRESENTATIONS["joint_abs"].bind(desc)
+        cfg = ChunkConfig(representation="joint_abs", min_horizon=1, max_horizon=3)
+
+        # 1) Row 0 partial execution on physical robot with stop_confirmed=True -> executed="some", stopped=True
+        ep_partial = make_episode([
+            SimpleNamespace(execution_status="partial", feedback={"stop_confirmed": True, "requires_operator_recovery": False, "diagnostics": "contact"}),
+        ])
+        gripper_partial = GripperTools(ep_partial, chunk_config=cfg)
+        with patch("evoab.tools.gripper.chunks.snapshot_images", return_value=[]):
+            out = execute_chunk(ep_partial, rep, cfg, {"actions": [[0.01, 0.02, 0.0], [0.02, 0.03, 0.0]]}, stopped_fn=gripper_partial._stopped)
+        self.assertFalse(out.success)
+        self.assertEqual(out.extra["executed_rows"], 0)
+        self.assertEqual(out.action.executed, "some")
+        self.assertIs(out.action.stopped, True)
+        self.assertFalse(out.action.operator_required)
+
+        # 2) Physical robot requires operator recovery -> operator_required=True, stopped=None
+        ep_op = make_episode([
+            SimpleNamespace(execution_status="partial", feedback={"stop_confirmed": True, "requires_operator_recovery": True, "diagnostics": "estop"}),
+        ])
+        gripper_op = GripperTools(ep_op, chunk_config=cfg)
+        with patch("evoab.tools.gripper.chunks.snapshot_images", return_value=[]):
+            out = execute_chunk(ep_op, rep, cfg, {"actions": [[0.01, 0.02, 0.0]]}, stopped_fn=gripper_op._stopped)
+        self.assertIs(out.action.stopped, None)
+        self.assertTrue(out.action.operator_required)
+
+        # 3) Uncertain execution -> executed="unknown", stopped MUST be None even if stop_confirmed=True
+        ep_unc = make_episode([
+            SimpleNamespace(execution_status="partial", feedback={"execution_outcome": "unknown", "stop_confirmed": True}),
+        ], uncertain=True)
+        gripper_unc = GripperTools(ep_unc, chunk_config=cfg)
+        with patch("evoab.tools.gripper.chunks.snapshot_images", return_value=[]):
+            out = execute_chunk(ep_unc, rep, cfg, {"actions": [[0.01, 0.02, 0.0]]}, stopped_fn=gripper_unc._stopped)
+        self.assertEqual(out.action.executed, "unknown")
+        self.assertIs(out.action.stopped, None)
+
+        # 4) Cancel between rows preserves accepted step 0 and does not execute row 1
+        cancel = threading.Event()
+        ep_cancel = make_episode([SimpleNamespace(execution_status="completed", feedback={"stop_confirmed": True})])
+        orig_accept = ep_cancel.accept_primitive
+        def accept_and_cancel(reply):
+            orig_accept(reply)
+            cancel.set()
+        ep_cancel.accept_primitive = accept_and_cancel
+        gripper_cancel = GripperTools(ep_cancel, chunk_config=cfg)
+        with patch("evoab.tools.gripper.chunks.snapshot_images", return_value=[]):
+            out = execute_chunk(
+                ep_cancel, rep, cfg,
+                {"actions": [[0.01, 0.02, 0.0], [0.02, 0.03, 0.0]]},
+                stopped_fn=gripper_cancel._stopped,
+                cancel_event=cancel,
+            )
+        self.assertFalse(out.success)
+        self.assertEqual(out.extra["executed_rows"], 1)
+        self.assertEqual(out.extra["feedback"]["stop_reason"], "cancelled")
+        self.assertEqual(out.action.executed, "some")
+        self.assertFalse(out.action.complete)
+
+    def test_native_agent_cancel_propagates_to_running_loop(self):
+        import asyncio
+        import threading
+        from evoab.agent.loop import NativeAgent
+        from evoab.agent.calls import RecordingHook
+
+        agent = NativeAgent(model="demo")
+        agent.cancel("interrupted")
+        res = agent.run(
+            prompt=SimpleNamespace(system="s", user="u", images=()),
+            task="t",
+            toolkit=None,
+            executor=SimpleNamespace(get_tool_schemas=lambda: []),
+            session_dir=Path(tempfile.mkdtemp()),
+        )
+        self.assertFalse(res.success)
+        self.assertEqual(res.stop_reason, "cancelled")
+        self.assertEqual(res.turns_used, 0)
+
+        # RecordingHook also aborts before_iteration / before_model_request / before_execute_tools when cancelled.
+        cancelled = threading.Event()
+        cancelled.set()
+        with tempfile.TemporaryDirectory() as td:
+            hook = RecordingHook(Path(td) / "agent", is_cancelled=cancelled.is_set)
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(hook.before_model_request())
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(hook.before_execute_tools(SimpleNamespace(response=None, tool_calls=[])))
 
 
 class Experience(unittest.TestCase):

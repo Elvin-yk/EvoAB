@@ -8,7 +8,9 @@ delegation, episode completion) is exposed as a tool in this unified loop.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import threading
 import time
 from collections.abc import Callable
 from functools import partial
@@ -79,10 +81,25 @@ class NativeAgent:
         self.reasoning_effort = reasoning_effort
         self.role = role
         self.accounting_dir = accounting_dir
+        self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._cancel_reason: str | None = None
         self._cancelled = False
+        self._active_loop: asyncio.AbstractEventLoop | None = None
+        self._active_task: asyncio.Task[Any] | None = None
 
     def cancel(self, reason: str) -> None:
-        self._cancelled = True
+        with self._lock:
+            self._cancelled = True
+            self._cancel_reason = reason
+            self._cancel_event.set()
+            loop = self._active_loop
+            task = self._active_task
+        if loop is not None and task is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
 
     def close(self) -> None:
         return None
@@ -114,6 +131,18 @@ class NativeAgent:
         call_dir = self.accounting_dir or session_dir
         role_run = Path(session_dir).name if self.accounting_dir is not None else None
         started = time.time()
+        if self._cancel_event.is_set():
+            return AgentResult(
+                success=False,
+                message="",
+                error=None,
+                stop_reason="cancelled",
+                turns_used=0,
+                tool_calls=0,
+                steps_used=0,
+                elapsed_s=0.0,
+                trace_format="native",
+            )
         client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort)
         registry = ToolRegistry()
         inbox = ImageInbox()
@@ -125,6 +154,7 @@ class NativeAgent:
             model=client.model,
             reasoning_effort=client.reasoning_effort,
             should_stop=should_stop,
+            is_cancelled=self._cancel_event.is_set,
         )
         for tool in robot_tools(executor, inbox, hook=hook):
             registry.register(tool)
@@ -211,13 +241,43 @@ class NativeAgent:
         observer = hook.observe_event
         if event_bus is not None:
             event_bus.subscribe(observer)
+        outcome = None
+        cancelled = False
+
+        async def _run_tracked():
+            task = asyncio.current_task()
+            with self._lock:
+                self._active_loop = asyncio.get_running_loop()
+                self._active_task = task
+                already_cancelled = self._cancel_event.is_set()
+            if already_cancelled:
+                raise asyncio.CancelledError(self._cancel_reason or "cancelled")
+            return await go()
+
         try:
-            outcome = client._loop.run_until_complete(go())
+            outcome = client._loop.run_until_complete(_run_tracked())
+        except asyncio.CancelledError:
+            cancelled = True
         finally:
+            with self._lock:
+                self._active_task = None
+                self._active_loop = None
             hook.clear_live_state()
             if event_bus is not None:
                 event_bus.unsubscribe(observer)
             client.close()
+        if cancelled or self._cancel_event.is_set():
+            return AgentResult(
+                success=False,
+                message="",
+                error=None,
+                stop_reason="cancelled",
+                turns_used=hook.completed_rounds,
+                tool_calls=hook.completed_tool_calls,
+                steps_used=hook.completed_rounds + hook.completed_tool_calls,
+                elapsed_s=time.time() - started,
+                trace_format="native",
+            )
         round_usages = getattr(outcome, "round_usages", None) or ()
         usage = sum_usages(round_usages, requests_per_item=1)
         stop_reason = (

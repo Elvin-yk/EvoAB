@@ -415,9 +415,17 @@ def execute_chunk(
     arguments: dict[str, Any],
     *,
     stopped_fn,
+    cancel_event=None,
 ) -> ToolOutput:
     """Validate, step-limit and run one action chunk row by row through the environment."""
     episode.require_active()
+    if cancel_event is not None and cancel_event.is_set():
+        return ToolOutput(
+            success=False,
+            error="chunk cancelled before execution",
+            extra={"no_execution": True, "cancelled": True},
+            action=ActionOutcome(complete=False, executed="none"),
+        )
     measured = _measured_targets(episode, representation)
     try:
         targets = representation.decode_chunk(arguments, measured, config.horizon, config.limits)
@@ -433,11 +441,17 @@ def execute_chunk(
     arm_names = tuple(arm.name for arm in episode.description.environment.arms)
     clamped_rows = [any(t.clamped for t in row.values()) for row in targets]
     executed_rows = 0
+    partial_motion = False
+    cancelled = False
     failure: str | None = None
     last_reply = None
 
     for row_targets in targets:
         if episode.state.ended:
+            break
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            failure = "cancelled"
             break
         if joint_space:
             command = JointCommand(
@@ -466,6 +480,8 @@ def execute_chunk(
             break
         episode.accept_primitive(reply)
         last_reply = reply
+        if reply.execution_status == "partial":
+            partial_motion = True
         if reply.execution_status != "completed":
             failure = f"Control step {reply.execution_status}: {reply.feedback.get('diagnostics')}"
             break
@@ -494,7 +510,13 @@ def execute_chunk(
         "steps_executed": executed_rows,
         "safety_clamped": any(clamped_rows),
         "stop_reason": (
-            "execution_error" if failure else ("native_end" if episode.state.ended else "chunk_completed")
+            "cancelled"
+            if cancelled
+            else (
+                "execution_error"
+                if failure
+                else ("native_end" if episode.state.ended else "chunk_completed")
+            )
         ),
         "arms": {
             name: {
@@ -514,8 +536,16 @@ def execute_chunk(
         })
         episode.recent_observations = episode.recent_observations[-6:]
 
-    uncertain = episode.env.uncertain
-    executed_flag = "unknown" if uncertain else ("some" if executed_rows else "none")
+    facts: dict[str, Any] = {}
+    if last_reply is not None and isinstance(last_reply.feedback, dict):
+        for key in ("execution_outcome", "stop_confirmed", "requires_operator_recovery"):
+            if key in last_reply.feedback:
+                facts[key] = last_reply.feedback[key]
+
+    uncertain = episode.env.uncertain or facts.get("execution_outcome") == "unknown"
+    moved = bool(executed_rows or partial_motion or facts.get("execution_outcome") == "partial")
+    executed_flag = "unknown" if uncertain else ("some" if moved else "none")
+    operator_required = bool(facts.get("requires_operator_recovery"))
     extra: dict[str, Any] = {
         "representation": representation.name,
         "requested_rows": len(targets),
@@ -527,18 +557,21 @@ def execute_chunk(
         **image_metadata,
         "image_cameras": [image.name for image in images],
     }
+    if cancelled:
+        extra["cancelled"] = True
     if arguments.get("note"):
         extra["note"] = arguments["note"]
     if image_error:
         extra["artifact_error"] = image_error
     return ToolOutput(
-        success=failure is None and not uncertain,
+        success=failure is None and not uncertain and not operator_required,
         error=failure,
         extra=extra,
         images=images,
         action=ActionOutcome(
-            complete=failure is None and not uncertain and executed_rows == len(targets),
+            complete=failure is None and not uncertain and not operator_required and executed_rows == len(targets),
             executed=executed_flag,
-            stopped=stopped_fn(executed_flag),
+            stopped=None if uncertain else stopped_fn(executed_flag, facts),
+            operator_required=operator_required,
         ),
     )

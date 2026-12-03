@@ -9,20 +9,22 @@ restarting from zero on every turn.
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
 import queue
 import subprocess
-import sys
 import threading
 import time
 from typing import Any
 
 from evoab.agent.context.prompt import PromptContribution
 from evoab.envs.composition import ModuleSelection, ToolModule
+from evoab.runtime.correlation import active_held_resources, current_call, current_role, current_role_run
 from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.tools.code.bridge import CodePolicyBridge
+from evoab.tools.code.sandbox import prepare_worker_launch
 from evoab.tools.toolkit import ImageAttachment, ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
 
 WRITE_CODE = "write_code"
@@ -120,11 +122,22 @@ def tool_specs(names=NAMES) -> list[ToolSpec]:
 
 
 class _PersistentWorker:
-    """Supervise one long-lived Python subprocess for an episode's continuous ``run_code`` calls."""
+    """Supervise one sandboxed, long-lived Python subprocess for continuous ``run_code`` calls."""
 
-    def __init__(self, cwd: Path, env: dict[str, str]):
+    def __init__(
+        self,
+        cwd: Path,
+        image_dir: Path,
+        *,
+        repo_root: Path,
+        bridge_url: str | None,
+        extra_env: dict[str, str] | None = None,
+    ):
         self._cwd = cwd
-        self._env = env
+        self._image_dir = image_dir
+        self._repo_root = repo_root
+        self._bridge_url = bridge_url
+        self._extra_env = dict(extra_env or {})
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._responses: queue.Queue[str | None] = queue.Queue()
@@ -133,10 +146,17 @@ class _PersistentWorker:
     def _spawn(self) -> None:
         self._cwd.mkdir(parents=True, exist_ok=True)
         self._responses = queue.Queue()
+        launch = prepare_worker_launch(
+            self._cwd,
+            self._image_dir,
+            repo_root=self._repo_root,
+            bridge_url=self._bridge_url,
+            extra_env=self._extra_env,
+        )
         proc = subprocess.Popen(
-            [sys.executable, "-u", "-m", "evoab.tools.code.worker"],
+            launch.argv,
             cwd=str(self._cwd),
-            env={**os.environ, **self._env},
+            env=launch.env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -228,6 +248,15 @@ class _PersistentWorker:
             except OSError:
                 pass
 
+    def terminate_active(self) -> None:
+        """Abort an in-flight worker immediately (used by Session.cancel)."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
     def close(self) -> None:
         with self._lock:
             proc = self._proc
@@ -265,26 +294,53 @@ class CodeTools(ToolProvider):
         self._extra_env = dict(extra_env or {})
         self._bridge: CodePolicyBridge | None = None
         self._bridge_url: str | None = None
-        self._worker: _PersistentWorker | None = None
-        self._robot_schemas: list[dict[str, Any]] = []
+        self._default_role: str = "main"
+        self._workers: dict[str, _PersistentWorker] = {}
+        self._role_schemas: dict[str, list[dict[str, Any]]] = {}
         self._versions: dict[str, int] = {}
         self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
 
-    def bind_executor(self, executor, *, event_bus=None) -> None:
-        """Bind the underlying robot tool executor so Python code reaches ``robot.tools.*``."""
+    def bind_executor(self, executor, *, event_bus=None, default_role: str = "main") -> None:
+        """Bind one robot tool executor for single-role code runs."""
+        self.bind_role_executors({default_role: executor}, default_role=default_role, event_bus=event_bus)
+
+    def bind_role_executors(
+        self,
+        role_executors: Mapping[str, Any],
+        *,
+        default_role: str = "main",
+        event_bus=None,
+    ) -> None:
+        """Bind per-role robot tool executors so each role only invokes its own authorized tools."""
         if self._bridge is not None:
             return
-        self._bridge = CodePolicyBridge(executor, event_bus=event_bus)
+        self._default_role = default_role if default_role in role_executors else next(iter(role_executors))
+        self._bridge = CodePolicyBridge(role_executors, default_role=self._default_role, event_bus=event_bus)
         self._bridge_url = self._bridge.start()
-        self._robot_schemas = list(self._bridge.get_tool_schemas())
-        self._write_api_reference()
+        self._role_schemas = {
+            role: list(self._bridge.get_tool_schemas(role))
+            for role in role_executors
+        }
+        self._write_api_reference(self._default_role)
 
     def set_event_bus(self, event_bus) -> None:
         if self._bridge is not None:
             self._bridge.set_event_bus(event_bus)
 
-    def _write_api_reference(self) -> None:
-        if not self._robot_schemas:
+    def cancel(self, reason: str = "cancelled") -> None:
+        del reason
+        self._cancel_event.set()
+        if self._bridge is not None:
+            self._bridge.revoke()
+        with self._lock:
+            workers = list(self._workers.values())
+        for worker in workers:
+            worker.terminate_active()
+
+    def _write_api_reference(self, role: str) -> None:
+        schemas = self._role_schemas.get(role) or []
+        if not schemas:
             return
         lines = [
             "# Robot API reference (available via pre-connected `robot` inside `run_code`)",
@@ -294,7 +350,7 @@ class CodeTools(ToolProvider):
             "Print receipts with `print(result)`; camera images from robot calls are attached automatically.",
             "",
         ]
-        for spec in self._robot_schemas:
+        for spec in schemas:
             lines.append(f"## {spec['name']}")
             if spec.get("description"):
                 lines.append(spec["description"])
@@ -304,10 +360,11 @@ class CodeTools(ToolProvider):
             lines.append("")
         (self.workspace_dir / "robot_api.md").write_text("\n".join(lines), encoding="utf-8")
 
-    @property
-    def prompt_contributions(self):
+    def prompt_contributions_for(self, role: str | None = None):
+        target_role = role or self._default_role
+        schemas = self._role_schemas.get(target_role, ())
         api_lines = []
-        for spec in self._robot_schemas:
+        for spec in schemas:
             props = list(((spec.get("input_schema") or {}).get("properties") or {}).keys())
             sig = ", ".join(props)
             api_lines.append(f"- `robot.tools.{spec['name']}({sig})`")
@@ -321,6 +378,10 @@ class CodeTools(ToolProvider):
             + api_block
         )
         return (PromptContribution(system=text, source="tools/code"),)
+
+    @property
+    def prompt_contributions(self):
+        return self.prompt_contributions_for(self._default_role)
 
     def get_tools(self):
         return bind_tools(
@@ -445,18 +506,20 @@ class CodeTools(ToolProvider):
                 },
             )
 
-    def _ensure_worker(self) -> _PersistentWorker:
-        if self._worker is None:
-            repo_root = str(Path(__file__).resolve().parents[3])
-            env = {
-                "PYTHONPATH": os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")])),
-                "EVOAB_CODE_IMAGES": str(self.image_dir),
-                **self._extra_env,
-            }
-            if self._bridge_url:
-                env["EVOAB_CODE_URL"] = self._bridge_url
-            self._worker = _PersistentWorker(self.workspace_dir, env)
-        return self._worker
+    def _ensure_worker(self, role: str) -> _PersistentWorker:
+        with self._lock:
+            worker = self._workers.get(role)
+            if worker is None:
+                repo_root = Path(__file__).resolve().parents[3]
+                worker = _PersistentWorker(
+                    self.workspace_dir,
+                    self.image_dir,
+                    repo_root=repo_root,
+                    bridge_url=self._bridge_url,
+                    extra_env=self._extra_env,
+                )
+                self._workers[role] = worker
+            return worker
 
     def run_code(
         self,
@@ -466,6 +529,19 @@ class CodeTools(ToolProvider):
         reset: bool = False,
         timeout_s: float = 300.0,
     ) -> ToolOutput:
+        if self._cancel_event.is_set():
+            return ToolOutput(
+                success=False,
+                error="run_code cancelled before execution",
+                extra={"no_execution": True, "cancelled": True},
+            )
+        caller_role = current_role.get() or self._default_role
+        if self._bridge is not None and caller_role not in self._bridge.authorized_roles():
+            return ToolOutput(
+                success=False,
+                error=f"Role {caller_role!r} is not authorized to execute run_code",
+                extra={"no_execution": True},
+            )
         rel_path: str | None = None
         if path is not None:
             try:
@@ -489,11 +565,25 @@ class CodeTools(ToolProvider):
             rel_path = DEFAULT_FILE
 
         since = time.time()
-        worker = self._ensure_worker()
-        reply = worker.execute(
-            {"path": rel_path, "code": code, "entry": entry, "reset": bool(reset)},
-            timeout_s=float(timeout_s),
+        worker = self._ensure_worker(caller_role)
+        call_info = current_call()
+        held = active_held_resources()
+        scope_ctx = (
+            self._bridge.active_scope(
+                role=caller_role,
+                role_run=current_role_run.get() or None,
+                call_id=call_info.get("call_id"),
+                batch_id=call_info.get("batch_id", ""),
+                held_resources=held,
+            )
+            if self._bridge is not None
+            else _NullContext()
         )
+        with scope_ctx:
+            reply = worker.execute(
+                {"path": rel_path, "code": code, "entry": entry, "reset": bool(reset)},
+                timeout_s=float(timeout_s),
+            )
         images = self._new_images(since)
         ok = bool(reply.get("ok"))
         stdout = _clip(str(reply.get("stdout") or ""))
@@ -537,12 +627,22 @@ class CodeTools(ToolProvider):
     def close(self) -> None:
         if self._bridge is not None:
             self._bridge.revoke()
-        if self._worker is not None:
-            self._worker.close()
-            self._worker = None
+        with self._lock:
+            workers = list(self._workers.values())
+            self._workers.clear()
+        for worker in workers:
+            worker.close()
         if self._bridge is not None:
             self._bridge.close()
             self._bridge = None
+
+
+class _NullContext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *_args):
+        return False
 
 
 def configure_code(session, selection: ModuleSelection) -> CodeTools:
