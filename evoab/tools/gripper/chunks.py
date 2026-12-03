@@ -441,12 +441,13 @@ def execute_chunk(
     arm_names = tuple(arm.name for arm in episode.description.environment.arms)
     clamped_rows = [any(t.clamped for t in row.values()) for row in targets]
     executed_rows = 0
+    executed_trace: list[dict[str, Any]] = []
     partial_motion = False
     cancelled = False
     failure: str | None = None
     last_reply = None
 
-    for row_targets in targets:
+    for row_idx, row_targets in enumerate(targets):
         if episode.state.ended:
             break
         if cancel_event is not None and cancel_event.is_set():
@@ -480,6 +481,38 @@ def execute_chunk(
             break
         episode.accept_primitive(reply)
         last_reply = reply
+        if reply.execution_status in ("completed", "partial"):
+            row_arms: dict[str, Any] = {}
+            for name, target in row_targets.items():
+                arm_state = episode.state.arms[name]
+                actual_pos = list(arm_state.control_pose.position)
+                actual_joints = list(arm_state.joints)
+                entry: dict[str, Any] = {
+                    "actual_position": round_physical(actual_pos),
+                    "actual_joints": round_physical(actual_joints),
+                    "target_gripper": round_physical(float(target.opening)),
+                    "actual_gripper": round_physical(arm_state.gripper),
+                }
+                if joint_space:
+                    tgt_joints = list(target.joints)
+                    entry["target_joints"] = round_physical(tgt_joints)
+                    if len(tgt_joints) == len(actual_joints) and tgt_joints:
+                        entry["joint_error_rad"] = round_physical(
+                            float(max(abs(a - b) for a, b in zip(tgt_joints, actual_joints)))
+                        )
+                else:
+                    tgt_pos = list(target.position)
+                    entry["target_position"] = round_physical(tgt_pos)
+                    entry["position_error_m"] = round_physical(
+                        float(np.linalg.norm(np.asarray(tgt_pos, dtype=float) - np.asarray(actual_pos, dtype=float)))
+                    )
+                row_arms[name] = entry
+            executed_trace.append({
+                "row": row_idx,
+                "step": episode.state.native_steps,
+                "clamped": clamped_rows[row_idx],
+                "arms": row_arms,
+            })
         if reply.execution_status == "partial":
             partial_motion = True
         if reply.execution_status != "completed":
@@ -503,6 +536,7 @@ def execute_chunk(
     except Exception as error:  # noqa: BLE001 - image fetch failure never undoes acknowledged motion.
         image_error = f"{type(error).__name__}: {error}"
 
+    final_row_arms = executed_trace[-1]["arms"] if executed_trace else {}
     feedback = {
         "representation": representation.name,
         "requested_rows": len(targets),
@@ -521,10 +555,17 @@ def execute_chunk(
         "arms": {
             name: {
                 "actual_position": round_physical(episode.state.arms[name].control_pose.position),
+                "actual_joints": round_physical(list(episode.state.arms[name].joints)),
                 "gripper": round_physical(episode.state.arms[name].gripper),
+                **{
+                    k: v
+                    for k, v in (final_row_arms.get(name) or {}).items()
+                    if k in ("target_position", "position_error_m", "target_joints", "joint_error_rad", "target_gripper")
+                },
             }
             for name in arm_names
         },
+        "rows": executed_trace,
     }
     if last_reply is not None:
         episode.latest_feedback = feedback

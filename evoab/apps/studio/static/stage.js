@@ -16,6 +16,8 @@
     startPollTimer: null,
     tickTimer: null,
     arm: null,
+    motionOpen: true,
+    motionTab: "eef",
     detailsOpen: false,
     filterKey: false,
     inspectorOpen: true,
@@ -555,10 +557,498 @@
       stageCard.append(el("div", { class: "stage-empty", text: emptyMsg }));
     }
 
+    // 2.5. Robot Motion Trajectory & Joint Angles Chart (Target vs Actual)
+    const motionCard = buildMotionCard(run, tr);
+
     // 3. Clean Outcome / Live Status Card
     const outcomeCard = buildOutcomeCard(run, tr);
 
-    put(body, el("div", { class: "run-stage" }, banner, stageCard, outcomeCard));
+    put(body, el("div", { class: "run-stage" }, banner, stageCard, motionCard, outcomeCard));
+  }
+
+  const MOTION_COLORS = ["#2563eb", "#d97706", "#16a34a", "#7c3aed", "#0891b2", "#db2777", "#4f46e5", "#0d9488"];
+
+  function shortJointLabel(raw, idx) {
+    if (!raw) return `J${idx + 1}`;
+    const m = String(raw).match(/joint[_-]?(\d+)$/i);
+    if (m) return `J${m[1]}`;
+    return raw.length <= 10 ? raw : `J${idx + 1}`;
+  }
+
+  function fmtVec3(arr) {
+    if (!Array.isArray(arr) || arr.length < 3) return "—";
+    return `(${arr.slice(0, 3).map((v) => Number(v).toFixed(3)).join(", ")})`;
+  }
+
+  function fmtJointsShort(arr) {
+    if (!Array.isArray(arr) || !arr.length) return "—";
+    return `[${arr.map((v) => Number(v).toFixed(2)).join(", ")}]`;
+  }
+
+  function buildMotionCard(run, tr) {
+    const motion = tr?.motion;
+    if (!motion) return null;
+    const armNames = motion.arms || [];
+    const arm = (Stage.arm && armNames.includes(Stage.arm)) ? Stage.arm : (armNames[0] || "arm");
+    const samples = (motion.samples || []).filter((s) => s.arms && s.arms[arm]);
+    const targets = (motion.targets || []).filter((t) => t.arm === arm);
+
+    const eefSamples = samples.filter((s) => Array.isArray(s.arms[arm]?.position) && s.arms[arm].position.length >= 3);
+    const jointSamples = samples.filter((s) => Array.isArray(s.arms[arm]?.joints) && s.arms[arm].joints.length > 0);
+    const eefTargets = targets.filter((t) => Array.isArray(t.target_position) && t.target_position.length >= 3);
+    const jointTargets = targets.filter((t) => Array.isArray(t.target_joints) && t.target_joints.length > 0);
+    const hasEef = eefSamples.length >= 1 || eefTargets.length >= 1;
+    const hasJoints = jointSamples.length >= 1 || jointTargets.length >= 1;
+    if (!hasEef && !hasJoints && !targets.length) return null;
+
+    // Auto-select an available tab when current tab has no data.
+    let tab = Stage.motionTab || "eef";
+    if (tab === "eef" && !hasEef) tab = hasJoints ? "joints" : "table";
+    if (tab === "joints" && !hasJoints) tab = hasEef ? "eef" : "table";
+    if (tab === "table" && !targets.length) tab = hasEef ? "eef" : "joints";
+
+    const curFrame = (tr.frames || [])[Math.max(0, Math.min(Stage.frameIdx, (tr.frames || []).length - 1))];
+    const curStep = curFrame?.steps ?? null;
+
+    const posErrors = targets.map((t) => t.position_error_m).filter((v) => typeof v === "number" && Number.isFinite(v));
+    const maxErrMm = posErrors.length ? Math.max(...posErrors) * 1000 : null;
+    const avgErrMm = posErrors.length ? (posErrors.reduce((a, b) => a + b, 0) / posErrors.length) * 1000 : null;
+
+    const card = el("div", { class: `stage-card motion-card${Stage.motionOpen ? "" : " collapsed"}` });
+
+    const tabBtns = el("div", { class: "motion-tabs", role: "tablist" },
+      hasEef ? el("button", {
+        class: `motion-tab${tab === "eef" ? " active" : ""}`,
+        type: "button",
+        onclick: () => { Stage.motionTab = "eef"; Stage.motionOpen = true; renderCenterStage(); },
+        text: "末端位姿 (XYZ + 夹爪)",
+      }) : null,
+      hasJoints ? el("button", {
+        class: `motion-tab${tab === "joints" ? " active" : ""}`,
+        type: "button",
+        onclick: () => { Stage.motionTab = "joints"; Stage.motionOpen = true; renderCenterStage(); },
+        text: `关节角 (${(jointSamples[0]?.arms[arm]?.joints || jointTargets[0]?.target_joints || []).length} DoF)`,
+      }) : null,
+      targets.length ? el("button", {
+        class: `motion-tab${tab === "table" ? " active" : ""}`,
+        type: "button",
+        onclick: () => { Stage.motionTab = "table"; Stage.motionOpen = true; renderCenterStage(); },
+        text: `目标 vs 实测 (${targets.length})`,
+      }) : null,
+    );
+
+    const head = el("div", { class: "stage-head motion-head" },
+      el("button", {
+        class: "motion-title-btn",
+        type: "button",
+        onclick: () => { Stage.motionOpen = !Stage.motionOpen; renderCenterStage(); },
+      },
+        el("span", { class: `chev${Stage.motionOpen ? " open" : ""}` }, ico("chevron")),
+        el("span", { text: "机械臂运动轨迹 · 目标 vs 实测" }),
+        armNames.length > 1 ? el("span", { class: "stage-step-pill", text: arm === "left" ? "左臂" : arm === "right" ? "右臂" : arm }) : null,
+      ),
+      el("div", { class: "stage-head-right" },
+        avgErrMm != null ? el("span", {
+          class: `motion-kpi${maxErrMm > 15 ? " warn" : ""}`,
+          title: `平均位置误差 ${avgErrMm.toFixed(1)} mm · 最大 ${maxErrMm.toFixed(1)} mm`,
+          text: `均误差 ${avgErrMm.toFixed(1)} mm · 最大 ${maxErrMm.toFixed(1)} mm`,
+        }) : null,
+        tabBtns,
+      ),
+    );
+    card.append(head);
+
+    if (!Stage.motionOpen) return card;
+
+    const body = el("div", { class: "motion-body" });
+    if (tab === "table") {
+      body.append(renderMotionTable(targets, curStep));
+    } else {
+      const readout = el("div", { class: "motion-readout" },
+        el("span", { class: "motion-legend" },
+          el("span", { class: "ml-item" }, el("i", { class: "ml-line" }), el("span", { text: "实测轨迹" })),
+          el("span", { class: "ml-item" }, el("i", { class: "ml-dot" }), el("span", { text: "期望目标" })),
+          el("span", { class: "ml-item" }, el("i", { class: "ml-dot warn" }), el("span", { text: "误差偏大 / 限幅" })),
+          el("span", { class: "ml-item" }, el("i", { class: "ml-cursor" }), el("span", { text: "当前画面" })),
+        ),
+        el("span", { class: "motion-hover-info", text: "点击曲线可跳转到对应控制步画面" }),
+      );
+      body.append(readout);
+      const hoverInfo = readout.querySelector(".motion-hover-info");
+      if (tab === "eef") {
+        body.append(renderEefChartSvg(eefSamples, targets, curStep, arm, hoverInfo));
+      } else {
+        const jointNames = (motion.joint_names || {})[arm] || [];
+        body.append(renderJointChartSvg(jointSamples, targets, jointNames, curStep, arm, hoverInfo));
+      }
+    }
+    card.append(body);
+    return card;
+  }
+
+  function renderEefChartSvg(samples, targets, curStep, arm, hoverInfo) {
+    const allSteps = [
+      ...samples.map((s) => s.step),
+      ...targets.map((t) => t.step),
+      ...(curStep != null ? [curStep] : []),
+    ].filter((v) => typeof v === "number" && Number.isFinite(v));
+    const maxStep = Math.max(1, ...allSteps);
+    const W = 720, padL = 82, padR = 14, padT = 8, padB = 20;
+    const laneH = 56, gripH = 42;
+    const lanes = [
+      { label: "X (m)", idx: 0, color: MOTION_COLORS[0] },
+      { label: "Y (m)", idx: 1, color: MOTION_COLORS[1] },
+      { label: "Z (m)", idx: 2, color: MOTION_COLORS[2] },
+    ];
+    const H = padT + lanes.length * laneH + gripH + padB;
+    const X = (step) => padL + ((W - padL - padR) * Math.max(0, Math.min(maxStep, step))) / maxStep;
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.setAttribute("class", "motion-svg");
+    const add = (tag, attrs, text) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+      if (text != null) node.textContent = text;
+      svg.appendChild(node);
+      return node;
+    };
+
+    // Subtle call markers for each target step.
+    const seenMarks = new Set();
+    for (const t of targets) {
+      if (t.start_step != null && t.start_step < t.step) {
+        const x1 = X(t.start_step), x2 = X(t.step);
+        add("rect", { x: x1.toFixed(1), y: padT, width: Math.max(1, x2 - x1).toFixed(1), height: H - padT - padB, class: "mc-span" });
+      }
+      if (!seenMarks.has(t.step)) {
+        seenMarks.add(t.step);
+        const x = X(t.step).toFixed(1);
+        add("line", { x1: x, x2: x, y1: padT, y2: H - padB, class: "mc-callmark" });
+      }
+    }
+
+    // X / Y / Z lanes.
+    lanes.forEach((lane, li) => {
+      const top = padT + li * laneH;
+      const vals = [
+        ...samples.map((s) => s.arms[arm].position[lane.idx]),
+        ...targets.filter((t) => Array.isArray(t.target_position)).map((t) => t.target_position[lane.idx]),
+        ...targets.filter((t) => Array.isArray(t.actual_position)).map((t) => t.actual_position[lane.idx]),
+      ].filter((v) => typeof v === "number" && Number.isFinite(v));
+      let lo = vals.length ? Math.min(...vals) : -0.1;
+      let hi = vals.length ? Math.max(...vals) : 0.1;
+      if (hi - lo < 0.02) { const mid = (lo + hi) / 2; lo = mid - 0.015; hi = mid + 0.015; }
+      else { const pad = (hi - lo) * 0.12; lo -= pad; hi += pad; }
+      const Y = (v) => top + laneH - 7 - ((laneH - 14) * (v - lo)) / (hi - lo);
+
+      add("line", { x1: padL, x2: W - padR, y1: top + laneH, y2: top + laneH, class: "mc-grid" });
+      add("text", { x: 6, y: top + 14, class: "mc-lbl", fill: lane.color }, lane.label);
+      add("text", { x: padL - 5, y: top + 14, class: "mc-tick", "text-anchor": "end" }, hi.toFixed(2));
+      add("text", { x: padL - 5, y: top + laneH - 5, class: "mc-tick", "text-anchor": "end" }, lo.toFixed(2));
+
+      const laneSamples = samples.filter((s) => typeof s.arms[arm].position[lane.idx] === "number" && Number.isFinite(s.arms[arm].position[lane.idx]));
+      if (laneSamples.length >= 2) {
+        add("polyline", {
+          points: laneSamples.map((s) => `${X(s.step).toFixed(1)},${Y(s.arms[arm].position[lane.idx]).toFixed(1)}`).join(" "),
+          class: "mc-meas",
+          stroke: lane.color,
+        });
+      }
+      if (laneSamples.length <= 40) {
+        for (const s of laneSamples) {
+          add("circle", {
+            cx: X(s.step).toFixed(1),
+            cy: Y(s.arms[arm].position[lane.idx]).toFixed(1),
+            r: 2.1,
+            fill: lane.color,
+            class: "mc-meas-pt",
+          });
+        }
+      }
+      for (const t of targets) {
+        if (!Array.isArray(t.target_position)) continue;
+        const tx = X(t.step);
+        const ty = Y(t.target_position[lane.idx]);
+        const isWarn = t.clamped || (t.position_error_m != null && t.position_error_m > 0.015) || t.pose_reached === false;
+        const actArr = Array.isArray(t.actual_position) ? t.actual_position : null;
+        if (actArr) {
+          const ay = Y(actArr[lane.idx]);
+          if (Math.abs(ty - ay) > 1.5) {
+            add("line", {
+              x1: tx.toFixed(1), x2: tx.toFixed(1),
+              y1: ay.toFixed(1), y2: ty.toFixed(1),
+              class: `mc-err-link${isWarn ? " warn" : ""}`,
+              stroke: isWarn ? "#dc2626" : lane.color,
+            });
+          }
+        }
+        add("circle", {
+          cx: tx.toFixed(1), cy: ty.toFixed(1), r: isWarn ? 3.8 : 3.3,
+          class: `mc-tgt${isWarn ? " warn" : ""}`,
+          stroke: isWarn ? "#dc2626" : lane.color,
+        });
+      }
+    });
+
+    // Gripper lane (0 = closed, 1 = open).
+    const gTop = padT + lanes.length * laneH;
+    const gColor = MOTION_COLORS[3];
+    const gY = (v) => gTop + gripH - 6 - (gripH - 14) * Math.max(0, Math.min(1, v));
+    add("line", { x1: padL, x2: W - padR, y1: gTop + gripH, y2: gTop + gripH, class: "mc-grid" });
+    add("text", { x: 6, y: gTop + 14, class: "mc-lbl", fill: gColor }, "夹爪");
+    add("text", { x: padL - 5, y: gTop + 14, class: "mc-tick", "text-anchor": "end" }, "1 开");
+    add("text", { x: padL - 5, y: gTop + gripH - 5, class: "mc-tick", "text-anchor": "end" }, "0 闭");
+    const gSamples = samples.filter((s) => s.arms[arm]?.gripper != null);
+    if (gSamples.length >= 2) {
+      add("polyline", {
+        points: gSamples.map((s) => `${X(s.step).toFixed(1)},${gY(s.arms[arm].gripper).toFixed(1)}`).join(" "),
+        class: "mc-meas",
+        stroke: gColor,
+      });
+    }
+    for (const t of targets) {
+      if (t.target_gripper == null) continue;
+      add("circle", {
+        cx: X(t.step).toFixed(1),
+        cy: gY(t.target_gripper).toFixed(1),
+        r: 3.1,
+        class: "mc-tgt",
+        stroke: gColor,
+      });
+    }
+
+    // X-axis step ticks + active playhead cursor + hover crosshair.
+    add("text", { x: padL, y: H - 5, class: "mc-tick" }, "Step 0");
+    if (maxStep >= 4) {
+      add("text", { x: X(Math.round(maxStep / 2)).toFixed(1), y: H - 5, class: "mc-tick", "text-anchor": "middle" }, `Step ${Math.round(maxStep / 2)}`);
+    }
+    add("text", { x: W - padR, y: H - 5, class: "mc-tick", "text-anchor": "end" }, `Step ${maxStep}`);
+
+    if (curStep != null) {
+      const cx = X(curStep).toFixed(1);
+      add("line", { x1: cx, x2: cx, y1: padT, y2: H - padB, class: "mc-cursor" });
+    }
+    const hoverLine = add("line", { x1: 0, x2: 0, y1: padT, y2: H - padB, class: "mc-hover-line", visibility: "hidden" });
+
+    attachMotionSvgEvents(svg, {
+      W, padL, padR, maxStep, hoverLine, hoverInfo,
+      describeStep: (step) => {
+        const s = nearestByStep(samples, step);
+        const t = nearestByStep(targets.filter((x) => Array.isArray(x.target_position)), step, 8);
+        const parts = [`Step ${s ? s.step : step}`];
+        if (s?.arms[arm]?.position) parts.push(`实测 ${fmtVec3(s.arms[arm].position)} m`);
+        if (t?.target_position) {
+          parts.push(`目标 ${fmtVec3(t.target_position)} m`);
+          if (t.position_error_m != null) parts.push(`误差 ${(t.position_error_m * 1000).toFixed(1)} mm`);
+        }
+        if (s?.arms[arm]?.gripper != null) parts.push(`夹爪 ${Number(s.arms[arm].gripper).toFixed(2)}`);
+        return parts.join(" · ");
+      },
+    });
+    return svg;
+  }
+
+  function renderJointChartSvg(samples, targets, jointNames, curStep, arm, hoverInfo) {
+    const nJoints = Math.max(
+      samples[0]?.arms[arm]?.joints?.length || 0,
+      targets.find((t) => Array.isArray(t.target_joints))?.target_joints?.length || 0,
+    );
+    if (!nJoints) return el("div", { class: "s-muted", style: "padding:12px;", text: "暂无关节角记录。" });
+
+    const allSteps = [
+      ...samples.map((s) => s.step),
+      ...targets.map((t) => t.step),
+      ...(curStep != null ? [curStep] : []),
+    ].filter((v) => typeof v === "number" && Number.isFinite(v));
+    const maxStep = Math.max(1, ...allSteps);
+    const W = 720, padL = 62, padR = 14, padT = 8, padB = 20;
+    const laneH = 44;
+    const H = padT + nJoints * laneH + padB;
+    const X = (step) => padL + ((W - padL - padR) * Math.max(0, Math.min(maxStep, step))) / maxStep;
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.setAttribute("class", "motion-svg");
+    const add = (tag, attrs, text) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+      if (text != null) node.textContent = text;
+      svg.appendChild(node);
+      return node;
+    };
+
+    const seenMarks = new Set();
+    for (const t of targets) {
+      if (!seenMarks.has(t.step)) {
+        seenMarks.add(t.step);
+        const x = X(t.step).toFixed(1);
+        add("line", { x1: x, x2: x, y1: padT, y2: H - padB, class: "mc-callmark" });
+      }
+    }
+
+    for (let ji = 0; ji < nJoints; ji++) {
+      const top = padT + ji * laneH;
+      const color = MOTION_COLORS[ji % MOTION_COLORS.length];
+      const lbl = shortJointLabel(jointNames[ji], ji);
+      const vals = [
+        ...samples.map((s) => s.arms[arm].joints[ji]),
+        ...targets.filter((t) => Array.isArray(t.target_joints) && t.target_joints.length > ji).map((t) => t.target_joints[ji]),
+        ...targets.filter((t) => Array.isArray(t.actual_joints) && t.actual_joints.length > ji).map((t) => t.actual_joints[ji]),
+      ].filter((v) => typeof v === "number" && Number.isFinite(v));
+      let lo = vals.length ? Math.min(...vals) : -1;
+      let hi = vals.length ? Math.max(...vals) : 1;
+      if (hi - lo < 0.08) { const mid = (lo + hi) / 2; lo = mid - 0.06; hi = mid + 0.06; }
+      else { const pad = (hi - lo) * 0.14; lo -= pad; hi += pad; }
+      const Y = (v) => top + laneH - 6 - ((laneH - 12) * (v - lo)) / (hi - lo);
+
+      add("line", { x1: padL, x2: W - padR, y1: top + laneH, y2: top + laneH, class: "mc-grid" });
+      add("text", { x: 6, y: top + 14, class: "mc-lbl", fill: color }, lbl);
+      add("text", { x: padL - 5, y: top + 13, class: "mc-tick", "text-anchor": "end" }, `${hi.toFixed(2)}`);
+      add("text", { x: padL - 5, y: top + laneH - 4, class: "mc-tick", "text-anchor": "end" }, `${lo.toFixed(2)}`);
+
+      const jSamples = samples.filter((s) => typeof s.arms[arm]?.joints?.[ji] === "number" && Number.isFinite(s.arms[arm].joints[ji]));
+      if (jSamples.length >= 2) {
+        add("polyline", {
+          points: jSamples.map((s) => `${X(s.step).toFixed(1)},${Y(s.arms[arm].joints[ji]).toFixed(1)}`).join(" "),
+          class: "mc-meas",
+          stroke: color,
+        });
+      }
+      if (jSamples.length <= 40) {
+        for (const s of jSamples) {
+          add("circle", { cx: X(s.step).toFixed(1), cy: Y(s.arms[arm].joints[ji]).toFixed(1), r: 1.9, fill: color, class: "mc-meas-pt" });
+        }
+      }
+      for (const t of targets) {
+        if (!Array.isArray(t.target_joints) || t.target_joints.length <= ji) continue;
+        const tx = X(t.step);
+        const ty = Y(t.target_joints[ji]);
+        const isWarn = t.clamped || (t.joint_error_rad != null && t.joint_error_rad > 0.05);
+        if (Array.isArray(t.actual_joints) && t.actual_joints.length > ji) {
+          const ay = Y(t.actual_joints[ji]);
+          if (Math.abs(ty - ay) > 1.5) {
+            add("line", {
+              x1: tx.toFixed(1), x2: tx.toFixed(1),
+              y1: ay.toFixed(1), y2: ty.toFixed(1),
+              class: `mc-err-link${isWarn ? " warn" : ""}`,
+              stroke: isWarn ? "#dc2626" : color,
+            });
+          }
+        }
+        add("circle", {
+          cx: tx.toFixed(1), cy: ty.toFixed(1), r: 3.2,
+          class: `mc-tgt${isWarn ? " warn" : ""}`,
+          stroke: isWarn ? "#dc2626" : color,
+        });
+      }
+    }
+
+    add("text", { x: padL, y: H - 5, class: "mc-tick" }, "Step 0 (单位 rad)");
+    if (maxStep >= 4) {
+      add("text", { x: X(Math.round(maxStep / 2)).toFixed(1), y: H - 5, class: "mc-tick", "text-anchor": "middle" }, `Step ${Math.round(maxStep / 2)}`);
+    }
+    add("text", { x: W - padR, y: H - 5, class: "mc-tick", "text-anchor": "end" }, `Step ${maxStep}`);
+
+    if (curStep != null) {
+      const cx = X(curStep).toFixed(1);
+      add("line", { x1: cx, x2: cx, y1: padT, y2: H - padB, class: "mc-cursor" });
+    }
+    const hoverLine = add("line", { x1: 0, x2: 0, y1: padT, y2: H - padB, class: "mc-hover-line", visibility: "hidden" });
+
+    attachMotionSvgEvents(svg, {
+      W, padL, padR, maxStep, hoverLine, hoverInfo,
+      describeStep: (step) => {
+        const s = nearestByStep(samples, step);
+        const jArr = s?.arms[arm]?.joints;
+        if (!jArr) return `Step ${step}`;
+        const summary = jArr.map((v, i) => `${shortJointLabel(jointNames[i], i)}=${v.toFixed(2)}`).join(" ");
+        return `Step ${s.step} (rad) · ${summary}`;
+      },
+    });
+    return svg;
+  }
+
+  function nearestByStep(list, step, maxDist = Infinity) {
+    let best = null, bestDist = Infinity;
+    for (const item of list) {
+      const d = Math.abs(item.step - step);
+      if (d < bestDist && d <= maxDist) { bestDist = d; best = item; }
+    }
+    return best;
+  }
+
+  function attachMotionSvgEvents(svg, { W, padL, padR, maxStep, hoverLine, hoverInfo, describeStep }) {
+    const stepFromEvent = (e) => {
+      const box = svg.getBoundingClientRect();
+      if (!box.width) return { step: 0, vx: padL };
+      const vx = ((e.clientX - box.left) / box.width) * W;
+      const frac = Math.max(0, Math.min(1, (vx - padL) / (W - padL - padR)));
+      return { step: Math.round(frac * maxStep), vx: padL + frac * (W - padL - padR) };
+    };
+    svg.addEventListener("mousemove", (e) => {
+      const { step, vx } = stepFromEvent(e);
+      hoverLine.setAttribute("x1", vx.toFixed(1));
+      hoverLine.setAttribute("x2", vx.toFixed(1));
+      hoverLine.setAttribute("visibility", "visible");
+      if (hoverInfo) hoverInfo.textContent = describeStep(step);
+    });
+    svg.addEventListener("mouseleave", () => {
+      hoverLine.setAttribute("visibility", "hidden");
+      if (hoverInfo) hoverInfo.textContent = "点击曲线可跳转到对应控制步画面";
+    });
+    svg.addEventListener("click", (e) => {
+      const { step } = stepFromEvent(e);
+      jumpToStep(step);
+    });
+  }
+
+  function renderMotionTable(targets, curStep) {
+    if (!targets.length) {
+      return el("div", { class: "s-muted", style: "padding:12px;", text: "本次运行暂无运动目标记录。" });
+    }
+    const rows = targets.map((t, i) => {
+      const hasPos = Array.isArray(t.target_position);
+      const hasJ = Array.isArray(t.target_joints);
+      const tgtText = hasPos ? fmtVec3(t.target_position) : (hasJ ? fmtJointsShort(t.target_joints) : (t.target_gripper != null ? `夹爪 ${t.target_gripper.toFixed(2)}` : "—"));
+      const actText = hasPos ? fmtVec3(t.actual_position) : (hasJ ? fmtJointsShort(t.actual_joints) : (t.actual_gripper != null ? `夹爪 ${t.actual_gripper.toFixed(2)}` : "—"));
+      const errText = t.position_error_m != null
+        ? `${(t.position_error_m * 1000).toFixed(1)} mm`
+        : (t.joint_error_rad != null ? `${t.joint_error_rad.toFixed(3)} rad` : "—");
+      const warn = t.clamped || (t.position_error_m != null && t.position_error_m > 0.015) || (t.joint_error_rad != null && t.joint_error_rad > 0.05) || t.pose_reached === false;
+      const statusLabel = t.clamped
+        ? "已限幅"
+        : (t.pose_reached === false ? "未到位" : (t.pose_reached === true ? "已到位" : (t.stop_reason === "chunk_completed" ? "已执行" : (t.stop_reason || "—"))));
+      const active = curStep != null && Math.abs(t.step - curStep) <= 1;
+      const cmdLabel = t.representation ? `${t.name} (${t.representation})` : t.name;
+      return el("tr", {
+        class: `${active ? "current" : ""}${warn ? " warn-row" : ""}`,
+        title: "点击跳转到该控制步的相机画面",
+        onclick: () => jumpToStep(t.step),
+      },
+        el("td", { text: String(i + 1) }),
+        el("td", { text: t.start_step != null && t.start_step !== t.step ? `${t.start_step}→${t.step}` : String(t.step) }),
+        el("td", { text: cmdLabel }),
+        el("td", { class: warn ? "warn-cell" : "", text: errText }),
+        el("td", {}, el("span", { class: `tl-badge ${warn ? "warn" : "ok"}`, text: statusLabel })),
+        el("td", { class: "vec-cell", title: tgtText, text: tgtText }),
+        el("td", { class: "vec-cell", title: actText, text: actText }),
+      );
+    });
+    return el("div", { class: "motion-table-wrap" },
+      el("table", { class: "motion-table" },
+        el("thead", {}, el("tr", {},
+          el("th", { text: "#" }),
+          el("th", { text: "步数" }),
+          el("th", { text: "命令" }),
+          el("th", { text: "误差" }),
+          el("th", { text: "状态" }),
+          el("th", { text: "期望目标" }),
+          el("th", { text: "实际位置" }),
+        )),
+        el("tbody", {}, ...rows),
+      ),
+    );
   }
 
   function jumpToStep(stepNum, eventSeq = null) {
