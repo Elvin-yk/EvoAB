@@ -104,6 +104,14 @@ add new documentation files.
 
 ### Reviewing pull requests for main
 
+Start from `main`, keep each pull request focused, and explain the problem and
+resulting behavior in the PR description. Include the checks you ran and their
+results. For any user-visible UI, layout, or visual change (such as Studio
+pages), include Before and After screenshots or a short recording in the PR
+description (an After screenshot is sufficient for brand-new UI). Remove
+credentials, API keys, conversation content, and personal data from logs and
+screenshots before uploading.
+
 CodeRabbit reviews changes to `main` across all paths and change types.
 Resolve blocking findings and let it review the current commit. GitHub
 requires one approval, dismisses stale approvals on push, and enforces

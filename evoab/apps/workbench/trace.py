@@ -24,13 +24,15 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from evoab.records.artifacts.discovery import recording_only
 from evoab.records.artifacts.trajectory import read_run_records
-from evoab.records.artifacts.usage import LLM_CALLS_FILE, normalize_usage, read_run_calls, sum_usages
+from evoab.records.artifacts.usage import LLM_CALLS_FILE, collect_run_accounting, normalize_usage, read_run_calls, sum_usages
 
 EXCHANGES = "codex_responses"
 #: Tool namespace under which EvoAB registers its robot tools with Codex.
@@ -389,7 +391,96 @@ def _robot_summary(output: Any) -> dict[str, Any]:
 # -- frames -------------------------------------------------------------------
 
 
-def _frames(run_dir: Path) -> list[dict[str, Any]]:
+def _frame_arms(state: dict[str, Any] | None) -> dict[str, Any]:
+    """Per-arm end-effector position and gripper reading from a snapshot state."""
+    arms = {}
+    for name, arm in ((state or {}).get("arms") or {}).items():
+        if not isinstance(arm, dict):
+            continue
+        pose = (arm.get("control_pose") or {}).get("position")
+        arms[name] = {"position": pose, "gripper": arm.get("gripper")}
+    return arms
+
+
+def _safe_run_relpath(run_dir: Path, candidate: str) -> str | None:
+    """Resolve a run-local path (relative or absolute inside run_dir) to a safe run-relative POSIX path."""
+    if not isinstance(candidate, str) or not candidate:
+        return None
+    root = run_dir.resolve()
+    raw = Path(candidate)
+    if not raw.is_absolute() and ".." in raw.parts:
+        return None
+    path = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        if raw.is_absolute() and "environment" in raw.parts:
+            idx = raw.parts.index("environment")
+            relocated = (root / Path(*raw.parts[idx:])).resolve()
+            if relocated.is_relative_to(root) and relocated.is_file():
+                return relocated.relative_to(root).as_posix()
+        return None
+    return path.relative_to(root).as_posix()
+
+
+def sampled_image_map(run_dir: Path, events: list[dict[str, Any]] | None = None) -> dict[int, dict[str, str]]:
+    """Map sampled native_step -> verified run-relative camera paths from trajectory.jsonl."""
+    rows = _jsonl(run_dir / "trajectory.jsonl") if events is None else events
+    by_step: dict[int, dict[str, str]] = {}
+    for event in rows:
+        if event.get("type") != "observation_sampled":
+            continue
+        step = event.get("native_step")
+        raw = event.get("image_paths")
+        if step is None or not isinstance(raw, dict):
+            continue
+        cameras = {}
+        for name, item in raw.items():
+            rel = _safe_run_relpath(run_dir, item)
+            if rel is not None:
+                cameras[name] = rel
+        if cameras:
+            by_step[int(step)] = cameras
+    return by_step
+
+
+def _sampled_frames(run_dir: Path, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    frames = []
+    for event in events:
+        if event.get("type") != "observation_sampled":
+            continue
+        raw = event.get("image_paths")
+        if not isinstance(raw, dict):
+            continue
+        cameras = {}
+        for name, item in raw.items():
+            rel = _safe_run_relpath(run_dir, item)
+            if rel is not None:
+                cameras[name] = rel
+        if not cameras:
+            continue
+        captured_at = event.get("captured_at") or event.get("timestamp")
+        if captured_at is None:
+            continue
+        arms = {}
+        snap_ref = event.get("snapshot_ref")
+        snap_rel = _safe_run_relpath(run_dir, snap_ref) if isinstance(snap_ref, str) else None
+        if snap_rel is not None:
+            snap = _read_json(run_dir / snap_rel)
+            if isinstance(snap, dict):
+                arms = _frame_arms(snap.get("state"))
+        frames.append({
+            "t": captured_at,
+            "cameras": cameras,
+            "steps": event.get("native_step"),
+            "event_seq": event.get("event_seq"),
+            "state_version": None,
+            "snapshot_id": None,
+            "arms": arms,
+        })
+    frames.sort(key=lambda f: f["t"])
+    return frames
+
+
+def _frames(run_dir: Path, events: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Published snapshots: one entry per capture with every camera image."""
     frames = []
     for record in _jsonl(run_dir / "monitor_frames.jsonl"):
@@ -399,46 +490,285 @@ def _frames(run_dir: Path) -> list[dict[str, Any]]:
             continue
         state = record.get("state") or {}
         frames.append({"t": record["captured_at"], "cameras": cameras, "steps": state.get("native_steps"),
-                       "state_version": record.get("state_version"), "snapshot_id": record.get("snapshot_id")})
+                       "state_version": record.get("state_version"), "snapshot_id": record.get("snapshot_id"),
+                       "arms": _frame_arms(state)})
     frames.sort(key=lambda f: f["t"])
+    if not frames:
+        rows = _jsonl(run_dir / "trajectory.jsonl") if events is None else events
+        frames = _sampled_frames(run_dir, rows)
     return frames
 
 
 # -- fixed stages -------------------------------------------------------------
 
 
+def _contained_file(run_dir: Path, relative: str) -> Path | None:
+    """Resolve ``relative`` inside ``run_dir``; refuse symlinks or paths escaping ``run_dir``."""
+    if not relative or ".." in Path(relative).parts:
+        return None
+    try:
+        root = run_dir.resolve()
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            return None
+        return path
+    except OSError:
+        return None
+
+
+def _read_contained_json(run_dir: Path, relative: str) -> Any:
+    """Read a JSON artifact only when its resolved target stays inside ``run_dir``."""
+    path = _contained_file(run_dir, relative)
+    return _read_json(path) if path is not None else None
+
+
+def _is_live(run_dir: Path, result: dict[str, Any] | None, monitor: dict[str, Any]) -> bool:
+    """True while a run has neither finalized nor recorded a terminal supervisor/monitor state."""
+    if result is not None or recording_only(run_dir, result):
+        return False
+    if monitor.get("finished_at") is not None:
+        return False
+    supervisor = _read_json(run_dir / "supervisor.json") or {}
+    if supervisor.get("state") in (
+        "finished", "cancelled", "deployment_failed", "environment_failed",
+        "episode_timeout", "evaluator_failed",
+    ):
+        return False
+    return True
+
+
+def _resolve_live(
+    run_dir: Path,
+    result: dict[str, Any] | None,
+    monitor: dict[str, Any],
+    live: bool | Callable[[], bool] | None = None,
+) -> bool:
+    """Combine on-disk terminal markers with an optional lazy process-liveness check."""
+    if not _is_live(run_dir, result, monitor):
+        return False
+    if live is None:
+        return True
+    if callable(live):
+        try:
+            return bool(live())
+        except OSError:
+            return False
+    return bool(live)
+
+
+def _tail_text(path: Path | None, *, lines: int = 14, max_chars: int = 2000) -> str:
+    """Read the last lines of a UTF-8 log file without loading huge logs into memory."""
+    if path is None:
+        return ""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > 65_536:
+                handle.seek(size - 65_536)
+            raw = handle.read()
+    except OSError:
+        return ""
+    if size > 65_536 and b"\n" in raw:
+        raw = raw.split(b"\n", 1)[1]
+    text = raw.decode("utf-8", errors="replace")
+    kept = [line for line in text.splitlines() if line.strip()][-lines:]
+    joined = "\n".join(kept)
+    return joined[-max_chars:] if len(joined) > max_chars else joined
+
+
+def _prompt_preview(text: str, limit: int = 360) -> str:
+    """Compact readable opening excerpt of an assembled prompt markdown file."""
+    cleaned = re.sub(r"\n{3,}", "\n\n", text.strip())
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit].rsplit(" ", 1)[0] if " " in cleaned[:limit] else cleaned[:limit]
+    return cut.rstrip() + "…"
+
+
+def _prompt_metadata(
+    run_dir: Path,
+    *,
+    prompt_file: str,
+    tools_file: str | None = "tools.json",
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Summarize assembled prompt size/excerpt and registered tool names on disk."""
+    prompt_path = _contained_file(run_dir, prompt_file)
+    exists = prompt_path is not None
+    chars: int | None = None
+    lines: int | None = None
+    preview: str | None = None
+    if prompt_path is not None:
+        try:
+            text = prompt_path.read_text(encoding="utf-8", errors="replace")
+            chars = len(text)
+            lines = text.count("\n") + 1
+            preview = _prompt_preview(text)
+        except OSError:
+            exists = False
+    tools_path = _contained_file(run_dir, tools_file) if tools_file is not None else None
+    raw_tools = (policy or {}).get("tools") if tools_file is None else (_read_json(tools_path) if tools_path else None)
+    tool_names: list[str] = []
+    if isinstance(raw_tools, list):
+        for item in raw_tools:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name") or (item.get("function") or {}).get("name")
+            if isinstance(name, str) and name:
+                tool_names.append(name)
+    initial_obs_path = _contained_file(run_dir, "initial_observation.json")
+    initial_obs = _read_json(initial_obs_path) if initial_obs_path else None
+    initial_cameras = list(initial_obs.get("image_cameras") or []) if isinstance(initial_obs, dict) else []
+    return {
+        "prompt_file": prompt_file if exists else None,
+        "prompt_chars": chars,
+        "prompt_lines": lines,
+        "prompt_preview": preview,
+        "tool_names": tool_names,
+        "tool_count": len(tool_names),
+        "initial_cameras": initial_cameras,
+    }
+
+
+def _deployment_summary(deployment: dict[str, Any]) -> dict[str, Any] | None:
+    if not deployment:
+        return None
+    return {
+        "image": deployment.get("image"),
+        "runtime": deployment.get("runtime"),
+        "container": deployment.get("container"),
+        "state": deployment.get("state"),
+        "url": deployment.get("url"),
+        "started_at": deployment.get("started_at"),
+        "container_started_at": deployment.get("container_started_at"),
+        "ready_at": deployment.get("ready_at"),
+        "failed_at": deployment.get("failed_at"),
+        "error": deployment.get("error"),
+    }
+
+
 def _stages(run_dir: Path, events: list[dict[str, Any]], spans: list[dict[str, Any]],
             frames: list[dict[str, Any]], first_request: float | None,
-            result: dict[str, Any] | None) -> list[dict[str, Any]]:
+            result: dict[str, Any] | None, *, live: bool = False, direct: bool = False,
+            policy: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Harness stages before the agent's first model request (fixed code, no model involved)."""
     monitor = _read_json(run_dir / "monitor.json") or {}
     deployment = _read_json(run_dir / "deployment.json") or {}
-    started = monitor.get("started_at")
+    started = monitor.get("started_at") or deployment.get("started_at")
     service_up = next((s["start"] for s in spans if s["name"] == "rpc.client" and s["target"].endswith("/info")), None)
     opened = next((e.get("timestamp") for e in events if e.get("type") == "SessionOpened"), None)
     session = next((e.get("timestamp") for e in events if e.get("type") == "SessionStart"), None)
     initial = frames[0] if frames else None
-    files = [name for name in ("effective_prompt.md", "codex_base_instructions.md", "codex_user_input.md",
-                               "tools.json", "initial_observation.json", "robot_resources.json")
-             if (run_dir / name).exists()]
+    candidates = (
+        ("direct/prompt.md", "direct/policy.json")
+        if direct else
+        ("effective_prompt.md", "codex_base_instructions.md", "codex_user_input.md",
+         "tools.json", "initial_observation.json", "robot_resources.json")
+    )
+    files = [name for name in candidates if _contained_file(run_dir, name) is not None]
     identity = deployment.get("identity") or {}
+    deploy_state = deployment.get("state")
+    deploy_start = deployment.get("started_at") or started
+    deploy_end = deployment.get("ready_at") or service_up or (initial["t"] if initial else None) or opened
+    if deploy_state == "failed":
+        deploy_status = "failed"
+    elif deploy_state == "ready" or deploy_end is not None or opened is not None or first_request is not None:
+        deploy_status = "done"
+    elif live:
+        deploy_status = "running"
+    elif deploy_state in ("preparing", "starting"):
+        deploy_status = "interrupted"
+    else:
+        deploy_status = "pending"
+
+    service_log_path = _contained_file(run_dir, "service.log")
+    has_service_log = service_log_path is not None
+    service_log_tail = (
+        _tail_text(service_log_path)
+        if has_service_log and deploy_status in ("running", "failed", "interrupted")
+        else ""
+    )
+    runtime_name = deployment.get("runtime") or monitor.get("integration") or "环境"
+    image_name = deployment.get("image")
+    if image_name:
+        if deploy_status == "running":
+            deploy_summary = f"正在启动 {runtime_name} Docker 容器（{image_name}），等待环境服务就绪…"
+        elif deploy_status == "failed":
+            deploy_summary = f"{runtime_name} 容器启动失败：{deployment.get('error') or '请查看容器日志'}"
+        elif deploy_status == "interrupted":
+            deploy_summary = f"{runtime_name} 容器在启动完成前已中断（{image_name}）。"
+        else:
+            deploy_summary = f"Docker 容器启动 {runtime_name} 服务（{deployment.get('url') or '—'}），镜像 {image_name}。"
+    else:
+        deploy_summary = (
+            f"在本机启动 {runtime_name} 服务（{deployment.get('url') or '—'}），"
+            "校验回合身份（套件、任务、种子、初始状态）。"
+        )
+
+    observe_status = "done" if initial else ("running" if live and deploy_status == "done" else "pending")
+    initial_cams = list(((initial or {}).get("cameras") or (initial or {}).get("images") or {}).keys())
+    observe_summary = (
+        f"环境复位至 Step {initial.get('steps') if initial.get('steps') is not None else initial.get('step', 0)}，"
+        f"采集 {len(initial_cams)} 路相机图像（{', '.join(initial_cams)}）与机械臂初始状态。"
+        if initial else
+        "环境复位到初始状态，采集所有相机图像与机器人状态，写入首条提示词。"
+    )
+
+    prompt_file = "direct/prompt.md" if direct else "effective_prompt.md"
+    prompt_meta = _prompt_metadata(
+        run_dir,
+        prompt_file=prompt_file,
+        tools_file=None if direct else "tools.json",
+        policy=policy,
+    )
+    prompt_ready = bool(prompt_meta["prompt_file"] or prompt_meta["tool_count"] or opened or first_request or (direct and policy))
+    prompt_status = "done" if prompt_ready else ("running" if live and observe_status == "done" else "pending")
+    prompt_at = opened or ((policy or {}).get("started_at") if direct else None)
+    if prompt_at is None and prompt_meta["prompt_file"]:
+        prompt_path = _contained_file(run_dir, prompt_meta["prompt_file"])
+        if prompt_path is not None:
+            try:
+                prompt_at = prompt_path.stat().st_mtime
+            except OSError:
+                prompt_at = None
+
+    agent_at = session or first_request
+    agent_status = "done" if agent_at is not None else ("running" if live and prompt_status == "done" else "pending")
+
     stages = [
-        {"id": "launch", "title": "启动运行", "origin": "code", "at": started,
+        {"id": "launch", "title": "启动运行", "origin": "code", "status": "done" if started else "pending", "at": started,
          "summary": "命令行解析配置，创建运行目录，开始记录。",
          "detail": {"config": (result or {}).get("config")}},
-        {"id": "deploy", "title": "启动环境服务", "origin": "code", "at": started, "end": service_up,
-         "summary": f"在本机启动 {deployment.get('runtime') or '环境'} 服务（{deployment.get('url') or '—'}），"
-                    "校验回合身份（套件、任务、种子、初始状态）。",
-         "detail": {"url": deployment.get("url"), "expected": deployment.get("expected"),
-                    "protocol": identity.get("protocol_version"), "tool_schema": identity.get("tool_schema_version")}},
-        {"id": "observe", "title": "读取初始观测", "origin": "code", "at": initial["t"] if initial else None,
-         "summary": "环境复位到初始状态，采集所有相机图像与机器人状态，写入首条提示词。",
-         "frame": initial, "file": "initial_observation.json" if "initial_observation.json" in files else None},
-        {"id": "prompt", "title": "组装提示词与工具", "origin": "code", "at": opened,
+        {"id": "deploy", "title": "启动环境容器" if image_name else "启动环境服务", "origin": "code",
+         "status": deploy_status, "at": deploy_start, "end": deploy_end,
+         "summary": deploy_summary,
+         "detail": {
+             "url": deployment.get("url"),
+             "runtime": deployment.get("runtime"),
+             "image": image_name,
+             "container": deployment.get("container"),
+             "state": deploy_state,
+             "error": deployment.get("error"),
+             "expected": deployment.get("expected"),
+             "protocol": identity.get("protocol_version"),
+             "tool_schema": identity.get("tool_schema_version"),
+             "has_service_log": has_service_log,
+             "service_log_tail": service_log_tail or None,
+         }},
+        {"id": "observe", "title": "读取初始观测", "origin": "code",
+         "status": observe_status, "at": initial["t"] if initial else None,
+         "summary": observe_summary,
+         "frame": initial,
+         "detail": {"cameras": initial_cams, "arms": (initial or {}).get("arms")},
+         "file": "initial_observation.json" if "initial_observation.json" in files else None},
+        {"id": "prompt", "title": "组装提示词与工具", "origin": "code",
+         "status": prompt_status, "at": prompt_at,
          "summary": "按固定模板把任务指令、机器人资源、初始观测和工具规则拼成 Agent 的输入；"
                     "载入本次运行的 EvoAB 工具清单。",
+         "detail": prompt_meta,
          "files": files},
-        {"id": "agent", "title": "启动 Agent 会话", "origin": "runtime", "at": session or first_request, "end": first_request,
+        {"id": "agent", "title": "启动 Agent 会话", "origin": "runtime",
+         "status": agent_status, "at": agent_at, "end": first_request,
          "summary": "Agent 载入任务指令与工具清单，开始模型调用。"},
     ]
     return stages
@@ -451,7 +781,12 @@ def _identity(run_dir: Path, result: dict, monitor: dict) -> tuple[str | None, s
     manifest = _read_json(run_dir / "telemetry/run_manifest.json") or {}
     agent = manifest.get("agent_backend") or result.get("agent_backend")
     if not agent:
-        if (run_dir / "agent/rounds.jsonl").is_file():
+        if (
+            (run_dir / "agent/rounds.jsonl").is_file()
+            or (run_dir / "agent/live_state.json").is_file()
+            or (run_dir / "agent").is_dir()
+            or ((run_dir / "recipe.json").is_file() and not (run_dir / EXCHANGES).is_dir())
+        ):
             agent = "native"
         elif (run_dir / EXCHANGES).is_dir():
             agent = "codex"
@@ -493,7 +828,61 @@ def _elapsed(start: float | None, end: float | None) -> float | None:
     return round(max(0.0, end - start), 4) if start is not None and end is not None else None
 
 
-def _native_timeline(run_dir: Path, model: str | None, executions: dict, spans: list[dict]) -> tuple[list[dict], list[dict]]:
+def _match_execution(
+    pending: dict[str, dict[str, Any]],
+    *,
+    provider_id: str | None,
+    execution_id: str | None,
+    name: str,
+    arguments: dict[str, Any],
+    start: float | None,
+    end: float | None,
+) -> tuple[str | None, dict[str, Any]]:
+    match = provider_id if provider_id in pending else (execution_id if execution_id in pending else None)
+    if match is None:
+        match = next(
+            (
+                eid for eid, e in pending.items()
+                if e.get("name") == name
+                and (start is None or (e.get("queued_at") or e.get("started_at") or 0) >= start - 0.5)
+                and (end is None or (e.get("queued_at") or e.get("started_at") or 0) <= end + 0.5)
+                and (e.get("arguments") or {}) == arguments
+            ),
+            None,
+        )
+    return match, pending.pop(match) if match is not None else {}
+
+
+def _live_call_status(tool: dict[str, Any], execution: dict[str, Any]) -> str:
+    """Merge terminal evidence from both ``trajectory.jsonl`` and ``live_state.json`` before falling back to active states."""
+    exec_done = bool(execution) and (
+        execution.get("finished_at") is not None or execution.get("result_at") is not None
+    )
+    tool_status = str(tool.get("status") or "")
+    tool_done = tool_status in ("completed", "failed") or tool.get("finished_at") is not None
+    if exec_done or tool_done:
+        if (execution and execution.get("success") is False) or tool_status == "failed" or tool.get("error"):
+            return "failed"
+        return "completed"
+    if (execution and execution.get("started_at") is not None) or tool_status == "running" or tool.get("started_at") is not None:
+        return "running"
+    if (execution and execution.get("queued_at") is not None) or tool_status == "queued":
+        return "queued"
+    return tool_status or "pending"
+
+
+def _native_timeline(
+    run_dir: Path,
+    model: str | None,
+    executions: dict,
+    spans: list[dict],
+    *,
+    live: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    # Read live_state.json BEFORE rounds.jsonl (writer appends rounds.jsonl first, then
+    # updates live_state.json to between_rounds) so a concurrent round transition never
+    # drops the newly completed round.
+    live_state = _read_contained_json(run_dir, "agent/live_state.json") if live else None
     rows = _jsonl(run_dir / "agent/rounds.jsonl")
     llm_calls = _native_model_calls(run_dir)
     registered = {tool["name"] for tool in (_read_json(run_dir / "tools.json") or [])}
@@ -512,12 +901,15 @@ def _native_timeline(run_dir: Path, model: str | None, executions: dict, spans: 
             ids.append(key)
             # Provider call IDs and executor IDs differ. Match each execution
             # once within its iteration, including repeated calls.
-            match = tool.get("execution_id")
-            if match not in pending:
-                match = next((eid for eid, e in pending.items() if e["name"] == name
-                          and start <= (e.get("queued_at") or e.get("started_at") or 0) <= end
-                          and (e.get("arguments") or {}) == arguments), None)
-            execution = pending.pop(match) if match is not None else {}
+            match, execution = _match_execution(
+                pending,
+                provider_id=tool.get("id"),
+                execution_id=tool.get("execution_id"),
+                name=name,
+                arguments=arguments,
+                start=start,
+                end=end,
+            )
             event = next((e for e in events if e.get("name") == name), {})
             if event:
                 events.remove(event)
@@ -531,13 +923,22 @@ def _native_timeline(run_dir: Path, model: str | None, executions: dict, spans: 
             result = execution.get("output")
             detail = json.dumps(result, ensure_ascii=False) if result is not None else event.get("detail")
             robot = bool(execution) or name in registered
+            exec_success = execution.get("success")
+            event_success = (event["status"] == "ok") if event.get("status") else None
+            if exec_success is False or event_success is False:
+                call_success: bool | None = False
+            elif exec_success is not None:
+                call_success = exec_success
+            else:
+                call_success = event_success
             calls.append({"call_id": key, "provider_call_id": tool.get("id"), "transport_id": match,
                           "round": index, "name": name, "arguments": arguments, "executor": "robot" if robot else "agent",
+                          "status": "failed" if call_success is False else "completed",
                           "issued_at": queued_at if queued_at is not None else began, "queued_at": queued_at,
                           "started_at": began, "finished_at": finished,
                           "duration_s": round(duration, 4) if duration is not None else None,
                           "queue_wait_s": queue_wait,
-                          "success": execution.get("success", event["status"] == "ok" if event.get("status") else None),
+                          "success": call_success,
                           "result": describe_item({"type": "function_call_output", "call_id": key, "output": detail}) if detail else None,
                           "robot": _robot_summary(result) if result else None, "nested": [],
                           "service_calls": _service_calls(spans, began, finished), "used_in_round": None})
@@ -573,27 +974,152 @@ def _native_timeline(run_dir: Path, model: str | None, executions: dict, spans: 
                        "new_input": incoming, "output": output, "calls": ids})
         prev_end = end
 
-    # Attach nested robot calls made from inside run_program (code channel).
+    # Synthesize the active in-progress round (from agent/live_state.json or live trajectory executions).
+    live_round: dict[str, Any] | None = None
+    if (
+        isinstance(live_state, dict)
+        and live_state.get("phase") not in (None, "idle", "between_rounds")
+        and isinstance(live_state.get("iteration"), int)
+        and live_state["iteration"] >= len(rows)
+    ):
+        live_idx = live_state["iteration"]
+        live_start = live_state.get("started_at") or live_state.get("updated_at")
+        live_ids: list[str] = []
+        live_output: list[dict[str, Any]] = []
+        stream_reasoning = str(live_state.get("streaming_reasoning") or "")
+        stream_content = str(live_state.get("streaming_content") or "")
+        if stream_reasoning.strip():
+            live_output.append(describe_item({"type": "reasoning", "summary": stream_reasoning}))
+        if stream_content.strip():
+            live_output.append(describe_item({"role": "assistant", "content": stream_content}))
+        for ordinal, tool in enumerate(live_state.get("tool_calls") or []):
+            name = str(tool.get("name") or "")
+            arguments = tool.get("arguments") or {}
+            key = f"{live_idx}/{ordinal}"
+            live_ids.append(key)
+            match, execution = _match_execution(
+                pending,
+                provider_id=tool.get("id"),
+                execution_id=tool.get("execution_id"),
+                name=name,
+                arguments=arguments if isinstance(arguments, dict) else {},
+                start=live_start,
+                end=None,
+            )
+            status = _live_call_status(tool, execution)
+            queued_at = execution.get("queued_at")
+            began = execution.get("started_at") if execution.get("started_at") is not None else tool.get("started_at")
+            finished = execution.get("finished_at") if execution.get("finished_at") is not None else tool.get("finished_at")
+            duration = _elapsed(began, finished) if finished is not None else tool.get("duration_s")
+            queue_wait = _elapsed(queued_at, began)
+            result = execution.get("output")
+            detail = (
+                json.dumps(result, ensure_ascii=False)
+                if result is not None
+                else tool.get("result_preview") or tool.get("error")
+            )
+            robot = bool(execution) or name in registered
+            success = execution.get("success")
+            if success is None and status in ("completed", "failed"):
+                success = status == "completed"
+            calls.append({
+                "call_id": key,
+                "provider_call_id": tool.get("id"),
+                "transport_id": match,
+                "round": live_idx,
+                "name": name,
+                "arguments": arguments,
+                "executor": "robot" if robot else "agent",
+                "status": status,
+                "live": status in ("pending", "queued", "running"),
+                "issued_at": queued_at if queued_at is not None else (began or live_state.get("tools_started_at") or live_start),
+                "queued_at": queued_at,
+                "started_at": began,
+                "finished_at": finished,
+                "duration_s": round(duration, 4) if duration is not None else None,
+                "queue_wait_s": queue_wait,
+                "success": success,
+                "error": tool.get("error"),
+                "result": describe_item({"type": "function_call_output", "call_id": key, "output": detail}) if detail else None,
+                "robot": _robot_summary(result) if result else None,
+                "nested": [],
+                "service_calls": _service_calls(spans, began, finished),
+                "used_in_round": None,
+            })
+        phase = str(live_state.get("phase") or "thinking")
+        live_round = {
+            "index": live_idx,
+            "model": live_state.get("model") or model,
+            "reasoning_effort": live_state.get("reasoning_effort"),
+            "started_at": live_start,
+            "model_started_at": live_state.get("model_started_at"),
+            "tools_started_at": live_state.get("tools_started_at"),
+            "updated_at": live_state.get("updated_at"),
+            "finished_at": None,
+            "duration_s": None,
+            "timing": None,
+            "complete": False,
+            "live": True,
+            "phase": phase,
+            "retry": live_state.get("retry"),
+            "input_summary": live_state.get("input_summary"),
+            "streaming_reasoning": stream_reasoning,
+            "streaming_reasoning_chars": int(live_state.get("streaming_reasoning_chars") or len(stream_reasoning)),
+            "streaming_content": stream_content,
+            "streaming_content_chars": int(live_state.get("streaming_content_chars") or len(stream_content)),
+            "error": None,
+            "usage": _usage({}),
+            "usage_complete": False,
+            "context": {"tools": len(registered)},
+            "attempts": [],
+            "retries": 0,
+            "trigger": {
+                "kind": "initial" if live_idx == 0 else "continuation",
+                "text": "原生 Agent 正在进行本轮推理与工具执行。",
+            },
+            "new_input": [],
+            "output": live_output,
+            "calls": live_ids,
+        }
+        rounds.append(live_round)
+
+    # Attach nested robot calls made from inside run_program (code channel),
+    # and preserve in-flight executions from trajectory.jsonl during live runs.
     by_id = {c["call_id"]: c for c in calls}
-    for transport, execution in pending.items():
+    fallback_live: list[tuple[str, dict[str, Any], float]] = []
+    for transport, execution in list(pending.items()):
         at = next((execution[k] for k in ("called_at", "started_at", "queued_at") if execution.get(k) is not None), None)
         if at is None:
             continue
         owner = next(
-            (r for r in rounds if r["started_at"] <= at <= r["finished_at"]),
+            (
+                r for r in rounds
+                if r.get("started_at") is not None
+                and r["started_at"] <= at
+                and (r["finished_at"] is None or at <= r["finished_at"])
+            ),
             None,
         )
         if owner is None:
+            if live and (prev_end is None or at > prev_end):
+                fallback_live.append((transport, execution, at))
             continue
         candidates = [by_id[cid] for cid in owner["calls"] if cid in by_id]
-        parents = [c for c in candidates if c["name"] == "run_program"
-                   and c.get("started_at") is not None and c.get("finished_at") is not None
-                   and c["started_at"] <= at <= c["finished_at"]]
+        parents = [
+            c for c in candidates
+            if c["name"] == "run_program"
+            and c.get("started_at") is not None
+            and c["started_at"] <= at
+            and (c.get("finished_at") is None or at <= c["finished_at"])
+        ]
         begin, fin = execution.get("started_at"), execution.get("finished_at")
+        status = _live_call_status({}, execution)
         item = {
             "transport_id": transport,
             "name": execution.get("name") or "",
             "arguments": execution.get("arguments"),
+            "status": status,
+            "live": status in ("queued", "running"),
             "queued_at": execution.get("queued_at"),
             "started_at": begin,
             "finished_at": fin,
@@ -609,8 +1135,80 @@ def _native_timeline(run_dir: Path, model: str | None, executions: dict, spans: 
             # Preserve an execution with ambiguous parentage as a separate call.
             key = f"{owner['index']}/execution/{transport}"
             owner["calls"].append(key)
-            calls.append({**item, "call_id": key, "round": owner["index"], "executor": "robot",
-                          "issued_at": at, "nested": [], "result": None, "used_in_round": None})
+            call_entry = {
+                **item,
+                "call_id": key,
+                "round": owner["index"],
+                "executor": "robot",
+                "issued_at": at,
+                "nested": [],
+                "result": (
+                    describe_item({"type": "function_call_output", "call_id": key,
+                                   "output": json.dumps(execution["output"], ensure_ascii=False)})
+                    if execution.get("output") is not None else None
+                ),
+                "used_in_round": None,
+            }
+            calls.append(call_entry)
+            by_id[key] = call_entry
+
+    if fallback_live:
+        fallback_live.sort(key=lambda entry: entry[2])
+        live_idx = len(rows)
+        live_ids = []
+        for transport, execution, at in fallback_live:
+            begin, fin = execution.get("started_at"), execution.get("finished_at")
+            status = _live_call_status({}, execution)
+            key = f"{live_idx}/execution/{transport}"
+            live_ids.append(key)
+            calls.append({
+                "call_id": key,
+                "transport_id": transport,
+                "round": live_idx,
+                "name": execution.get("name") or "",
+                "arguments": execution.get("arguments") or {},
+                "executor": "robot",
+                "status": status,
+                "live": status in ("queued", "running"),
+                "issued_at": at,
+                "queued_at": execution.get("queued_at"),
+                "started_at": begin,
+                "finished_at": fin,
+                "duration_s": _elapsed(begin, fin),
+                "queue_wait_s": _elapsed(execution.get("queued_at"), begin),
+                "success": execution.get("success"),
+                "robot": _robot_summary(execution.get("output")),
+                "result": (
+                    describe_item({"type": "function_call_output", "call_id": key,
+                                   "output": json.dumps(execution["output"], ensure_ascii=False)})
+                    if execution.get("output") is not None else None
+                ),
+                "nested": [],
+                "service_calls": _service_calls(spans, begin, fin),
+                "used_in_round": None,
+            })
+        rounds.append({
+            "index": live_idx,
+            "model": model,
+            "started_at": fallback_live[0][2],
+            "finished_at": None,
+            "duration_s": None,
+            "timing": None,
+            "complete": False,
+            "live": True,
+            "phase": "executing_tools",
+            "error": None,
+            "usage": _usage({}),
+            "usage_complete": False,
+            "context": {"tools": len(registered)},
+            "attempts": [],
+            "retries": 0,
+            "trigger": {"kind": "initial" if live_idx == 0 else "continuation", "text": "原生 Agent 正在执行工具调用。"},
+            "new_input": [],
+            "output": [],
+            "calls": live_ids,
+        })
+
     for call in calls:
         call["nested"].sort(key=lambda n: n.get("started_at") or 0)
         if call["nested"] and call["executor"] == "agent":
@@ -618,32 +1216,94 @@ def _native_timeline(run_dir: Path, model: str | None, executions: dict, spans: 
     return rounds, calls
 
 
-def build_trace(run_dir: Path) -> dict[str, Any]:
+def enrich_verification(verification: dict[str, Any] | None, events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Attach trajectory event metadata (native_step, tool_name) to verifier evidence citations."""
+    if not isinstance(verification, dict):
+        return None
+    by_seq = {e["event_seq"]: e for e in events if isinstance(e, dict) and type(e.get("event_seq")) is int}
+    raw_evidence = verification.get("evidence")
+    evidence = []
+    if isinstance(raw_evidence, list):
+        for item in raw_evidence:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            seq = item.get("event_seq")
+            ev = by_seq.get(seq) if type(seq) is int else None
+            if ev is not None:
+                entry["event_type"] = ev.get("type")
+                if ev.get("type") == "observation_sampled" and ev.get("native_step") is not None:
+                    entry["native_step"] = ev["native_step"]
+                elif ev.get("tool_name"):
+                    entry["tool_name"] = ev["tool_name"]
+            evidence.append(entry)
+    return {**verification, "evidence": evidence}
+
+
+def verification_chain_line(verdict: bool | None, verification: dict[str, Any] | None) -> str:
+    """Plain-language verdict line combining environment and VLM verifier outcomes."""
+    if verdict is True:
+        return "环境验证器判定：任务成功。"
+    if verdict is False:
+        return "环境验证器判定：任务未完成。"
+    if isinstance(verification, dict):
+        status = verification.get("status")
+        if status == "completed" and verification.get("backend") == "vlm":
+            res = verification.get("result")
+            if res == "success":
+                return "VLM 视觉验证器判定：任务成功。"
+            if res == "failure":
+                return "VLM 视觉验证器判定：任务未完成。"
+            return "VLM 视觉验证器判定：证据不足，无法确认。"
+        if status == "failed":
+            return f"VLM 视觉验证失败：{verification.get('failure_reason') or '未知原因'}。"
+        if status == "pending":
+            return "等待 VLM 视觉验证判定。"
+    return "环境验证器判定：无判定。"
+
+
+def build_trace(run_dir: Path, *, live: bool | Callable[[], bool] | None = None) -> dict[str, Any]:
     events = _jsonl(run_dir / "trajectory.jsonl")
     spans = _spans(run_dir)
-    frames = _frames(run_dir)
+    frames = _frames(run_dir, events=events)
     run = read_run_records(run_dir, events=events)
     result = run.result
     monitor = _read_json(run_dir / "monitor.json") or {}
+    deployment = _read_json(run_dir / "deployment.json") or {}
+    identity = (result or {}).get("episode_identity") or {}
+    try:
+        accounting = collect_run_accounting(run_dir)
+    except OSError:
+        accounting = {}
 
+    is_live = _resolve_live(run_dir, result, monitor, live)
     agent, model = _identity(run_dir, result or {}, monitor)
     executions, links = _robot_executions(events, native=agent == "native")
     if agent == "native":
-        rounds, calls = _native_timeline(run_dir, model, executions, spans)
+        rounds, calls = _native_timeline(run_dir, model, executions, spans, live=is_live)
     else:
         rounds, calls = _exchange_timeline(run_dir, executions, links, _agent_activity(events), spans)
-    t0 = monitor.get("started_at") or (rounds[0]["started_at"] if rounds else None)
+    t0 = monitor.get("started_at") or deployment.get("started_at") or (rounds[0]["started_at"] if rounds else None)
     end_at = monitor.get("finished_at") or next((e.get("timestamp") for e in reversed(events)
                                                   if e.get("type") == "SessionClosed"), None)
-    ending = _ending(run_dir, result, run.native_outcome or {}, rounds, calls, monitor.get("max_episode_steps"))
+    ending = _ending(run_dir, result, run.native_outcome or {}, rounds, calls, monitor.get("max_episode_steps"), events)
     return {
         "agent": agent, "model": model,
         "t0": t0,
         "t_end": end_at,
-        "live": result is None and not recording_only(run_dir, result),
-        "instruction": monitor.get("instruction"),
-        "max_steps": monitor.get("max_episode_steps"),
-        "stages": _stages(run_dir, events, spans, frames, rounds[0]["started_at"] if rounds else None, result),
+        "server_now": time.time(),
+        "live": is_live,
+        "instruction": (result or {}).get("instruction") or monitor.get("instruction"),
+        "default_instruction": (
+            (identity.get("metadata") or {}).get("instruction")
+            or identity.get("task")
+            or monitor.get("default_instruction")
+        ),
+        "max_steps": monitor.get("max_episode_steps") or ((result or {}).get("config") or {}).get("max_steps"),
+        "control_hz": (identity.get("environment") or {}).get("control_frequency_hz"),
+        "deployment": _deployment_summary(deployment),
+        "usage_by_phase": accounting.get("usage_by_phase"),
+        "stages": _stages(run_dir, events, spans, frames, rounds[0]["started_at"] if rounds else None, result, live=is_live),
         "rounds": rounds,
         "calls": calls,
         "frames": frames,
@@ -830,7 +1490,8 @@ def _attach_nested(rounds: list[dict[str, Any]], calls: list[dict[str, Any]],
 
 
 def _ending(run_dir: Path, result: dict[str, Any] | None, native: dict, rounds: list[dict[str, Any]],
-            calls: list[dict[str, Any]], step_limit: int | None) -> dict[str, Any] | None:
+            calls: list[dict[str, Any]], step_limit: int | None,
+            events: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """Why the run ended and what decided the outcome, in plain terms."""
     if result is None:
         return None
@@ -859,14 +1520,36 @@ def _ending(run_dir: Path, result: dict[str, Any] | None, native: dict, rounds: 
     elif budget and steps is not None and steps >= budget:
         chain.append(f"环境步数用尽：{steps} / {budget} 步。")
     if finish_call:
-        chain.append(f"模型在第 {finish_call['round'] + 1} 轮调用了 finish（{json.dumps(finish_call['arguments'], ensure_ascii=False)[:200]}）。")
+        actual_finish = (
+            finish_call
+            if finish_call.get("name") == "finish"
+            else next(
+                (n for n in reversed(finish_call.get("nested") or []) if n.get("name") == "finish"),
+                finish_call,
+            )
+        )
+        args = actual_finish.get("arguments")
+        if isinstance(args, dict):
+            st = args.get("status")
+            st_cn = {"success": "成功", "failure": "未完成", "impossible": "无法完成"}.get(str(st or ""), str(st) if st else None)
+            summary_txt = str(args.get("summary") or args.get("message") or "").strip()
+            head = f"模型在第 {finish_call['round'] + 1} 轮调用了 finish"
+            if summary_txt:
+                if len(summary_txt) > 220:
+                    summary_txt = summary_txt[:219] + "…"
+                chain.append(f"{head}（{st_cn}）：{summary_txt}" if st_cn else f"{head}：{summary_txt}")
+            else:
+                chain.append(f"{head}（{st_cn or '已结束'}）。")
+        else:
+            chain.append(f"模型在第 {finish_call['round'] + 1} 轮调用了 finish（{str(args)[:200]}）。")
     elif last and not last_calls and last["complete"] and not result.get("error"):
         chain.append(f"第 {last['index'] + 1} 轮模型只回复了文字、没有调用任何工具，会话结束，未调用 finish。")
     category = result.get("failure_category")
     if category:
         chain.append(f"失败类别：{category}。")
     verdict = result.get("task_success")
-    chain.append("环境验证器判定：" + ("任务成功。" if verdict is True else "任务未完成。" if verdict is False else "无判定。"))
+    verification = enrich_verification(result.get("verification"), events or [])
+    chain.append(verification_chain_line(verdict, verification))
     return {
         "task_success": verdict,
         "failure_category": category,
@@ -874,6 +1557,7 @@ def _ending(run_dir: Path, result: dict[str, Any] | None, native: dict, rounds: 
         "agent_finished": result.get("agent_finished"),
         "finish_request": finish,
         "native_outcome": native,
+        "verification": verification,
         "steps": steps,
         "step_limit": budget,
         "chain": chain,
@@ -881,12 +1565,118 @@ def _ending(run_dir: Path, result: dict[str, Any] | None, native: dict, rounds: 
     }
 
 
-def round_detail(run_dir: Path, index: int) -> dict[str, Any]:
+def round_detail(
+    run_dir: Path,
+    index: int,
+    *,
+    live: bool | Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Everything sent and received in one round, untruncated."""
-    if _identity(run_dir, read_run_records(run_dir).result or {}, {})[0] == "native":
-        rows = _jsonl(run_dir / "agent/rounds.jsonl")
-        if not 0 <= index < len(rows):
+    result_record = read_run_records(run_dir).result
+    monitor = _read_json(run_dir / "monitor.json") or {}
+    agent, model = _identity(run_dir, result_record or {}, monitor)
+    if agent == "native":
+        if index < 0:
             raise IndexError(index)
+        rows = _jsonl(run_dir / "agent/rounds.jsonl")
+        if index >= len(rows):
+            if index == len(rows) and _resolve_live(run_dir, result_record, monitor, live):
+                # Read live_state.json BEFORE re-reading rounds.jsonl to stay consistent with writer order.
+                live_state = _read_contained_json(run_dir, "agent/live_state.json")
+                rows = _jsonl(run_dir / "agent/rounds.jsonl")
+                if index == len(rows):
+                    incoming: list[dict[str, Any]] = []
+                    prompt_path = _contained_file(run_dir, "effective_prompt.md") if index == 0 else None
+                    if prompt_path is not None:
+                        prompt_text = prompt_path.read_text(encoding="utf-8", errors="replace")
+                        incoming.append(describe_item({"role": "system", "content": prompt_text}, full=True))
+                    if (
+                        isinstance(live_state, dict)
+                        and live_state.get("iteration") == index
+                        and live_state.get("phase") not in (None, "idle", "between_rounds")
+                    ):
+                        output: list[dict[str, Any]] = []
+                        if live_state.get("streaming_reasoning"):
+                            output.append(describe_item({"type": "reasoning", "summary": live_state["streaming_reasoning"]}, full=True))
+                        if live_state.get("streaming_content"):
+                            output.append(describe_item({"role": "assistant", "content": live_state["streaming_content"]}, full=True))
+                        for call in live_state.get("tool_calls") or []:
+                            output.append(describe_item({
+                                "type": "function_call",
+                                "call_id": call.get("id"),
+                                "name": call.get("name"),
+                                "arguments": json.dumps(call.get("arguments"), ensure_ascii=False),
+                            }, full=True))
+                        return {
+                            "kind": "native",
+                            "live": True,
+                            "index": index,
+                            "input": incoming,
+                            "output": output,
+                            "tools": _read_json(run_dir / "tools.json") or [],
+                            "meta": {
+                                "live": True,
+                                "phase": live_state.get("phase"),
+                                "iteration": index,
+                                "model": live_state.get("model"),
+                                "started_at": live_state.get("started_at"),
+                                "model_started_at": live_state.get("model_started_at"),
+                                "tools_started_at": live_state.get("tools_started_at"),
+                                "updated_at": live_state.get("updated_at"),
+                                "retry": live_state.get("retry"),
+                            },
+                        }
+                    # Reuse _native_timeline() when live_state.json is absent/between_rounds so a
+                    # fallback round synthesized from trajectory.jsonl ToolExecution stays inspectable.
+                    events = _jsonl(run_dir / "trajectory.jsonl")
+                    executions, _ = _robot_executions(events, native=True)
+                    tl_rounds, tl_calls = _native_timeline(run_dir, model, executions, _spans(run_dir), live=True)
+                    synth = next(
+                        (r for r in tl_rounds if r.get("index") == index and r.get("complete") is False),
+                        None,
+                    )
+                    if synth is not None:
+                        calls_by_id = {c["call_id"]: c for c in tl_calls}
+                        output = []
+                        for cid in synth.get("calls") or []:
+                            call = calls_by_id.get(cid)
+                            if call is None:
+                                continue
+                            output.append(describe_item({
+                                "type": "function_call",
+                                "call_id": call.get("provider_call_id") or call.get("transport_id") or cid,
+                                "name": call.get("name"),
+                                "arguments": json.dumps(call.get("arguments") or {}, ensure_ascii=False),
+                            }, full=True))
+                            exec_rec = executions.get(call.get("transport_id")) or {}
+                            if exec_rec.get("output") is not None:
+                                output.append(describe_item({
+                                    "type": "function_call_output",
+                                    "call_id": call.get("provider_call_id") or call.get("transport_id") or cid,
+                                    "output": json.dumps(exec_rec["output"], ensure_ascii=False),
+                                }, full=True))
+                        return {
+                            "kind": "native",
+                            "live": True,
+                            "index": index,
+                            "input": incoming,
+                            "output": output,
+                            "tools": _read_json(run_dir / "tools.json") or [],
+                            "meta": {
+                                "live": True,
+                                "phase": synth.get("phase"),
+                                "iteration": index,
+                                "model": synth.get("model"),
+                                "started_at": synth.get("started_at"),
+                                "model_started_at": synth.get("model_started_at"),
+                                "tools_started_at": synth.get("tools_started_at"),
+                                "updated_at": synth.get("updated_at"),
+                                "retry": synth.get("retry"),
+                            },
+                        }
+                    rows = _jsonl(run_dir / "agent/rounds.jsonl")
+            if not 0 <= index < len(rows):
+                raise IndexError(index)
         row = rows[index]
         incoming, output = _native_items(row, full=True)
         previous = rows[index - 1].get("finished_at") if index else None
@@ -957,7 +1747,11 @@ def _provider_message(message: dict[str, Any]) -> dict[str, Any]:
 
 
 #: Files a reader may open from a run directory (relative paths, no traversal).
-READABLE = re.compile(r"^(images|monitor_media)/[\w.\-/]+\.(png|jpe?g|webp)$|^(direct/)?[\w.\-]+\.(md|json)$")
+READABLE = re.compile(
+    r"^(?:images|monitor_media|environment/(?:artifacts/)?images)/[\w.\-/]+\.(png|jpe?g|webp)$"
+    r"|^(?:direct/)?[\w.\-]+\.(md|json)$"
+    r"|^service\.log$"
+)
 
 
 def run_file(run_dir: Path, relative: str) -> Path:

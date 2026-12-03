@@ -1,0 +1,1700 @@
+"""Offline checks for Studio v2 custom instructions, sampled trace frames and static assets."""
+from __future__ import annotations
+
+import json
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+from evoab.apps.workbench import cli as wb_cli
+from evoab.apps.workbench import direct_trace, launcher, runs, service, trace
+
+
+class StudioWorkbenchTests(unittest.TestCase):
+    def test_managed_benchmark_custom_instruction_validation_and_command(self):
+        task = {
+            "task": "libero_spatial/pick_bowl",
+            "suite": "libero_spatial",
+            "embodiment": "Panda",
+            "instruction": "Pick up the black bowl and place it on the plate",
+            "max_steps": 220,
+        }
+        fake_method = {
+            "id": "tools",
+            "label": "Tools",
+            "agent": "native",
+            "fixed_effort": None,
+            "act": ["tools"],
+            "roles": ["main"],
+            "stateless": False,
+            "agents": [{"id": "native"}],
+        }
+        fake_agent = SimpleNamespace(
+            cli_flags=(),
+            options=(),
+            validate_preset=None,
+            probe_preset=None,
+        )
+
+        req_custom = launcher.LaunchRequest(
+            integration="libero",
+            profile="default",
+            task=task["task"],
+            model="demo-preset",
+            instruction="  Move the black bowl 8 cm right of the plate  ",
+        )
+        with (
+            patch.object(launcher, "methods", return_value=(fake_method,)),
+            patch.object(launcher, "agent_launch", return_value=fake_agent),
+            patch.object(launcher.benchmarks, "launch_target", return_value=("libero_spatial", "pick_bowl")),
+            patch.object(launcher.benchmarks, "task_info", return_value=task),
+            patch.object(launcher, "resolve_run_recipe", return_value=SimpleNamespace(entry=SimpleNamespace(brain=SimpleNamespace(model_preset=None)), roles={})),
+            patch("evoab.agent.models.catalog.presets", return_value=[{"name": "demo-preset"}]),
+        ):
+            resolved = launcher.validate(req_custom)
+            self.assertEqual(resolved["task"], task["task"])
+
+            # Still reject external episode fields on managed benchmarks.
+            with self.assertRaisesRegex(ValueError, "managed Docker containers"):
+                launcher.validate(launcher.LaunchRequest(
+                    integration="libero", profile="default", task=task["task"],
+                    model="demo-preset", env_url="http://127.0.0.1:9999",
+                ))
+
+            # Reject NUL byte or overly long instruction.
+            with self.assertRaisesRegex(ValueError, "8192"):
+                launcher.validate(launcher.LaunchRequest(
+                    integration="libero", profile="default", task=task["task"],
+                    model="demo-preset", instruction="bad\x00instruction",
+                ))
+
+            # Verify launch() passes --instruction for custom instructions and omits it for default.
+            captured = []
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("EVOAB_VERIFIER_URL", "EVOAB_VERIFIER_MODEL")}
+            with TemporaryDirectory() as tmp, patch.dict(os.environ, clean_env, clear=True):
+                root = Path(tmp)
+                with patch.object(launcher.jobs, "start", side_effect=lambda cmd, rec, **kw: captured.append((cmd, kw)) or 1):
+                    launcher.launch(req_custom, task, root)
+                    req_default = launcher.LaunchRequest(
+                        integration="libero", profile="default", task=task["task"],
+                        model="demo-preset", instruction=task["instruction"],
+                    )
+                    launcher.launch(req_default, task, root)
+                    req_opt_out = launcher.LaunchRequest(
+                        integration="libero", profile="default", task=task["task"],
+                        model="demo-preset", instruction="Move the black bowl 8 cm right of the plate",
+                        verifier_model="none",
+                    )
+                    # validate() must accept verifier_model="none" as an opt-out sentinel.
+                    launcher.validate(req_opt_out)
+                    with patch.dict(os.environ, {
+                        "EVOAB_VERIFIER_MODEL": "judge-preset",
+                        "EVOAB_VERIFIER_URL": "http://127.0.0.1:9998",
+                    }):
+                        launcher.launch(req_opt_out, task, root)
+
+            cmd_custom, meta_custom = captured[0]
+            self.assertIn("--instruction", cmd_custom)
+            self.assertEqual(cmd_custom[cmd_custom.index("--instruction") + 1], "Move the black bowl 8 cm right of the plate")
+            self.assertIn("--verifier-model", cmd_custom)
+            self.assertEqual(cmd_custom[cmd_custom.index("--verifier-model") + 1], "demo-preset")
+            self.assertTrue(meta_custom["custom_instruction"])
+            self.assertEqual(meta_custom["verifier_model"], "demo-preset")
+            self.assertEqual(meta_custom["default_instruction"], task["instruction"])
+            self.assertEqual(meta_custom["instruction"], "Move the black bowl 8 cm right of the plate")
+
+            cmd_default, meta_default = captured[1]
+            self.assertNotIn("--instruction", cmd_default)
+            self.assertNotIn("--verifier-model", cmd_default)
+            self.assertFalse(meta_default["custom_instruction"])
+            self.assertIsNone(meta_default["verifier_model"])
+
+            cmd_opt_out, meta_opt_out = captured[2]
+            self.assertIn("--instruction", cmd_opt_out)
+            self.assertNotIn("--verifier-model", cmd_opt_out)
+            self.assertTrue(meta_opt_out["custom_instruction"])
+            self.assertIsNone(meta_opt_out["verifier_model"])
+            self.assertNotIn("EVOAB_VERIFIER_MODEL", meta_opt_out["env"])
+            self.assertEqual(meta_opt_out["env"].get("EVOAB_VERIFIER_URL"), "http://127.0.0.1:9998")
+
+    def test_workbench_cli_launch_accepts_instruction(self):
+        parser = wb_cli.build_parser()
+        args = parser.parse_args([
+            "runs", "launch",
+            "--benchmark", "libero",
+            "--task", "libero_spatial/pick_bowl",
+            "--instruction", "Place the bowl on the right side",
+        ])
+        self.assertEqual(args.instruction, "Place the bowl on the right side")
+
+    def test_custom_instruction_benchmark_run_summarizes_as_unverified(self):
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "libero_1796000000_abcd1234"
+            run_dir.mkdir(parents=True)
+            (run_dir / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/pick_bowl",
+                "suite": "libero_spatial",
+                "instruction": "Move the black bowl right of the plate",
+                "task_success": None,
+                "accepted": True,
+                "elapsed_s": 28.4,
+                "steps": 16,
+                "episode_identity": {
+                    "task": "Pick up the black bowl and place it on the plate",
+                    "metadata": {"instruction": "Pick up the black bowl and place it on the plate"},
+                },
+            }), encoding="utf-8")
+            (run_dir / "trajectory.jsonl").write_text(json.dumps({
+                "type": "native_outcome",
+                "outcome": {"task_success": None, "scene_outcome": {"task_success": False}, "native_steps": 16},
+            }) + "\n", encoding="utf-8")
+
+            summary = runs.summarize_run(run_dir)
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["status"], "unverified")
+            self.assertTrue(summary["custom_instruction"])
+            self.assertEqual(summary["default_instruction"], "Pick up the black bowl and place it on the plate")
+            self.assertEqual(summary["instruction"], "Move the black bowl right of the plate")
+
+    def test_sampled_images_and_telemetry_in_direct_and_agent_traces(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # 1) Direct run with stride-sampled images (direct/frames.jsonl has empty images).
+            d_run = root / "libero_pro_1796000001_11112222"
+            (d_run / "direct").mkdir(parents=True)
+            (d_run / "environment" / "images").mkdir(parents=True)
+            img_a = d_run / "environment" / "images" / "agentview_0.png"
+            img_w = d_run / "environment" / "images" / "wrist_0.png"
+            Image.new("RGB", (32, 32), (20, 40, 60)).save(img_a)
+            Image.new("RGB", (32, 32), (60, 40, 20)).save(img_w)
+            (d_run / "direct" / "policy.json").write_text(json.dumps({
+                "instruction": "Custom direct task",
+                "control_hz": 20.0,
+                "max_episode_steps": 220,
+                "cameras": ["agentview", "wrist"],
+            }), encoding="utf-8")
+            (d_run / "deployment.json").write_text(json.dumps({
+                "image": "evoab/libero-pro:env-abc123",
+                "runtime": "libero_pro",
+            }), encoding="utf-8")
+            (d_run / "direct" / "frames.jsonl").write_text(
+                json.dumps({"step": 0, "captured_at": 100.0, "proprio": {"ee_pos": [0.1, 0.2, 0.3], "gripper_closure": 0.0}, "images": {}}) + "\n"
+                + json.dumps({"step": 1, "captured_at": 100.05, "proprio": {"ee_pos": [0.11, 0.2, 0.3], "gripper_closure": 0.1}, "images": {}}) + "\n",
+                encoding="utf-8",
+            )
+            (d_run / "trajectory.jsonl").write_text(json.dumps({
+                "type": "observation_sampled",
+                "native_step": 0,
+                "captured_at": 100.0,
+                "snapshot_ref": str(d_run / "environment" / "artifacts" / "snap_0.json"),
+                "image_paths": {
+                    # Real managed runs record absolute paths in observation_sampled; trace must normalize them.
+                    "agentview": str(img_a),
+                    "wrist": "environment/images/wrist_0.png",
+                },
+            }) + "\n", encoding="utf-8")
+
+            d_trace = direct_trace.build(d_run)
+            self.assertEqual(d_trace["frames"][0]["images"]["agentview"], "environment/images/agentview_0.png")
+            self.assertEqual(d_trace["frames"][1]["images"], {})
+            self.assertEqual(d_trace["deployment"]["image"], "evoab/libero-pro:env-abc123")
+            self.assertIn("reasoning_tokens", d_trace["totals"])
+            self.assertIn("cached_input_tokens", d_trace["totals"])
+            self.assertEqual(trace.run_file(d_run, "environment/images/agentview_0.png"), img_a)
+            with self.assertRaises(PermissionError):
+                trace.run_file(d_run, "../secret.png")
+
+            # 2) Agent run with sampled frames & snapshot proprioception (no monitor_frames.jsonl).
+            a_run = root / "libero_1796000002_33334444"
+            (a_run / "environment" / "images").mkdir(parents=True)
+            (a_run / "environment" / "artifacts").mkdir(parents=True)
+            a_img = a_run / "environment" / "images" / "cam_0.png"
+            Image.new("RGB", (32, 32), (10, 90, 20)).save(a_img)
+            (a_run / "environment" / "artifacts" / "snap_0.json").write_text(json.dumps({
+                "state": {"arms": {"default": {"control_pose": {"position": [0.2, -0.1, 0.85]}, "gripper": 0.9}}},
+            }), encoding="utf-8")
+            (a_run / "result.json").write_text(json.dumps({
+                "instruction": "Custom agent task",
+                "episode_identity": {
+                    "task": "Default agent task",
+                    "environment": {"control_frequency_hz": 20.0},
+                },
+            }), encoding="utf-8")
+            (a_run / "monitor.json").write_text(json.dumps({
+                "started_at": 200.0,
+                "instruction": "Stale monitor instruction",
+                "default_instruction": "Default agent task",
+            }), encoding="utf-8")
+            (a_run / "trajectory.jsonl").write_text(json.dumps({
+                "type": "observation_sampled",
+                "native_step": 0,
+                "captured_at": 201.0,
+                "snapshot_ref": "environment/artifacts/snap_0.json",
+                "image_paths": {"agentview": "environment/images/cam_0.png"},
+            }) + "\n", encoding="utf-8")
+
+            a_trace = trace.build_trace(a_run)
+            self.assertEqual(a_trace["instruction"], "Custom agent task")
+            self.assertEqual(a_trace["default_instruction"], "Default agent task")
+            self.assertEqual(a_trace["control_hz"], 20.0)
+            self.assertEqual(len(a_trace["frames"]), 1)
+            self.assertEqual(a_trace["frames"][0]["cameras"]["agentview"], "environment/images/cam_0.png")
+            self.assertEqual(a_trace["frames"][0]["arms"]["default"]["position"], [0.2, -0.1, 0.85])
+
+    def test_workbench_runs_memoizes_and_tolerates_catalog_errors(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx in ("11111111", "22222222"):
+                run_dir = root / f"libero_179600000{idx[0]}_{idx}"
+                run_dir.mkdir(parents=True)
+                (run_dir / "result.json").write_text(json.dumps({
+                    "integration": "libero",
+                    "config": {"integration": "libero", "runtime_profile": "default"},
+                    "task_id": "libero_spatial/pick_bowl",
+                    "task_success": True,
+                }), encoding="utf-8")
+
+            # Run that already has both instruction and default_instruction should skip catalog lookup.
+            complete_dir = root / "libero_1796000003_33333333"
+            complete_dir.mkdir(parents=True)
+            (complete_dir / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "config": {"integration": "libero", "runtime_profile": "default"},
+                "task_id": "libero_spatial/other_task",
+                "instruction": "Custom task",
+                "task_success": None,
+                "episode_identity": {"task": "Default task"},
+            }), encoding="utf-8")
+
+            wb = service.Workbench(root)
+            calls: list[tuple[str, str, str]] = []
+
+            def fake_task_info(integration: str, profile: str, task: str):
+                calls.append((integration, profile, task))
+                return {"instruction": "Pick up the bowl"}
+
+            with patch.object(service.benchmarks, "task_info", side_effect=fake_task_info):
+                listed = wb.runs()
+            self.assertEqual(calls, [("libero", "default", "libero_spatial/pick_bowl")])
+            by_short = {r["short_id"]: r for r in listed}
+            self.assertEqual(by_short["11111111"]["instruction"], "Pick up the bowl")
+            self.assertEqual(by_short["22222222"]["default_instruction"], "Pick up the bowl")
+
+            with patch.object(service.benchmarks, "task_info", side_effect=RuntimeError("catalog offline")):
+                degraded = wb.runs()
+            self.assertEqual(len(degraded), 3)
+
+    def test_prepared_episode_finalize_forwards_custom_benchmark_instruction(self):
+        from evoab.envs.prepared_episode import Episode
+
+        seen: list[str | None] = []
+
+        class _FakeEnv:
+            uncertain = False
+
+            def attach_artifact_store(self, artifacts):
+                return SimpleNamespace(mirror_ref=lambda _: None)
+
+            def record(self, idx):
+                return {"state": {"native_steps": 0, "state_version": 0, "ended": False, "arms": {}}}
+
+            def finish(self, req):
+                seen.append(req.instruction)
+                return {"outcome": {"task_success": None if req.instruction else False, "native_steps": 4}}
+
+        desc = SimpleNamespace(
+            integration="libero",
+            task="Default task",
+            metadata={"instruction": "Default task"},
+            capabilities=(),
+            environment=SimpleNamespace(metadata={}, max_episode_steps=220, cameras=()),
+        )
+        with TemporaryDirectory() as tmp:
+            artifacts = SimpleNamespace(retain_images=True)
+            ep_default = Episode(_FakeEnv(), desc, Path(tmp), artifacts=artifacts)
+            ep_default.finalize(reason="agent_finished")
+
+            ep_custom = Episode(_FakeEnv(), desc, Path(tmp), artifacts=artifacts)
+            ep_custom.instruction = "Move bowl to the left"
+            ep_custom.finalize(reason="agent_finished")
+
+        self.assertEqual(seen, [None, "Move bowl to the left"])
+
+    def test_independent_vlm_verifier_and_workbench_projection(self):
+        from evoab.servers.verifier.model import evaluate as evaluate_verifier
+
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp).resolve() / "libero_1796000099_feed1234"
+            (run_dir / "environment" / "images").mkdir(parents=True)
+            img = run_dir / "environment" / "images" / "agentview_12.png"
+            Image.new("RGB", (32, 32), (80, 120, 160)).save(img)
+
+            sent_payloads: list[str] = []
+
+            class _FakeClient:
+                model = "vlm-judge"
+
+                def __init__(self, preset):
+                    self.preset = preset
+
+                def complete(self, messages):
+                    sent_payloads.append(messages[1]["content"][0]["text"])
+                    return SimpleNamespace(
+                        error=None,
+                        latency_s=0.4,
+                        content='```json\n{"result":"success","evidence":[4],"failure_reason":"Bowl is visibly moved left of plate.","lesson":"Visual check confirmed final placement."}\n```',
+                    )
+
+                def close(self):
+                    return None
+
+            samples = [{"event_seq": 4, "snapshot_ref": "snap_12.json", "native_step": 12, "image_paths": {"agentview": img}}]
+            native = {"task_success": None, "scene_outcome": {"task_success": False}, "native_steps": 12}
+            with patch("evoab.servers.verifier.model.ModelClient", _FakeClient):
+                verdict = evaluate_verifier(
+                    "judge-preset",
+                    {"instruction": "Move bowl left of plate", "episode_identity": {"task": "Default task"}},
+                    native,
+                    [],
+                    samples,
+                    max_camera_groups=4,
+                    images_per_request=12,
+                    native_event_seq=6,
+                    run_dir=run_dir,
+                )
+            self.assertEqual(verdict["result"], "success")
+            self.assertEqual(verdict["verdict_source"], "vlm")
+            self.assertEqual(verdict["backend"], "vlm")
+            self.assertEqual(verdict["evidence"], [{"event_seq": 4, "snapshot_ref": "snap_12.json"}])
+            self.assertNotIn("scene_outcome", sent_payloads[0])
+
+            # Confirm VLM success payloads with null failure_reason / lesson are accepted cleanly.
+            from evoab.servers.verifier.model import IndependentVerdict
+            parsed_null = IndependentVerdict.model_validate_json(
+                '{"result":"success","evidence":[4],"failure_reason":null,"lesson":null}'
+            )
+            self.assertEqual(parsed_null.failure_reason, "No failure observed.")
+            self.assertEqual(parsed_null.lesson, "")
+            with self.assertRaises(ValueError):
+                IndependentVerdict.model_validate_json(
+                    '{"result":"failure","evidence":[4],"failure_reason":null,"lesson":"try again"}'
+                )
+
+            # Persist trajectory with verification_completed and confirm Workbench projects VLM verdict & step link.
+            events = [
+                {
+                    "type": "observation_sampled",
+                    "event_seq": 4,
+                    "native_step": 12,
+                    "captured_at": 300.0,
+                    "snapshot_ref": "snap_12.json",
+                    "image_paths": {"agentview": str(img)},
+                },
+                {"type": "native_outcome", "event_seq": 6, "outcome": native},
+                {
+                    "type": "run_summary",
+                    "event_seq": 7,
+                    "summary": {
+                        "integration": "libero",
+                        "task_id": "libero_spatial/pick_bowl",
+                        "instruction": "Move bowl left of plate",
+                        "episode_identity": {"task": "Default task"},
+                        "verification": {"request_id": "req-1", "status": "pending"},
+                    },
+                },
+                {"type": "SessionClosed", "event_seq": 8, "task_success": None, "accepted": True, "failure_category": None},
+                {
+                    "type": "verification_completed",
+                    "event_seq": 9,
+                    "verification": {**verdict, "request_id": "req-1", "status": "completed"},
+                },
+            ]
+            (run_dir / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+            summary = runs.summarize_run(run_dir)
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["status"], "success")
+            self.assertEqual(summary["verdict_source"], "vlm")
+            self.assertTrue(summary["custom_instruction"])
+            self.assertEqual(summary["verification"]["result"], "success")
+
+            tr = trace.build_trace(run_dir)
+            self.assertEqual(tr["ending"]["verification"]["evidence"][0]["native_step"], 12)
+            self.assertEqual(tr["frames"][0]["event_seq"], 4)
+
+    def test_interrupted_status_verifying_state_and_native_instruction_precedence(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+
+            # 1) User-interrupted run reports status="interrupted" while preserving VLM verdict_source.
+            int_dir = root / "libero_1796000101_aaaa1111"
+            int_dir.mkdir(parents=True)
+            int_summary = {
+                "integration": "libero",
+                "task_id": "libero_spatial/pick_bowl",
+                "instruction": "Lift gripper 10cm",
+                "error": "Interrupted by user (Ctrl-C)",
+                "episode_identity": {"task": "Default task"},
+                "verification": {"request_id": "r1", "status": "pending"},
+            }
+            (int_dir / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                {"type": "run_summary", "event_seq": 1, "summary": int_summary},
+                {"type": "SessionClosed", "event_seq": 2, "task_success": None, "accepted": False},
+                {"type": "verification_completed", "event_seq": 3, "verification": {
+                    "request_id": "r1", "status": "completed", "backend": "vlm",
+                    "verdict_source": "vlm", "result": "failure",
+                }},
+            ]) + "\n", encoding="utf-8")
+            s_int = runs.summarize_run(int_dir)
+            self.assertEqual(s_int["status"], "interrupted")
+            self.assertEqual(s_int["verdict_source"], "vlm")
+            self.assertFalse(s_int["verifying"])
+
+            # 2) Pending verification with alive launch shows verifying=True & status="running"; dead launch does not.
+            pend_dir = root / "calvin_1796000102_bbbb2222"
+            pend_dir.mkdir(parents=True)
+            pend_summary = {
+                "integration": "calvin",
+                "task_id": "open_drawer",
+                "instruction": "Custom calvin task",
+                "episode_identity": {"task": "Open the drawer"},
+                "verification": {"request_id": "r2", "status": "pending"},
+            }
+            (pend_dir / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                {"type": "run_summary", "event_seq": 1, "summary": pend_summary},
+                {"type": "SessionClosed", "event_seq": 2, "task_success": None, "accepted": True},
+            ]) + "\n", encoding="utf-8")
+            s_alive = runs.summarize_run(pend_dir, launch={"alive": True, "id": "job-1"})
+            self.assertTrue(s_alive["verifying"])
+            self.assertEqual(s_alive["status"], "running")
+            s_dead = runs.summarize_run(pend_dir, launch={"alive": False, "id": "job-1"})
+            self.assertFalse(s_dead["verifying"])
+            self.assertEqual(s_dead["status"], "unverified")
+
+            # 3) Authoritative container native instruction prevents false custom_instruction on LIBERO-10 prefixes.
+            l10_dir = root / "libero_pro_1796000103_cccc3333"
+            l10_dir.mkdir(parents=True)
+            (l10_dir / "result.json").write_text(json.dumps({
+                "integration": "libero_pro",
+                "task_id": "libero_10/KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it",
+                "instruction": "put the yellow and white mug in the microwave and close it",
+                "task_success": False,
+                "accepted": True,
+                "episode_identity": {
+                    "task": "put the yellow and white mug in the microwave and close it",
+                    "metadata": {"instruction": "put the yellow and white mug in the microwave and close it"},
+                },
+            }), encoding="utf-8")
+            (l10_dir / "monitor.json").write_text(json.dumps({
+                "default_instruction": "KITCHEN SCENE6 put the yellow and white mug in the microwave and close it",
+            }), encoding="utf-8")
+            s_l10 = runs.summarize_run(l10_dir, launch={
+                "default_instruction": "KITCHEN SCENE6 put the yellow and white mug in the microwave and close it",
+                "custom_instruction": False,
+            })
+            self.assertFalse(s_l10["custom_instruction"])
+            self.assertEqual(
+                s_l10["default_instruction"],
+                "put the yellow and white mug in the microwave and close it",
+            )
+            tr_l10 = trace.build_trace(l10_dir)
+            self.assertEqual(
+                tr_l10["default_instruction"],
+                "put the yellow and white mug in the microwave and close it",
+            )
+
+            # 4) Nested finish inside run_program formats the inner finish status/summary instead of script args.
+            ending = trace._ending(
+                l10_dir,
+                {"task_success": True},
+                {"native_steps": 4},
+                [{"index": 0, "calls": [], "complete": True}],
+                [{
+                    "round": 0,
+                    "name": "run_program",
+                    "arguments": {"script": "finish(status='success', summary='Done')"},
+                    "nested": [{"name": "finish", "arguments": {"status": "success", "summary": "Placed bowl cleanly"}}],
+                }],
+                220,
+                [],
+            )
+            self.assertTrue(any("Placed bowl cleanly" in line and "成功" in line for line in ending["chain"]))
+
+            # 5) Interrupted in-process verification updates session result to failed/exit_code=1 before re-raising.
+            from uuid import uuid4
+            from evoab.servers.verifier.contracts import VerificationJob
+            from evoab.session import RunResult, _run_post_seal_verification
+
+            intr_dir = root / "libero_1796000104_dddd4444"
+            intr_dir.mkdir(parents=True)
+            req_id = uuid4()
+            (intr_dir / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                {"type": "run_summary", "event_seq": 1, "summary": {
+                    "integration": "libero",
+                    "verification": {"request_id": str(req_id), "status": "pending", "preset": "judge"},
+                }},
+                {"type": "SessionClosed", "event_seq": 2, "task_success": None, "accepted": True},
+            ]) + "\n", encoding="utf-8")
+            job = VerificationJob.for_session(intr_dir, req_id)
+            initial = RunResult(intr_dir, {"verification": {"request_id": str(req_id), "status": "pending"}}, 0)
+            updates: list[RunResult] = []
+            with (
+                patch("evoab.servers.verifier.server.process_job", side_effect=KeyboardInterrupt()),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                _run_post_seal_verification(
+                    initial,
+                    job,
+                    SimpleNamespace(verifier_url=None, verifier_model="judge", verifier_timeout_s=30),
+                    on_update=updates.append,
+                )
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(updates[0].exit_code, 1)
+            self.assertEqual(updates[0].record["verification"]["status"], "failed")
+
+            # 6) Failed in-process verification whose append_verification raises OSError keeps failed fallback (not pending).
+            fail_dir = root / "libero_1796000105_eeee5555"
+            fail_dir.mkdir(parents=True)
+            req_id2 = uuid4()
+            (fail_dir / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                {"type": "run_summary", "event_seq": 1, "summary": {
+                    "integration": "libero",
+                    "verification": {"request_id": str(req_id2), "status": "pending", "preset": "judge"},
+                }},
+                {"type": "SessionClosed", "event_seq": 2, "task_success": None, "accepted": True},
+            ]) + "\n", encoding="utf-8")
+            job2 = VerificationJob.for_session(fail_dir, req_id2)
+            initial2 = RunResult(fail_dir, {"verification": {"request_id": str(req_id2), "status": "pending"}}, 0)
+            with (
+                patch("evoab.servers.verifier.server.process_job", side_effect=RuntimeError("boom")),
+                patch("evoab.records.artifacts.trajectory.append_verification", side_effect=OSError("disk full")),
+            ):
+                res2 = _run_post_seal_verification(
+                    initial2,
+                    job2,
+                    SimpleNamespace(verifier_url=None, verifier_model="judge", verifier_timeout_s=30),
+                )
+            self.assertEqual(res2.exit_code, 1)
+            self.assertEqual(res2.record["verification"]["status"], "failed")
+
+    def test_studio_serves_v2_shell_and_static_assets(self):
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+
+        with TemporaryDirectory() as tmp:
+            app = create_app(Path(tmp))
+            with TestClient(app) as client:
+                home = client.get("/")
+                self.assertEqual(home.status_code, 200)
+                self.assertNotIn("btnTheme", home.text)
+                self.assertIn('id="sidebarFilter"', home.text)
+                for asset in ("studio.css", "steps.js", "stage.js", "app.js"):
+                    self.assertIn(f"/static/{asset}?v=", home.text)
+                    res = client.get(f"/static/{asset}")
+                    self.assertEqual(res.status_code, 200, asset)
+                    if asset == "studio.css":
+                        self.assertNotIn('[data-theme="dark"]', res.text)
+                self.assertEqual(client.get("/static/layout.css").status_code, 200)
+
+    def test_run_archive_unarchive_and_permanent_delete_workbench_http_and_cli(self):
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+        from evoab.apps.workbench import recordings
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runs"
+            root.mkdir()
+            external = Path(tmp) / "external_keep"
+            external.mkdir()
+            (external / "important.txt").write_text("keep", encoding="utf-8")
+
+            # 1) Create a finished run with images, a matching launch record and a cached video.
+            r1 = root / "libero_1796000200_1111aaaa"
+            (r1 / "environment" / "images").mkdir(parents=True)
+            img0 = r1 / "environment" / "images" / "f0.png"
+            img1 = r1 / "environment" / "images" / "f1.png"
+            Image.new("RGB", (32, 32), (20, 40, 80)).save(img0)
+            Image.new("RGB", (32, 32), (30, 50, 90)).save(img1)
+            (r1 / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/pick_bowl",
+                "suite": "libero_spatial",
+                "instruction": "Pick up the bowl",
+                "task_success": True,
+                "elapsed_s": 12.0,
+                "steps": 10,
+                "episode_identity": {"environment": {"control_frequency_hz": 20}},
+            }), encoding="utf-8")
+            (r1 / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                {"type": "observation_sampled", "native_step": 0, "captured_at": 1.0,
+                 "image_paths": {"agentview": "environment/images/f0.png"}},
+                {"type": "observation_sampled", "native_step": 8, "captured_at": 1.4,
+                 "image_paths": {"agentview": "environment/images/f1.png"}},
+            ]) + "\n", encoding="utf-8")
+            studio_dir = root / runs.STUDIO_DIR
+            studio_dir.mkdir(parents=True)
+            lid = "libero_1796000200_1111aaaa"
+            (studio_dir / f"{lid}.json").write_text(json.dumps({
+                "launch_id": lid,
+                "pid": 99999999,
+                "started_at": 1796000200,
+                "integration": "libero",
+                "task": "libero_spatial/pick_bowl",
+                "instruction": "Pick up the bowl",
+            }), encoding="utf-8")
+            (studio_dir / f"{lid}.log").write_text(f"Replay later: evoab replay {r1}\n", encoding="utf-8")
+            cache_dir = studio_dir / "video-cache"
+            cache_dir.mkdir(parents=True)
+            tracks = recordings.sources(r1, runs_root=root)
+            cached_mp4 = recordings.video_path(tracks["agentview"], cache_dir)
+            cached_mp4.write_bytes(b"fake-mp4-bytes")
+
+            # 2) Create a second finished run (nested inside an experiment folder) and an external symlink (must be ignored).
+            exp_dir = root / "exp_group"
+            r2 = exp_dir / "calvin_1796000210_2222bbbb"
+            r2.mkdir(parents=True)
+            (r2 / "result.json").write_text(json.dumps({
+                "integration": "calvin",
+                "task_id": "open_drawer",
+                "instruction": "Open the drawer",
+                "task_success": False,
+                "elapsed_s": 5.0,
+            }), encoding="utf-8")
+            link_run = root / "linked_1796000215_3333cccc"
+            (external / "result.json").write_text(json.dumps({
+                "integration": "calvin",
+                "task_id": "turn_on_led",
+                "instruction": "Turn on LED",
+                "task_success": True,
+                "elapsed_s": 3.0,
+            }), encoding="utf-8")
+            link_run.symlink_to(external)
+
+            # 2b) Create a failed launch with no run_dir so pending-launch archive/delete is covered too.
+            failed_lid = "calvin_1796000218_5555eeee"
+            (studio_dir / f"{failed_lid}.json").write_text(json.dumps({
+                "launch_id": failed_lid,
+                "pid": 99999998,
+                "started_at": 1796000218,
+                "integration": "calvin",
+                "task": "open_drawer",
+                "instruction": "Failed launch",
+            }), encoding="utf-8")
+            (studio_dir / f"{failed_lid}.log").write_text("boom\n", encoding="utf-8")
+
+            # 3) Create a running (live) launch record to verify 409 guardrails.
+            live_lid = "libero_1796000220_4444dddd"
+            (studio_dir / f"{live_lid}.json").write_text(json.dumps({
+                "launch_id": live_lid,
+                "pid": os.getpid(),
+                "started_at": 1796000220,
+                "integration": "libero",
+                "task": "libero_spatial/pick_bowl",
+                "instruction": "Live run",
+            }), encoding="utf-8")
+            (studio_dir / f"{live_lid}.log").write_text("starting...\n", encoding="utf-8")
+
+            # 4) Create a movie-only parent run containing a nested child run to verify parent deletion is refused.
+            bundle = root / "bundle_parent"
+            (bundle / "videos").mkdir(parents=True)
+            (bundle / "videos" / "clip.mp4").write_bytes(b"fake-video")
+            nested_child = bundle / "child_run"
+            nested_child.mkdir(parents=True)
+            (nested_child / "result.json").write_text(json.dumps({
+                "integration": "calvin",
+                "task_id": "open_drawer",
+                "task_success": True,
+            }), encoding="utf-8")
+
+            # 5) Create colliding `foo` (key="run/foo") and `run/foo` (directory="run/foo") to verify exact key priority.
+            flat_foo = root / "foo"
+            flat_foo.mkdir()
+            (flat_foo / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/t1",
+                "task_success": True,
+            }), encoding="utf-8")
+            nested_foo = root / "run" / "foo"
+            nested_foo.mkdir(parents=True)
+            (nested_foo / "result.json").write_text(json.dumps({
+                "integration": "libero",
+                "task_id": "libero_spatial/t2",
+                "task_success": True,
+            }), encoding="utf-8")
+
+            app = create_app(root)
+
+            # Starlette < 0.44 does not accept TestClient(client=...); set loopback client in ASGI scope.
+            class _LoopbackASGI:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope.get("type") in ("http", "websocket"):
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await self._inner(scope, receive, send)
+
+            with TestClient(_LoopbackASGI(app), base_url="http://127.0.0.1:8770") as client:
+                with patch.object(runs.jobs, "is_running", side_effect=lambda rec: rec.get("launch_id") == live_lid):
+                    # Archive r1 via HTTP API.
+                    key1 = f"run/{r1.name}"
+                    res = client.post("/api/runs/archive", json={"key": key1, "archived": True})
+                    self.assertEqual(res.status_code, 200, res.text)
+                    self.assertTrue(res.json()["archived"])
+                    self.assertTrue(r1.is_dir())  # Archive never removes disk artifacts.
+
+                    listing = client.get("/api/runs").json()
+                    # .studio/archived.json must never be misread as a pending launch record.
+                    self.assertTrue(all(item.get("id") or item.get("launch_id") for item in listing["runs"]))
+                    by_key = {item["key"]: item for item in listing["runs"]}
+                    r2_item = next(item for item in listing["runs"] if item.get("directory") == "exp_group/calvin_1796000210_2222bbbb")
+                    self.assertTrue(by_key[key1]["archived"])
+                    self.assertFalse(r2_item["archived"])
+                    # External symlinks are never exposed or deletable as runs.
+                    self.assertNotIn(f"run/{link_run.name}", by_key)
+                    # Archived runs remain counted in overall usage totals.
+                    self.assertGreaterEqual(listing["totals"]["overall"]["runs"], 3)
+
+                    # CLI list filtering: active by default, --archived, --all.
+                    bench = service.Workbench(root)
+                    parser = wb_cli.build_parser()
+                    args_default = parser.parse_args(["runs", "list", "--runs-root", str(root)])
+                    args_arch = parser.parse_args(["runs", "list", "--runs-root", str(root), "--archived"])
+                    args_all = parser.parse_args(["runs", "list", "--runs-root", str(root), "--all"])
+                    self.assertFalse(args_default.archived)
+                    self.assertTrue(args_arch.archived)
+                    self.assertTrue(args_all.all)
+
+                    # Restore r1 via CLI handler.
+                    wb_cli._runs_archive(bench, parser.parse_args(["runs", "unarchive", r1.name]))
+                    self.assertFalse(bench.find_run(r1.name)["archived"])
+                    wb_cli._runs_archive(bench, parser.parse_args(["runs", "archive", r1.name]))
+                    self.assertTrue(bench.find_run(r1.name)["archived"])
+
+                    # Live run cannot be archived or deleted (HTTP 409).
+                    live_key = f"launch/{live_lid}"
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": live_key, "archived": True}).status_code,
+                        409,
+                    )
+                    self.assertEqual(client.delete(f"/api/runs?key={live_key}").status_code, 409)
+
+                    # Non-loopback host rejected (HTTP 403).
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": key1, "archived": False},
+                                    headers={"Host": "example.com"}).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.delete(f"/api/runs?key={key1}", headers={"Host": "example.com"}).status_code,
+                        403,
+                    )
+
+                    # Disk usage reports accurate bytes matching actual deletion (including cached preview video).
+                    usage = client.get(f"/api/runs/disk-usage?key={key1}")
+                    self.assertEqual(usage.status_code, 200, usage.text)
+                    expected_bytes = usage.json()["bytes"]
+                    self.assertGreater(expected_bytes, 0)
+                    self.assertFalse(usage.json()["running"])
+
+                    # Canonical key `run/foo` resolves unambiguously to flat `foo` despite sibling `run/foo` directory.
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": "run/foo", "archived": True}).status_code,
+                        200,
+                    )
+                    self.assertTrue(bench.find_run("run/foo")["archived"])
+                    self.assertFalse(bench.find_run(next(
+                        r["key"] for r in bench.runs() if r.get("directory") == "run/foo"
+                    ))["archived"])
+
+                    # Deleting a directory containing nested runs is refused (HTTP 409) without removing child runs.
+                    self.assertEqual(client.delete("/api/runs?key=run/bundle_parent").status_code, 409)
+                    self.assertTrue(nested_child.is_dir())
+
+                    # CLI delete refuses without --yes.
+                    with self.assertRaisesRegex(ValueError, "--yes"):
+                        wb_cli._runs_delete(bench, parser.parse_args(["runs", "delete", r1.name]))
+                    self.assertTrue(r1.is_dir())
+
+                    # Permanent delete removes run dir, launch json/log, cached mp4, and archive entry.
+                    deleted = client.delete(f"/api/runs?key={key1}")
+                    self.assertEqual(deleted.status_code, 200, deleted.text)
+                    self.assertEqual(deleted.json()["freed_bytes"], expected_bytes)
+                    self.assertFalse(r1.exists())
+                    self.assertFalse((studio_dir / f"{lid}.json").exists())
+                    self.assertFalse((studio_dir / f"{lid}.log").exists())
+                    self.assertFalse(cached_mp4.exists())
+                    self.assertNotIn(key1, runs.load_archived(root))
+                    self.assertTrue(r2.is_dir())
+
+                    # Deleting a nested run removes only that run directory and keeps its parent experiment folder.
+                    r2_del = client.delete(f"/api/runs?key={r2_item['key']}")
+                    self.assertEqual(r2_del.status_code, 200, r2_del.text)
+                    self.assertFalse(r2.exists())
+                    self.assertTrue(exp_dir.is_dir())
+
+                    # Archiving then deleting a failed pending launch cleans up its .studio files.
+                    failed_key = f"launch/{failed_lid}"
+                    self.assertEqual(
+                        client.post("/api/runs/archive", json={"key": failed_key, "archived": True}).status_code,
+                        200,
+                    )
+                    self.assertEqual(client.delete(f"/api/runs?key={failed_key}").status_code, 200)
+                    self.assertFalse((studio_dir / f"{failed_lid}.json").exists())
+                    self.assertFalse((studio_dir / f"{failed_lid}.log").exists())
+                    self.assertNotIn(failed_key, runs.load_archived(root))
+
+                    # External symlink target stays untouched and cannot be deleted via API.
+                    self.assertEqual(client.delete(f"/api/runs?key=run/{link_run.name}").status_code, 404)
+                    self.assertTrue((external / "important.txt").is_file())
+
+                    # An external symlink for .studio/video-cache must never be sized or deleted.
+                    ext_cache = Path(tmp) / "external_video_cache"
+                    ext_cache.mkdir()
+                    r_cache_test = root / "libero_1796000400_5555eeee"
+                    (r_cache_test / "environment" / "images").mkdir(parents=True)
+                    (r_cache_test / "result.json").write_text(json.dumps({
+                        "integration": "libero",
+                        "task_id": "libero_spatial/cache_test",
+                        "task_success": True,
+                        "episode_identity": {"environment": {"control_frequency_hz": 20}},
+                    }), encoding="utf-8")
+                    (r_cache_test / "environment" / "images" / "f0.png").write_bytes(b"fake-png-ext-0")
+                    (r_cache_test / "environment" / "images" / "f1.png").write_bytes(b"fake-png-ext-1")
+                    (r_cache_test / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                        {"type": "observation_sampled", "native_step": 0, "captured_at": 1.0,
+                         "image_paths": {"agentview": "environment/images/f0.png"}},
+                        {"type": "observation_sampled", "native_step": 8, "captured_at": 1.4,
+                         "image_paths": {"agentview": "environment/images/f1.png"}},
+                    ]) + "\n", encoding="utf-8")
+                    import shutil as _shutil
+                    vc_dir = studio_dir / "video-cache"
+                    if vc_dir.is_dir():
+                        _shutil.rmtree(vc_dir)
+                    vc_dir.symlink_to(ext_cache)
+                    ext_src = recordings.sources(r_cache_test, runs_root=root.resolve())["agentview"]
+                    ext_mp4 = recordings.video_path(ext_src, ext_cache)
+                    ext_mp4.write_bytes(b"outside-cache-video-data" * 50)
+                    ext_usage = client.get(f"/api/runs/disk-usage?key=run/{r_cache_test.name}").json()["bytes"]
+                    self.assertEqual(ext_usage, runs.tree_size_bytes(r_cache_test))
+                    self.assertEqual(client.delete(f"/api/runs?key=run/{r_cache_test.name}").status_code, 200)
+                    self.assertTrue(ext_mp4.is_file())
+
+    def test_bddl_object_extraction_and_calvin_static_objects(self):
+        from evoab.envs.calvin.preview import SCENE_D_OBJECTS
+        from evoab.envs.libero.preview import parse_bddl_objects
+
+        sample_bddl = """
+        (define (problem LIBERO_Kitchen_Tabletop_Manipulation)
+          (:fixtures
+            main_table - table ; boilerplate table excluded
+            kitchen_table - kitchen_table
+            wooden_cabinet_1 - wooden_cabinet
+            flat_stove_1 - flat_stove
+          )
+          (:objects
+            akita_black_bowl_1 akita_black_bowl_2 - akita_black_bowl
+            cookies_1 - cookies
+            glazed_rim_porcelain_ramekin_1 - glazed_rim_porcelain_ramekin
+            plate_1 - plate
+          )
+        )
+        """
+        parsed = parse_bddl_objects(sample_bddl)
+        by_id = {o["id"]: o for o in parsed}
+        self.assertNotIn("table", by_id)
+        self.assertNotIn("kitchen_table", by_id)
+        self.assertEqual(by_id["akita_black_bowl"], {"id": "akita_black_bowl", "label": "black bowl", "count": 2, "kind": "object"})
+        self.assertEqual(by_id["glazed_rim_porcelain_ramekin"]["label"], "ramekin")
+        self.assertEqual(by_id["wooden_cabinet"]["kind"], "fixture")
+        self.assertEqual(by_id["flat_stove"]["label"], "stove")
+        self.assertGreaterEqual(len(SCENE_D_OBJECTS), 5)
+        self.assertTrue(any(o["id"] == "drawer" for o in SCENE_D_OBJECTS))
+
+    def test_scene_preview_cache_http_routes_and_background_worker(self):
+        import time
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+        from evoab.apps.workbench import benchmarks, scene_previews
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            runs_root = tmp_path / "runs"
+            runs_root.mkdir()
+            rt_root = tmp_path / "runtime-libero"
+            rt_root.mkdir()
+            calvin_root = tmp_path / "runtime-calvin"
+            calvin_root.mkdir()
+
+            t1 = "libero_spatial/pick_bowl"
+            t2 = "libero_spatial/put_bowl"
+            t3 = "libero_object/pick_milk"
+            libero_rt = benchmarks.PreparedRuntime(
+                integration="libero",
+                profile="default",
+                root=rt_root,
+                prepared_at=1796000000.0,
+                package_version="0.1.0",
+                tasks={
+                    t1: {"task": t1, "suite": "libero_spatial", "instruction": "Pick the black bowl", "max_steps": 220, "embodiment": "Franka Panda"},
+                    t2: {"task": t2, "suite": "libero_spatial", "instruction": "Put the bowl on stove", "max_steps": 220, "embodiment": "Franka Panda"},
+                    t3: {"task": t3, "suite": "libero_object", "instruction": "Pick the milk", "max_steps": 280, "embodiment": "Franka Panda"},
+                },
+                validation={},
+                python="docker://evoab/libero:env-test#/opt/conda/bin/python|code",
+                recipe_digest="abc",
+                native_root=Path("/app/libero"),
+                container={"image": "evoab/libero:env-test", "gpu": True},
+            )
+            calvin_rt = benchmarks.PreparedRuntime(
+                integration="calvin",
+                profile="default",
+                root=calvin_root,
+                prepared_at=1796000000.0,
+                package_version="0.1.0",
+                tasks={"open_drawer": {"task": "open_drawer", "suite": "calvin", "instruction": "Open the drawer", "max_steps": 360}},
+                validation={},
+                python="docker://evoab/calvin:env-test#/opt/conda/envs/calvin/bin/python|code",
+                recipe_digest="def",
+                native_root=Path("/app/calvin/calvin_env"),
+                container={"image": "evoab/calvin:env-test", "gpu": True},
+            )
+
+            # Pre-seed t1 cache on disk.
+            t1_dir = rt_root / "scene_previews" / scene_previews.task_preview_key(t1)
+            t1_dir.mkdir(parents=True)
+            (t1_dir / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0SCENE_T1")
+            (t1_dir / "wrist.jpg").write_bytes(b"\xff\xd8\xff\xe0WRIST_T1")
+            (t1_dir / "meta.json").write_text(json.dumps({
+                "task": t1,
+                "cameras": ["scene", "wrist"],
+                "objects": [{"id": "akita_black_bowl", "label": "black bowl", "count": 2, "kind": "object"}],
+            }), encoding="utf-8")
+
+            fresh_mgr = scene_previews.ScenePreviewManager()
+            app = create_app(runs_root)
+
+            class _LoopbackASGI:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope.get("type") in ("http", "websocket"):
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await self._inner(scope, receive, send)
+
+            def _fake_runtimes():
+                return {("libero", "default"): libero_rt, ("calvin", "default"): calvin_rt}
+
+            class _FakeProc:
+                def __init__(self, cmd, **_kwargs):
+                    self.cmd = cmd
+                    idx = cmd.index("--output-dir") + 1
+                    out = Path(cmd[idx])
+                    t_idx = cmd.index("--tasks-json") + 1
+                    batch = json.loads(cmd[t_idx])
+                    lines = []
+                    for tid in batch:
+                        d = out / scene_previews.task_preview_key(tid)
+                        d.mkdir(parents=True, exist_ok=True)
+                        (d / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0RENDERED_" + tid.encode())
+                        (d / "wrist.jpg").write_bytes(b"\xff\xd8\xff\xe0WRIST_" + tid.encode())
+                        (d / "meta.json").write_text(json.dumps({
+                            "task": tid,
+                            "cameras": ["scene", "wrist"],
+                            "objects": [{"id": "milk", "label": "milk", "count": 1, "kind": "object"}],
+                            "complete": True,
+                        }), encoding="utf-8")
+                        lines.append(f"PREVIEW_DONE {tid}\n")
+                    self.stdout = iter(lines)
+
+                def wait(self):
+                    return 0
+
+            with (
+                patch.object(benchmarks, "preferred_runtimes", side_effect=_fake_runtimes),
+                patch.object(scene_previews, "manager", return_value=fresh_mgr),
+                patch("shutil.which", return_value="/usr/bin/docker"),
+                patch("subprocess.Popen", side_effect=_FakeProc) as mock_popen,
+            ):
+                with TestClient(_LoopbackASGI(app), base_url="http://127.0.0.1:8770") as client:
+                    # 1) Task list enriches cached LIBERO preview URLs + objects and CALVIN static objects.
+                    rows = client.get("/api/benchmarks/libero/default/tasks").json()
+                    by_task = {r["task"]: r for r in rows}
+                    self.assertIn("preview_url", by_task[t1])
+                    self.assertIn("wrist_preview_url", by_task[t1])
+                    self.assertEqual(by_task[t1]["scene_objects"][0]["id"], "akita_black_bowl")
+                    self.assertNotIn("preview_url", by_task[t2])
+
+                    calvin_rows = client.get("/api/benchmarks/calvin/default/tasks").json()
+                    self.assertTrue(any(o["id"] == "drawer" for o in calvin_rows[0]["scene_objects"]))
+
+                    # 2) Image serving route returns JPEG + nosniff; rejects invalid camera and missing tasks.
+                    img = client.get(f"/api/benchmarks/libero/default/previews/{t1}?camera=scene")
+                    self.assertEqual(img.status_code, 200)
+                    self.assertEqual(img.headers["content-type"], "image/jpeg")
+                    self.assertEqual(img.headers.get("x-content-type-options"), "nosniff")
+                    self.assertTrue(img.content.startswith(b"\xff\xd8\xff\xe0SCENE_T1"))
+                    self.assertEqual(client.get(f"/api/benchmarks/libero/default/previews/{t1}?camera=wrist").status_code, 200)
+                    self.assertEqual(client.get(f"/api/benchmarks/libero/default/previews/{t1}?camera=invalid").status_code, 422)
+                    self.assertEqual(client.get(f"/api/benchmarks/libero/default/previews/{t2}?camera=scene").status_code, 404)
+
+                    # 3) Status and ensure route guards (loopback 403, invalid input 422).
+                    st0 = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertTrue(st0["supported"])
+                    self.assertEqual(st0["cached"], 1)
+                    self.assertEqual(st0["task_count"], 3)
+                    self.assertEqual(
+                        client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": [t2]},
+                                    headers={"Host": "example.com"}).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": ["libero_spatial/nope"]}).status_code,
+                        422,
+                    )
+
+                    # 4) Ensure renders uncached suite task via mocked container and updates cache + objects.
+                    res = client.post("/api/benchmarks/libero/default/previews/ensure", json={"suite": "libero_spatial"})
+                    self.assertEqual(res.status_code, 200, res.text)
+                    deadline = time.time() + 5.0
+                    st = res.json()
+                    while st["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertFalse(st["running"])
+                    self.assertEqual(st["cached"], 2)
+                    self.assertEqual(st["done"], 1)
+                    self.assertEqual(st["total"], 1)
+                    self.assertIsNone(st["error"])
+                    self.assertEqual(client.get(f"/api/benchmarks/libero/default/previews/{t2}?camera=scene").status_code, 200)
+
+                    # 5) force=True re-renders even an already-cached task.
+                    prev_calls = mock_popen.call_count
+                    res_force = client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": [t1], "force": True})
+                    self.assertEqual(res_force.status_code, 200)
+                    deadline = time.time() + 5.0
+                    st_f = res_force.json()
+                    while st_f["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st_f = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertGreater(mock_popen.call_count, prev_calls)
+                    self.assertTrue(client.get(f"/api/benchmarks/libero/default/previews/{t1}?camera=scene").content.startswith(b"\xff\xd8\xff\xe0RENDERED_"))
+
+                    # 6) CALVIN command uses evoab.envs.calvin.preview and benchmark-root=/app/calvin.
+                    calvin_cmd = fresh_mgr._build_container_command(calvin_rt, ["open_drawer"], calvin_root / "scene_previews")
+                    self.assertIn("evoab.envs.calvin.preview", calvin_cmd)
+                    self.assertIn("/app/calvin", calvin_cmd)
+
+                    # 7) Partial cache (scene.jpg without wrist.jpg/meta.json) is treated as uncached in both status and /tasks, and re-rendered on normal ensure.
+                    t3_dir = rt_root / "scene_previews" / scene_previews.task_preview_key(t3)
+                    t3_dir.mkdir(parents=True, exist_ok=True)
+                    (t3_dir / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0PARTIAL_ONLY")
+                    self.assertEqual(client.get("/api/benchmarks/libero/default/previews/status").json()["cached"], 2)
+                    partial_rows = {r["task"]: r for r in client.get("/api/benchmarks/libero/default/tasks").json()}
+                    self.assertNotIn("preview_url", partial_rows[t3])
+                    res_partial = client.post("/api/benchmarks/libero/default/previews/ensure", json={"tasks": [t3]})
+                    self.assertEqual(res_partial.status_code, 200)
+                    deadline = time.time() + 5.0
+                    st_p = res_partial.json()
+                    while st_p["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st_p = client.get("/api/benchmarks/libero/default/previews/status").json()
+                    self.assertFalse(st_p["running"])
+                    self.assertEqual(st_p["cached"], 3)
+                    self.assertTrue(client.get(f"/api/benchmarks/libero/default/previews/{t3}?camera=wrist").status_code == 200)
+
+                    # 8) Worker mkdir failure clears running=False, records error, and allows subsequent retry.
+                    err_mgr = scene_previews.ScenePreviewManager()
+                    err_rt_root = tmp_path / "runtime-mkdir-fail"
+                    err_rt_root.mkdir()
+                    err_rt = benchmarks.PreparedRuntime(
+                        integration="libero",
+                        profile="alt",
+                        root=err_rt_root,
+                        prepared_at=1796000000.0,
+                        package_version="0.1.0",
+                        tasks={t1: libero_rt.tasks[t1]},
+                        validation={},
+                        python=libero_rt.python,
+                        recipe_digest="abc",
+                        native_root=libero_rt.native_root,
+                        container=libero_rt.container,
+                    )
+                    orig_mkdir = Path.mkdir
+                    def _fail_preview_mkdir(self_p, *a, **kw):
+                        if self_p.name == "scene_previews":
+                            raise PermissionError("read-only preview dir")
+                        return orig_mkdir(self_p, *a, **kw)
+                    with patch.object(Path, "mkdir", autospec=True, side_effect=_fail_preview_mkdir):
+                        st_err = err_mgr.ensure(err_rt, [t1])
+                        deadline = time.time() + 5.0
+                        while st_err["running"] and time.time() < deadline:
+                            time.sleep(0.05)
+                            st_err = err_mgr.status(err_rt)
+                    self.assertFalse(st_err["running"])
+                    self.assertIn("read-only", st_err["error"] or "")
+                    # Once filesystem error is gone, retry succeeds cleanly.
+                    st_retry = err_mgr.ensure(err_rt, [t1])
+                    deadline = time.time() + 5.0
+                    while st_retry["running"] and time.time() < deadline:
+                        time.sleep(0.05)
+                        st_retry = err_mgr.status(err_rt)
+                    self.assertFalse(st_retry["running"])
+                    self.assertIsNone(st_retry["error"])
+                    self.assertEqual(st_retry["cached"], 1)
+
+                    # 8b) Watchdog timeout kills hung container by name, clears running=False, and reports timeout error.
+                    import threading as _threading
+                    from evoab.envs.docker import container as _docker_container
+
+                    hung_mgr = scene_previews.ScenePreviewManager()
+                    hung_root = tmp_path / "runtime-hung"
+                    hung_root.mkdir()
+                    hung_rt = benchmarks.PreparedRuntime(
+                        integration="libero",
+                        profile="hung",
+                        root=hung_root,
+                        prepared_at=1796000000.0,
+                        package_version="0.1.0",
+                        tasks={t1: libero_rt.tasks[t1]},
+                        validation={},
+                        python=libero_rt.python,
+                        recipe_digest="abc",
+                        native_root=libero_rt.native_root,
+                        container=libero_rt.container,
+                    )
+                    removed_names: list[str] = []
+
+                    class _HungProc:
+                        def __init__(self, cmd, **_kwargs):
+                            self.cmd = cmd
+                            self._killed = _threading.Event()
+                            self.stdout = self._iter_lines()
+
+                        def _iter_lines(self):
+                            self._killed.wait(timeout=5.0)
+                            if False:
+                                yield ""
+
+                        def kill(self):
+                            self._killed.set()
+
+                        def wait(self):
+                            self._killed.wait(timeout=5.0)
+                            return -9
+
+                    with (
+                        patch.object(hung_mgr, "_batch_timeout_s", return_value=0.05),
+                        patch.object(_docker_container, "remove", side_effect=lambda n: removed_names.append(n)),
+                        patch("subprocess.Popen", side_effect=_HungProc),
+                    ):
+                        st_h = hung_mgr.ensure(hung_rt, [t1])
+                        deadline = time.time() + 5.0
+                        while st_h["running"] and time.time() < deadline:
+                            time.sleep(0.05)
+                            st_h = hung_mgr.status(hung_rt)
+                    self.assertFalse(st_h["running"])
+                    self.assertIn("timed out", st_h["error"] or "")
+                    self.assertEqual(len(removed_names), 1)
+                    self.assertTrue(removed_names[0].startswith("evoab-preview-libero-"))
+
+                    # 9) External symlink for scene_previews is strictly refused.
+                    ext_dir = tmp_path / "outside_previews"
+                    ext_dir.mkdir()
+                    ext_task = ext_dir / scene_previews.task_preview_key("open_drawer")
+                    ext_task.mkdir()
+                    (ext_task / "scene.jpg").write_bytes(b"\xff\xd8\xff\xe0OUTSIDE")
+                    (calvin_root / "scene_previews").symlink_to(ext_dir)
+                    self.assertEqual(client.get("/api/benchmarks/calvin/default/previews/open_drawer").status_code, 404)
+                    self.assertFalse(client.get("/api/benchmarks/calvin/default/previews/status").json()["supported"])
+
+    def test_recording_hook_live_state_and_streaming(self):
+        import asyncio
+        from nanobot.events import ContextCompactionEvent, RetryStatusEvent
+        from evoab.agent.calls import RecordingHook
+
+        with TemporaryDirectory() as tmp:
+            agent_dir = Path(tmp) / "agent"
+            hook = RecordingHook(agent_dir, model="gemini-3-8-flash", reasoning_effort="low")
+            self.assertTrue(hook.wants_streaming())
+            # Must not trigger nanobot's expensive full-transcript deepcopy snapshots.
+            self.assertFalse(hook.has_run_hooks())
+
+            async def exercise():
+                ctx = SimpleNamespace(
+                    iteration=0,
+                    messages=[
+                        {"role": "system", "content": "Robot rules"},
+                        {"role": "user", "content": [{"type": "text", "text": "Close microwave"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]},
+                    ],
+                    response=None,
+                    tool_calls=[],
+                    tool_events=[],
+                    stop_reason=None,
+                    error=None,
+                )
+                await hook.before_iteration(ctx)
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "preparing")
+                self.assertEqual(snap["iteration"], 0)
+                self.assertEqual(snap["input_summary"]["images"], 1)
+                self.assertFalse(hook.path.exists())
+
+                await hook.before_model_request()
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "thinking")
+                self.assertIsNotNone(snap["model_started_at"])
+
+                await hook.observe_runner_event(RetryStatusEvent(state="waiting", attempt=2, max_attempts=4, error_kind="rate_limit"))
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["retry"]["state"], "waiting")
+                self.assertEqual(snap["retry"]["attempt"], 2)
+
+                await hook.observe_runner_event(RetryStatusEvent(state="recovered", attempt=2, max_attempts=4, error_kind="rate_limit"))
+                await hook.observe_runner_event(ContextCompactionEvent(compaction_id="c1", phase="started"))
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "compacting")
+                await hook.observe_runner_event(ContextCompactionEvent(compaction_id="c1", phase="succeeded"))
+
+                await hook.emit_reasoning("Step 1: inspect the microwave door handle.")
+                await hook.emit_reasoning_end()
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "streaming_reasoning")
+                self.assertIn("microwave door handle", snap["streaming_reasoning"])
+                self.assertGreater(snap["streaming_reasoning_chars"], 20)
+
+                tc1 = SimpleNamespace(id="call_1", name="capture_scene", arguments={"cameras": ["agentview"]})
+                tc2 = SimpleNamespace(id="call_2", name="move", arguments={"position": [0.1, 0.2, 0.9]})
+                ctx.tool_calls = [tc1, tc2]
+                ctx.response = SimpleNamespace(
+                    content="",
+                    reasoning_content="Step 1: inspect the microwave door handle.",
+                    finish_reason="tool_calls",
+                )
+                await hook.before_execute_tools(ctx)
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "executing_tools")
+                self.assertEqual([t["status"] for t in snap["tool_calls"]], ["pending", "pending"])
+
+                await hook.before_execute_tool(ctx, tc1, None, tc1.arguments)
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["tool_calls"][0]["status"], "running")
+
+                await hook.after_execute_tool(ctx, tc1, None, tc1.arguments, SimpleNamespace(content='{"success": true}', is_error=False))
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["tool_calls"][0]["status"], "completed")
+
+                await hook.before_execute_tool(ctx, tc2, None, tc2.arguments)
+                await hook.on_execute_tool_error(ctx, tc2, None, tc2.arguments, RuntimeError("joint limit"))
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["tool_calls"][1]["status"], "failed")
+                self.assertIn("joint limit", snap["tool_calls"][1]["error"])
+
+                await hook.after_iteration(ctx)
+                self.assertTrue(hook.path.is_file())
+                snap = json.loads(hook.live_path.read_text(encoding="utf-8"))
+                self.assertEqual(snap["phase"], "between_rounds")
+                self.assertEqual(snap["completed_iteration"], 0)
+
+            asyncio.run(exercise())
+            hook.clear_live_state()
+            self.assertFalse(hook.live_path.exists())
+
+    def test_live_trace_alignment_stages_prompt_and_inflight_round(self):
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            run_dir = root / "libero_1796200901_live0001"
+            run_dir.mkdir(parents=True)
+            (run_dir / "monitor.json").write_text(json.dumps({
+                "state": "deploying",
+                "started_at": 1000.0,
+                "integration": "libero",
+                "model": "gemini-3-8-flash",
+                "instruction": "Close microwave",
+                "default_instruction": "put mug in microwave and close it",
+            }), encoding="utf-8")
+            (run_dir / "deployment.json").write_text(json.dumps({
+                "run_id": "libero_live0001",
+                "state": "starting",
+                "runtime": "libero",
+                "image": "evoab/libero:env-test123",
+                "container": "evoab-libero_live0001",
+                "url": "http://127.0.0.1:51853",
+                "started_at": 1000.0,
+                "expected": {"metadata.suite": "libero_10", "metadata.task_id": "KITCHEN_SCENE6", "metadata.seed": 0},
+            }), encoding="utf-8")
+            (run_dir / "service.log").write_text("Booting MuJoCo EGL...\nLoading LIBERO task KITCHEN_SCENE6\n", encoding="utf-8")
+
+            # Phase A: Container starting — deploy stage must be running with live service.log tail.
+            tr_a = trace.build_trace(run_dir)
+            self.assertTrue(tr_a["live"])
+            self.assertIsInstance(tr_a["server_now"], float)
+            stages_a = {s["id"]: s for s in tr_a["stages"]}
+            self.assertEqual(stages_a["deploy"]["status"], "running")
+            self.assertEqual(stages_a["deploy"]["detail"]["image"], "evoab/libero:env-test123")
+            self.assertTrue(stages_a["deploy"]["detail"]["has_service_log"])
+            self.assertIn("Loading LIBERO task", stages_a["deploy"]["detail"]["service_log_tail"])
+            self.assertEqual(stages_a["observe"]["status"], "pending")
+            self.assertEqual(stages_a["prompt"]["status"], "pending")
+
+            # Verify Studio HTTP serves service.log safely as plain text.
+            app = create_app(root)
+
+            class _LoopbackApp:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope["type"] in ("http", "websocket"):
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await self._inner(scope, receive, send)
+
+            with TestClient(app, base_url="http://127.0.0.1:8770") as unauth_client:
+                # Non-loopback clients must be rejected by operator auth on trace, round and file routes.
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}").status_code, 403)
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}/rounds/0").status_code, 403)
+                self.assertEqual(unauth_client.get(f"/api/trace/{run_dir.name}/files/service.log").status_code, 403)
+
+            with TestClient(_LoopbackApp(app), base_url="http://127.0.0.1:8770") as client:
+                self.assertEqual(client.get(f"/api/trace/{run_dir.name}").status_code, 200)
+                res_log = client.get(f"/api/trace/{run_dir.name}/files/service.log")
+                self.assertEqual(res_log.status_code, 200)
+                self.assertIn("Booting MuJoCo EGL", res_log.text)
+                self.assertEqual(client.get(f"/api/trace/{run_dir.name}/files/../service.log").status_code, 404)
+
+            # Phase B: Container ready + Step 0 observation + Prompt/tools on disk + Round 0 streaming (NO rounds.jsonl yet!).
+            (run_dir / "deployment.json").write_text(json.dumps({
+                "run_id": "libero_live0001",
+                "state": "ready",
+                "runtime": "libero",
+                "image": "evoab/libero:env-test123",
+                "container": "evoab-libero_live0001",
+                "url": "http://127.0.0.1:51853",
+                "started_at": 1000.0,
+                "ready_at": 1024.5,
+            }), encoding="utf-8")
+            (run_dir / "recipe.json").write_text(json.dumps({"id": "tools"}), encoding="utf-8")
+            (run_dir / "effective_prompt.md").write_text(
+                "Use the registered robot tools.\n\nGoal: Close microwave.\n",
+                encoding="utf-8",
+            )
+            (run_dir / "tools.json").write_text(json.dumps([
+                {"name": "capture_scene"},
+                {"name": "locate"},
+                {"name": "move"},
+                {"name": "finish"},
+            ]), encoding="utf-8")
+            (run_dir / "environment" / "images").mkdir(parents=True)
+            img = run_dir / "environment" / "images" / "cam0.png"
+            Image.new("RGB", (16, 16), (30, 50, 70)).save(img)
+            (run_dir / "trajectory.jsonl").write_text(
+                json.dumps({"type": "SessionOpened", "timestamp": 1025.0, "instruction": "Close microwave"}) + "\n"
+                + json.dumps({
+                    "type": "observation_sampled",
+                    "native_step": 0,
+                    "captured_at": 1024.8,
+                    "image_paths": {"agentview": str(img)},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            (run_dir / "agent").mkdir()
+            (run_dir / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 0,
+                "phase": "streaming_reasoning",
+                "model": "gemini-3-8-flash",
+                "reasoning_effort": "low",
+                "started_at": 1025.2,
+                "model_started_at": 1025.3,
+                "updated_at": 1045.0,
+                "input_summary": {"messages": 2, "images": 1, "tool_results": 0},
+                "streaming_reasoning": "Looking at the microwave door on the left side.",
+                "streaming_reasoning_chars": 46,
+                "streaming_content": "",
+                "streaming_content_chars": 0,
+                "tool_calls": [],
+                "retry": None,
+            }), encoding="utf-8")
+
+            tr_b = trace.build_trace(run_dir)
+            self.assertEqual(tr_b["agent"], "native")
+            stages_b = {s["id"]: s for s in tr_b["stages"]}
+            self.assertEqual(stages_b["deploy"]["status"], "done")
+            self.assertEqual(stages_b["deploy"]["end"], 1024.5)
+            self.assertEqual(stages_b["observe"]["status"], "done")
+            self.assertEqual(stages_b["prompt"]["status"], "done")
+            self.assertEqual(stages_b["prompt"]["detail"]["prompt_file"], "effective_prompt.md")
+            self.assertEqual(stages_b["prompt"]["detail"]["tool_names"], ["capture_scene", "locate", "move", "finish"])
+            self.assertIn("registered robot tools", stages_b["prompt"]["detail"]["prompt_preview"])
+            self.assertEqual(len(tr_b["rounds"]), 1)
+            r0 = tr_b["rounds"][0]
+            self.assertFalse(r0["complete"])
+            self.assertTrue(r0["live"])
+            self.assertEqual(r0["phase"], "streaming_reasoning")
+            self.assertIn("microwave door", r0["streaming_reasoning"])
+
+            # Live round detail must be readable via /api/trace/<id>/rounds/0 before rounds.jsonl exists.
+            rd0 = trace.round_detail(run_dir, 0)
+            self.assertTrue(rd0["live"])
+            self.assertEqual(len(rd0["tools"]), 4)
+            self.assertIn("Close microwave", rd0["input"][0]["text"])
+
+            # Phase C: Executing tools in Round 0 (one completed, one running) reconciled with trajectory.jsonl.
+            (run_dir / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 0,
+                "phase": "executing_tools",
+                "model": "gemini-3-8-flash",
+                "started_at": 1025.2,
+                "model_started_at": 1025.3,
+                "tools_started_at": 1060.0,
+                "updated_at": 1062.0,
+                "streaming_reasoning": "First inspect scene, then move toward handle.",
+                "streaming_reasoning_chars": 46,
+                "tool_calls": [
+                    {"id": "call_a", "name": "capture_scene", "arguments": {"cameras": ["agentview"]}, "status": "completed", "started_at": 1060.1, "finished_at": 1060.4, "duration_s": 0.3},
+                    {"id": "call_b", "name": "move", "arguments": {"position": [0.1, 0.0, 1.0]}, "status": "running", "started_at": 1060.5},
+                ],
+            }), encoding="utf-8")
+            with (run_dir / "trajectory.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_a", "tool_name": "capture_scene", "phase": "started", "timestamp": 1060.1}) + "\n")
+                fh.write(json.dumps({"type": "ToolResult", "call_id": "call_a", "tool_name": "capture_scene", "success": True, "output": {"success": True, "state": {"native_steps": 0}}, "timestamp": 1060.35}) + "\n")
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_a", "tool_name": "capture_scene", "phase": "finished", "success": True, "timestamp": 1060.4}) + "\n")
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_b", "tool_name": "move", "arguments": {"position": [0.1, 0.0, 1.0]}, "phase": "started", "timestamp": 1060.5}) + "\n")
+
+            tr_c = trace.build_trace(run_dir)
+            self.assertEqual(len(tr_c["rounds"]), 1)
+            self.assertEqual(tr_c["rounds"][0]["phase"], "executing_tools")
+            by_name = {c["name"]: c for c in tr_c["calls"]}
+            self.assertEqual(by_name["capture_scene"]["status"], "completed")
+            self.assertTrue(by_name["capture_scene"]["success"])
+            self.assertEqual(by_name["move"]["status"], "running")
+            self.assertTrue(by_name["move"]["live"])
+
+            # Terminal state from live_state.json must not be downgraded to running by an earlier trajectory snapshot.
+            self.assertEqual(
+                trace._live_call_status(
+                    {"status": "completed", "finished_at": 1061.0},
+                    {"started_at": 1060.5},
+                ),
+                "completed",
+            )
+            self.assertEqual(
+                trace._live_call_status(
+                    {"status": "failed", "finished_at": 1061.0, "error": "boom"},
+                    {"started_at": 1060.5},
+                ),
+                "failed",
+            )
+
+            # Phase D: Once rounds.jsonl records iteration 0, stale live_state for iteration 0 must NOT duplicate the round.
+            # Also verify a non-robot tool failure recorded only in tool_events marks status="failed".
+            (run_dir / "agent" / "rounds.jsonl").write_text(json.dumps({
+                "iteration": 0,
+                "started_at": 1025.2,
+                "finished_at": 1065.0,
+                "timing": {"round_s": 39.8, "llm_s": 34.7, "tool_s": 5.0, "queue_wait_s": 0.0},
+                "input": [{"role": "user", "content": "Close microwave"}],
+                "content": "",
+                "reasoning": "First inspect scene, then move toward handle.",
+                "tool_calls": [
+                    {"id": "call_a", "name": "capture_scene", "arguments": {"cameras": ["agentview"]}},
+                    {"id": "call_b", "name": "move", "arguments": {"position": [0.1, 0.0, 1.0]}},
+                    {"id": "call_err", "name": "read_note", "arguments": {"path": "missing.txt"}},
+                ],
+                "tool_events": [
+                    {"tool_call_id": "call_err", "name": "read_note", "status": "error", "detail": "file not found", "duration_ms": 12},
+                ],
+            }) + "\n", encoding="utf-8")
+            tr_d = trace.build_trace(run_dir)
+            self.assertEqual(len(tr_d["rounds"]), 1)
+            self.assertTrue(tr_d["rounds"][0]["complete"])
+            by_name_d = {c["name"]: c for c in tr_d["calls"]}
+            self.assertEqual(by_name_d["read_note"]["status"], "failed")
+            self.assertFalse(by_name_d["read_note"]["success"])
+
+            # Phase E: Fallback live executions from trajectory.jsonl without live_state.json are preserved
+            # in both build_trace() and round_detail(), while out-of-range indices still raise IndexError.
+            (run_dir / "agent" / "live_state.json").unlink()
+            with (run_dir / "trajectory.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "ToolExecution", "call_id": "call_c", "tool_name": "grasp", "arguments": {"width": 0.02}, "phase": "started", "timestamp": 1070.0}) + "\n")
+            tr_e = trace.build_trace(run_dir)
+            self.assertEqual(len(tr_e["rounds"]), 2)
+            self.assertFalse(tr_e["rounds"][1]["complete"])
+            self.assertEqual(tr_e["calls"][-1]["name"], "grasp")
+            self.assertEqual(tr_e["calls"][-1]["status"], "running")
+            rd_e = trace.round_detail(run_dir, 1)
+            self.assertTrue(rd_e["live"])
+            self.assertEqual(rd_e["index"], 1)
+            self.assertEqual(rd_e["meta"]["phase"], "executing_tools")
+            self.assertEqual(len(rd_e["output"]), 1)
+            self.assertEqual(rd_e["output"][0]["name"], "grasp")
+            with self.assertRaises(IndexError):
+                trace.round_detail(run_dir, 2)
+
+            # Phase F: Abruptly terminated run (monitor finished_at / supervisor cancelled without result.json)
+            # must report live=False and ignore leftover live_state.json.
+            (run_dir / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 1, "phase": "thinking", "started_at": 1075.0,
+            }), encoding="utf-8")
+            (run_dir / "supervisor.json").write_text(json.dumps({"state": "cancelled"}), encoding="utf-8")
+            tr_f = trace.build_trace(run_dir)
+            self.assertFalse(tr_f["live"])
+            self.assertEqual(len(tr_f["rounds"]), 1)
+
+            # Phase G: External symlinks for service.log / effective_prompt.md / agent/live_state.json are never read.
+            outside = root / "outside_secret.txt"
+            outside.write_text("TOP_SECRET_OUTSIDE_CONTENT\n", encoding="utf-8")
+            outside_live = root / "outside_live.json"
+            outside_live.write_text(json.dumps({
+                "iteration": 0, "phase": "streaming_reasoning",
+                "streaming_reasoning": "SECRET_LIVE_REASONING", "started_at": 2001.0,
+            }), encoding="utf-8")
+            sym_run = root / "libero_1796200902_symlink01"
+            (sym_run / "agent").mkdir(parents=True)
+            (sym_run / "monitor.json").write_text(json.dumps({"state": "deploying", "started_at": 2000.0}), encoding="utf-8")
+            (sym_run / "deployment.json").write_text(json.dumps({"state": "starting", "runtime": "libero", "started_at": 2000.0}), encoding="utf-8")
+            (sym_run / "service.log").symlink_to(outside)
+            (sym_run / "effective_prompt.md").symlink_to(outside)
+            (sym_run / "agent" / "live_state.json").symlink_to(outside_live)
+            tr_sym = trace.build_trace(sym_run)
+            sym_stages = {s["id"]: s for s in tr_sym["stages"]}
+            self.assertFalse(sym_stages["deploy"]["detail"]["has_service_log"])
+            self.assertIsNone(sym_stages["deploy"]["detail"]["service_log_tail"])
+            self.assertIsNone(sym_stages["prompt"]["detail"]["prompt_file"])
+            self.assertIsNone(sym_stages["prompt"]["detail"]["prompt_preview"])
+            self.assertEqual(tr_sym["rounds"], [])
+            with self.assertRaises(IndexError):
+                trace.round_detail(sym_run, 0)
+
+            # Phase H: A SIGKILLed managed Studio launch (dead PID in .studio/*.json, no result.json or supervisor.json)
+            # must be reported as live=False by Workbench.trace() and Workbench.round() even with leftover live_state.json,
+            # and a stranded deployment.json in state="starting" must NOT be reported as deploy status="running".
+            dead_run = root / "libero_1796200903_deadpid01"
+            (dead_run / "agent").mkdir(parents=True)
+            (dead_run / "monitor.json").write_text(json.dumps({"state": "running", "started_at": 3000.0, "model": "gemini-3-8-flash"}), encoding="utf-8")
+            (dead_run / "deployment.json").write_text(json.dumps({
+                "state": "starting", "runtime": "libero", "image": "evoab/libero:env-test123", "started_at": 3000.0,
+            }), encoding="utf-8")
+            (dead_run / "service.log").write_text("Starting EGL context...\n", encoding="utf-8")
+            (dead_run / "agent" / "live_state.json").write_text(json.dumps({
+                "iteration": 0, "phase": "thinking", "started_at": 3001.0,
+            }), encoding="utf-8")
+            studio_dir = root / ".studio"
+            studio_dir.mkdir(exist_ok=True)
+            (studio_dir / "dead_launch_01.json").write_text(json.dumps({
+                "launch_id": "dead_launch_01",
+                "pid": 99999999,
+                "started_at": 3000.0,
+            }), encoding="utf-8")
+            (studio_dir / "dead_launch_01.log").write_text(
+                f"Replay later: evoab replay {dead_run}\n", encoding="utf-8"
+            )
+            wb = service.Workbench(root)
+            tr_dead = wb.trace(dead_run.name)
+            self.assertFalse(tr_dead["live"])
+            self.assertEqual(tr_dead["rounds"], [])
+            dead_deploy = {s["id"]: s for s in tr_dead["stages"]}["deploy"]
+            self.assertEqual(dead_deploy["status"], "interrupted")
+            self.assertIn("Starting EGL context", dead_deploy["detail"]["service_log_tail"])
+            with self.assertRaises(service.NotFound):
+                wb.round(dead_run.name, 0)
+
+            # Phase I: Finalized runs and already-recorded rounds must NOT scan .studio launch records at all.
+            done_run = root / "libero_1796200904_finished01"
+            (done_run / "agent").mkdir(parents=True)
+            (done_run / "result.json").write_text(json.dumps({
+                "integration": "libero", "task_id": "libero_10/t", "task_success": True, "agent_backend": "native",
+            }), encoding="utf-8")
+            (done_run / "agent" / "rounds.jsonl").write_text(json.dumps({
+                "iteration": 0, "started_at": 4000.0, "finished_at": 4002.0,
+                "input": [{"role": "user", "content": "Done"}], "content": "ok", "tool_calls": [], "tool_events": [],
+            }) + "\n", encoding="utf-8")
+            with patch.object(service, "is_run_live", side_effect=AssertionError("must not scan .studio for finalized run")):
+                tr_done = wb.trace(done_run.name)
+                self.assertFalse(tr_done["live"])
+                rd_done = wb.round(done_run.name, 0)
+                self.assertEqual(rd_done["index"], 0)
+
+    def test_direct_trace_live_call_and_stages(self):
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp).resolve() / "libero_1796200999_dirlive1"
+            (run_dir / "direct").mkdir(parents=True)
+            (run_dir / "deployment.json").write_text(json.dumps({
+                "state": "ready",
+                "runtime": "libero",
+                "image": "evoab/libero:env-abc",
+                "started_at": 500.0,
+                "ready_at": 518.0,
+            }), encoding="utf-8")
+            (run_dir / "direct" / "prompt.md").write_text("Direct control system prompt for Panda arm.\n", encoding="utf-8")
+            (run_dir / "direct" / "policy.json").write_text(json.dumps({
+                "instruction": "Push the button",
+                "control_hz": 20.0,
+                "max_episode_steps": 200,
+                "cameras": ["agentview"],
+                "tools": [{"type": "function", "function": {"name": "execute_eef_actions"}}],
+                "started_at": 518.5,
+            }), encoding="utf-8")
+            (run_dir / "direct" / "frames.jsonl").write_text(
+                json.dumps({"step": 0, "captured_at": 518.2, "proprio": {"ee_pos": [0.0, 0.0, 1.0]}, "images": {}}) + "\n",
+                encoding="utf-8",
+            )
+            (run_dir / "direct" / "live_state.json").write_text(json.dumps({
+                "index": 1,
+                "phase": "thinking",
+                "start_step": 0,
+                "observed_steps": [0],
+                "attempt": 1,
+                "max_attempts": 3,
+                "started_at": 519.0,
+                "attempt_started_at": 519.0,
+                "model": "gemini-3-8-flash",
+                "tool": "execute_eef_actions",
+                "updated_at": 525.0,
+                "unexpected_secret": "SHOULD_BE_STRIPPED",
+            }), encoding="utf-8")
+
+            tr = direct_trace.build(run_dir)
+            self.assertTrue(tr["live"])
+            self.assertIsInstance(tr["server_now"], float)
+            self.assertIsNotNone(tr["live_call"])
+            self.assertEqual(tr["live_call"]["index"], 1)
+            self.assertEqual(tr["live_call"]["phase"], "thinking")
+            self.assertNotIn("unexpected_secret", tr["live_call"])
+            stages = {s["id"]: s for s in tr["stages"]}
+            self.assertEqual(stages["deploy"]["status"], "done")
+            self.assertEqual(stages["prompt"]["status"], "done")
+            self.assertEqual(stages["prompt"]["detail"]["prompt_file"], "direct/prompt.md")
+            self.assertIn("Panda arm", stages["prompt"]["detail"]["prompt_preview"])
+
+            # External symlink for direct/live_state.json must be refused.
+            outside_direct = Path(tmp).resolve() / "outside_direct_live.json"
+            outside_direct.write_text(json.dumps({"index": 1, "phase": "thinking", "note": "OUTSIDE"}), encoding="utf-8")
+            (run_dir / "direct" / "live_state.json").unlink()
+            (run_dir / "direct" / "live_state.json").symlink_to(outside_direct)
+            tr_sym_direct = direct_trace.build(run_dir)
+            self.assertIsNone(tr_sym_direct["live_call"])
+            (run_dir / "direct" / "live_state.json").unlink()
+            (run_dir / "direct" / "live_state.json").write_text(json.dumps({"index": 1, "phase": "thinking"}), encoding="utf-8")
+
+            # Once calls.jsonl contains inference #1, stale live_state for index 1 is ignored.
+            (run_dir / "direct" / "calls.jsonl").write_text(json.dumps({
+                "index": 1, "start_step": 0, "observed_steps": [0], "requested_at": 519.0,
+                "api_latency_s": 8.0, "execution_s": 0.5, "output_attempts": 1,
+                "horizon": 3, "executed": [{"row": 0, "step": 1}], "attempts": [],
+            }) + "\n", encoding="utf-8")
+            tr2 = direct_trace.build(run_dir)
+            self.assertIsNone(tr2["live_call"])
+
+
+if __name__ == "__main__":
+    unittest.main()

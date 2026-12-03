@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import re
 import time
 from collections import defaultdict
 from functools import cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from evoab.embody import ROBOT_BACKENDS
@@ -21,8 +24,11 @@ from evoab.records.artifacts.usage import LLM_CALLS_FILE, collect_run_accounting
 RUNNING_WINDOW_S = 180
 #: Launch records and logs written by Studio under the runs root.
 STUDIO_DIR = ".studio"
+#: Archive index file inside STUDIO_DIR mapping run key -> archived_at unix timestamp.
+ARCHIVED_FILE = "archived.json"
 # Existing Studio logs record the replay command emitted by their version of the monitor.
 _RUN_DIR_LINE = re.compile(r"^(?:Replay later: evoab replay |Replay: evoab monitor --run-dir )(.+)$", re.MULTILINE)
+_SAFE_LAUNCH_ID = re.compile(r"^[\w.-]+$", re.ASCII)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -39,7 +45,16 @@ def collect_usage(run_dir: Path) -> dict[str, int]:
 
 def _last_change(run_dir: Path) -> float:
     latest = run_dir.stat().st_mtime
-    for name in (LLM_CALLS_FILE, "trajectory.jsonl", "monitor_frames.jsonl", "service.log", "agent/rounds.jsonl", "direct/calls.jsonl"):
+    for name in (
+        LLM_CALLS_FILE,
+        "trajectory.jsonl",
+        "monitor_frames.jsonl",
+        "service.log",
+        "agent/rounds.jsonl",
+        "agent/live_state.json",
+        "direct/calls.jsonl",
+        "direct/live_state.json",
+    ):
         try:
             latest = max(latest, (run_dir / name).stat().st_mtime)
         except OSError:
@@ -54,8 +69,10 @@ def load_launches(root: Path) -> list[dict[str, Any]]:
     """Studio launch records, each with its resolved run directory if known."""
     launches = []
     for record_path in sorted((root / STUDIO_DIR).glob("*.json")):
+        if record_path.name == ARCHIVED_FILE:
+            continue
         record = _read_json(record_path)
-        if record is None:
+        if record is None or not isinstance(record.get("launch_id"), str):
             continue
         log = record_path.with_suffix(".log")
         try:
@@ -104,15 +121,47 @@ def summarize_run(
     integration = integration or monitor.get("integration") or first.get("integration")
     target = ROBOT_BACKENDS.get(integration)
     finished = result is not None
-    if finished:
-        if result.get("task_success"):
+    verification = (result or {}).get("verification") if isinstance((result or {}).get("verification"), dict) else None
+    v_completed = verification if (verification and verification.get("status") == "completed") else None
+    v_result = v_completed.get("result") if v_completed else None
+    verifying = bool(finished and verification and verification.get("status") == "pending" and launch.get("alive"))
+    verdict_source: str | None = None
+    err_text = str((result or {}).get("error") or "")
+    user_interrupted = bool(
+        "Interrupted by user" in err_text
+        or (result or {}).get("stop_reason") == "cancelled"
+        or (result or {}).get("failure_category") == "cancelled"
+    )
+    if verifying:
+        status = "running"
+    elif finished:
+        if result.get("task_success") is True:
             status = "success"
-        elif result.get("error") or (target and result.get("accepted") is False):
+            verdict_source = "native"
+        elif user_interrupted:
+            status = "interrupted"
+            if v_completed and v_completed.get("backend") == "vlm":
+                verdict_source = v_completed.get("verdict_source") or "vlm"
+        elif result.get("error") or result.get("accepted") is False:
             status = "error"
-        elif target and result.get("task_success") is None and not result.get("failure_category"):
-            status = "unverified"
+            if v_completed and v_completed.get("backend") == "vlm":
+                verdict_source = v_completed.get("verdict_source") or "vlm"
+        elif result.get("task_success") is None:
+            if v_result == "success":
+                status = "success"
+                verdict_source = v_completed.get("verdict_source") or "vlm"
+            elif v_result == "failure":
+                status = "failure"
+                verdict_source = v_completed.get("verdict_source") or "vlm"
+            elif not result.get("failure_category"):
+                status = "unverified"
+                if v_completed and v_completed.get("backend") == "vlm":
+                    verdict_source = v_completed.get("verdict_source") or "vlm"
+            else:
+                status = "failure"
         else:
             status = "failure"
+            verdict_source = "native"
     elif supervisor.get("state") == "evaluator_failed":
         status = "error"
     elif movie_archive and not launch.get("alive"):
@@ -135,6 +184,20 @@ def summarize_run(
         accounting = {"usage": empty_usage(), "usage_complete": False}
     if LLM_CALLS_FILE in ((result or {}).get("storage_errors") or {}):
         accounting["usage_complete"] = False
+    identity = (result or {}).get("episode_identity") or {}
+    # Prefer the environment service's authoritative native instruction over catalog titles
+    # (e.g., LIBERO-10 catalog strings carry a "KITCHEN SCENE*" prefix the container omits).
+    default_instruction = (
+        (identity.get("metadata") or {}).get("instruction")
+        or identity.get("task")
+        or monitor.get("default_instruction")
+        or launch.get("default_instruction")
+    )
+    custom_instruction = bool(
+        launch.get("custom_instruction")
+        or outcome.get("scene_outcome") is not None
+        or (default_instruction and instruction and str(instruction).strip() != str(default_instruction).strip())
+    )
     return {
         "id": run_dir.name,
         # Same id as the replay monitor's ``#run/<id>`` route.
@@ -143,6 +206,8 @@ def summarize_run(
         "status": status,
         "recording_only": movie_archive and not launch.get("alive"),
         "instruction": instruction,
+        "default_instruction": default_instruction,
+        "custom_instruction": custom_instruction,
         "task": (result or {}).get("task_id") or launch.get("task"),
         "integration": integration,
         "profile": launch.get("profile") or config.get("runtime_profile"),
@@ -170,6 +235,9 @@ def summarize_run(
             None,
         ),
         "task_success": (result or {}).get("task_success"),
+        "verdict_source": verdict_source,
+        "verification": verification,
+        "verifying": verifying,
         "agent_message": (result or {}).get("agent_message"),
         "error": (result or {}).get("error") or (
             supervisor.get("error") if supervisor.get("state") == "evaluator_failed" else None
@@ -190,6 +258,8 @@ def _pending(launch: dict[str, Any], now: float) -> dict[str, Any]:
         "status": "starting" if alive else "failed",
         "task": launch.get("task"),
         "instruction": launch.get("instruction"),
+        "default_instruction": launch.get("default_instruction"),
+        "custom_instruction": bool(launch.get("custom_instruction")),
         "integration": launch.get("integration"),
         "profile": launch.get("profile"),
         "robot": target.robot if target else None,
@@ -211,6 +281,9 @@ def _pending(launch: dict[str, Any], now: float) -> dict[str, Any]:
         "elapsed_s": round(float(launch.get("finished_at") or now) - float(launch.get("started_at") or now), 1),
         "environment_steps": None,
         "task_success": None,
+        "verdict_source": None,
+        "verification": None,
+        "verifying": False,
         "agent_message": None,
         "error": None if alive else launch.get("error") or launch.get("log_tail"),
         "usage": empty_usage(),
@@ -312,6 +385,153 @@ def _match_launches(
     return by_directory, pending
 
 
+def _launch_run_dir_from_log(log_path: Path, max_bytes: int = 65_536) -> str | None:
+    """Extract the announced run directory from the head of a Studio launch log."""
+    try:
+        with log_path.open("rb") as handle:
+            head = handle.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _RUN_DIR_LINE.search(head)
+    if not match:
+        return None
+    try:
+        return str(Path(match.group(1).strip()).expanduser().resolve())
+    except OSError:
+        return None
+
+
+def _load_launch_headers(root: Path) -> list[dict[str, Any]]:
+    """Lightweight Studio launch descriptors for matching a run without full log reads or PID probes."""
+    studio_dir = root / STUDIO_DIR
+    try:
+        entries = sorted(studio_dir.glob("*.json"))
+    except OSError:
+        return []
+    launches: list[dict[str, Any]] = []
+    for record_path in entries:
+        if record_path.name == ARCHIVED_FILE:
+            continue
+        record = _read_json(record_path)
+        if record is None or not isinstance(record.get("launch_id"), str):
+            continue
+        record["run_dir"] = _launch_run_dir_from_log(record_path.with_suffix(".log"))
+        # _match_launches skips unmatched records with alive=False; keep False here since
+        # we only look up launches that matched ``run_dir`` and probe PID liveness on the match.
+        record["alive"] = False
+        launches.append(record)
+    return launches
+
+
+def is_run_live(root: Path, run_dir: Path, directories: dict[str, Path] | None = None) -> bool:
+    """Whether ``run_dir`` is still active according to Studio launch records or recent mtime."""
+    resolved_root = root.resolve()
+    resolved_dir = run_dir.resolve()
+    dirs = directories if directories is not None else run_directories(resolved_root)
+    by_dir, _ = _match_launches(resolved_root, dirs, _load_launch_headers(resolved_root))
+    launch = by_dir.get(resolved_dir)
+    if launch is not None:
+        return jobs.is_running(launch)
+    return time.time() - _last_change(resolved_dir) < RUNNING_WINDOW_S
+
+
+def load_archived(root: Path) -> dict[str, float]:
+    """Read run-key -> archived_at unix timestamp map from ``.studio/archived.json``."""
+    data = _read_json(root / STUDIO_DIR / ARCHIVED_FILE)
+    raw = (data or {}).get("archived") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, stamp in raw.items():
+        if isinstance(key, str) and isinstance(stamp, (int, float)):
+            out[key] = float(stamp)
+    return out
+
+
+def _write_archived(studio_dir: Path, mapping: dict[str, float]) -> None:
+    path = studio_dir / ARCHIVED_FILE
+    payload = json.dumps({"archived": mapping}, indent=2, sort_keys=True, ensure_ascii=False)
+    with NamedTemporaryFile("w", encoding="utf-8", dir=studio_dir, prefix=".archived-", suffix=".tmp", delete=False) as tmp:
+        tmp.write(payload)
+        temp_path = Path(tmp.name)
+    try:
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def set_archived(root: Path, key: str, archived: bool, *, aliases: tuple[str, ...] = ()) -> float | None:
+    """Persist archive state for ``key`` under ``.studio/archived.json`` atomically."""
+    studio_dir = root.resolve() / STUDIO_DIR
+    studio_dir.mkdir(parents=True, exist_ok=True)
+    with (studio_dir / ".archived.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        mapping = load_archived(root)
+        for alias in aliases:
+            if alias and alias != key:
+                mapping.pop(alias, None)
+        if archived:
+            stamp = mapping.get(key) or time.time()
+            mapping[key] = stamp
+        else:
+            mapping.pop(key, None)
+            stamp = None
+        _write_archived(studio_dir, mapping)
+        return stamp
+
+
+def remove_archived_keys(root: Path, keys: tuple[str, ...]) -> None:
+    """Drop archive entries for deleted runs when ``archived.json`` exists."""
+    targets = {k for k in keys if k}
+    if not targets:
+        return
+    studio_dir = root.resolve() / STUDIO_DIR
+    if not (studio_dir / ARCHIVED_FILE).is_file():
+        return
+    with (studio_dir / ".archived.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        mapping = load_archived(root)
+        changed = False
+        for key in targets:
+            if key in mapping:
+                mapping.pop(key, None)
+                changed = True
+        if changed:
+            _write_archived(studio_dir, mapping)
+
+
+def launch_artifact_paths(root: Path, launch_id: str | None) -> list[Path]:
+    """Return existing ``.studio/<launch_id>.{json,log}`` files for a safe launch ID."""
+    if not launch_id or not _SAFE_LAUNCH_ID.fullmatch(launch_id):
+        return []
+    studio_dir = root.resolve() / STUDIO_DIR
+    paths: list[Path] = []
+    for suffix in (".json", ".log"):
+        candidate = (studio_dir / f"{launch_id}{suffix}").resolve()
+        if candidate.is_relative_to(studio_dir) and candidate.is_file():
+            paths.append(candidate)
+    return paths
+
+
+def tree_size_bytes(path: Path) -> int:
+    """Total byte size of files under ``path`` without following symlinks."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return 0
+    if not path.is_dir() or path.is_symlink():
+        return st.st_size
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        for name in filenames:
+            try:
+                total += (base / name).lstat().st_size
+            except OSError:
+                continue
+    return total
+
+
 def scan_runs(root: Path, directories: dict[str, Path] | None = None) -> list[dict[str, Any]]:
     """Runs throughout the archive plus pending launches, ordered by their start time."""
     root = root.resolve()
@@ -319,6 +539,7 @@ def scan_runs(root: Path, directories: dict[str, Path] | None = None) -> list[di
     if directories is None:
         directories = run_directories(root)
     by_dir, pending = _match_launches(root, directories, load_launches(root))
+    archived_map = load_archived(root)
     runs = []
     for run_id, path in directories.items():
         relative = path.relative_to(root).as_posix()
@@ -340,6 +561,11 @@ def scan_runs(root: Path, directories: dict[str, Path] | None = None) -> list[di
         run["short_id"] = short_id(run)
         run["method"] = method_label(run.get("method_id"), run.get("agent") or "—")
         run["key"] = f"run/{run['id']}" if run["id"] else f"launch/{run['launch_id']}"
+        archived_at = archived_map.get(run["key"])
+        if archived_at is None and run.get("launch_id"):
+            archived_at = archived_map.get(f"launch/{run['launch_id']}")
+        run["archived"] = archived_at is not None
+        run["archived_at"] = archived_at
     runs.reverse()
     return runs
 

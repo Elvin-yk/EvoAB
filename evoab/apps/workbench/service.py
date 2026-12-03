@@ -23,11 +23,14 @@ from evoab.agent.loop import agent_launch
 from evoab.agent.models.contracts import PresetCompatibilityError
 from evoab.embody import ROBOT_BACKENDS
 from evoab.apps.workbench.build import build_info
-from evoab.apps.workbench import benchmarks, direct_trace, jobs, trace
+from evoab.apps.workbench import benchmarks, direct_trace, jobs, recordings, trace
 from evoab.apps.workbench.launcher import (
     REASONING_EFFORTS, LaunchRequest, launch, methods, resolve_selection, tool_groups, validate,
 )
-from evoab.apps.workbench.runs import STUDIO_DIR, load_launches, run_directories, scan_runs, usage_totals
+from evoab.apps.workbench.runs import (
+    STUDIO_DIR, is_run_live, launch_artifact_paths, load_launches, remove_archived_keys,
+    run_directories, scan_runs, set_archived, tree_size_bytes, usage_totals,
+)
 from evoab.records import default_runs_root
 
 # Launch defaults, remembered from the last launch.
@@ -195,11 +198,61 @@ class Workbench:
         return benchmarks.suite_overview(integration, self.tasks(integration, profile))
 
     def demo(self, integration: str, profile: str, task: str) -> Path:
-        for runtime in benchmarks.prepared_runtimes():
-            if runtime.integration == integration and runtime.profile == profile:
-                if path := benchmarks.demo_file(runtime, task):
-                    return path
+        runtime = benchmarks.runtime_for_launch(integration, profile)
+        if runtime is not None:
+            if path := benchmarks.demo_file(runtime, task):
+                return path
         raise NotFound("expert preview is not installed")
+
+    def scene_preview_file(self, integration: str, profile: str, task: str, camera: str = "scene") -> Path:
+        from evoab.apps.workbench.scene_previews import VALID_CAMERAS, preview_image_path
+
+        if camera not in VALID_CAMERAS:
+            raise Invalid(f"unsupported preview camera {camera!r}")
+        runtime = benchmarks.runtime_for_launch(integration, profile)
+        if runtime is None:
+            raise NotFound(f"{integration}/{profile} is not deployed")
+        path = preview_image_path(runtime, task, camera)
+        if path is None:
+            raise NotFound("scene preview image is not cached yet")
+        return path
+
+    def scene_preview_status(self, integration: str, profile: str) -> dict[str, Any]:
+        from evoab.apps.workbench.scene_previews import manager
+
+        runtime = benchmarks.runtime_for_launch(integration, profile)
+        if runtime is None:
+            raise NotFound(f"{integration}/{profile} is not deployed")
+        return manager().status(runtime)
+
+    def ensure_scene_previews(
+        self,
+        integration: str,
+        profile: str,
+        tasks: list[str] | None = None,
+        *,
+        suite: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        from evoab.apps.workbench.scene_previews import manager
+
+        runtime = benchmarks.runtime_for_launch(integration, profile)
+        if runtime is None:
+            raise NotFound(f"{integration}/{profile} is not deployed")
+        if tasks is not None:
+            if not isinstance(tasks, list) or not all(isinstance(t, str) for t in tasks):
+                raise Invalid("tasks must be a list of task ID strings")
+            unknown = [t for t in tasks if t not in runtime.tasks]
+            if unknown:
+                raise Invalid(f"unknown task for {integration}/{profile}: {unknown[0]}")
+            selected = list(tasks)
+        elif suite:
+            selected = [tid for tid, entry in runtime.tasks.items() if entry.get("suite") == suite]
+            if not selected:
+                raise Invalid(f"unknown suite {suite!r} for {integration}/{profile}")
+        else:
+            selected = sorted(runtime.tasks)
+        return manager().ensure(runtime, selected, force=bool(force))
 
     def prepare(self, integration: str, profile: str = "default",
                 accept_license: str | None = None, image_archive: str | None = None) -> dict[str, Any]:
@@ -365,11 +418,25 @@ class Workbench:
         directories = run_directories(self.runs_root)
         self._run_dirs = directories
         items = scan_runs(self.runs_root, directories)
+        task_cache: dict[tuple[str, str, str], dict[str, Any] | None] = {}
         for run in items:
-            if not run["instruction"] and run.get("task") and run.get("profile"):
-                entry = benchmarks.task_info(run["integration"], run["profile"], run["task"])
-                if entry:
-                    run["instruction"] = entry.get("instruction")
+            needs_catalog = not run["instruction"] or not run.get("default_instruction")
+            if needs_catalog and run.get("task") and run.get("integration") and run.get("profile"):
+                key = (run["integration"], run["profile"], run["task"])
+                if key not in task_cache:
+                    try:
+                        task_cache[key] = benchmarks.task_info(*key)
+                    except Exception:  # noqa: BLE001 - optional catalog provenance must not fail run listing
+                        task_cache[key] = None
+                entry = task_cache[key]
+                if entry and entry.get("instruction"):
+                    if not run["instruction"]:
+                        run["instruction"] = entry["instruction"]
+                    if not run.get("default_instruction"):
+                        run["default_instruction"] = entry["instruction"]
+                    if (run.get("default_instruction") and run.get("instruction")
+                            and str(run["instruction"]).strip() != str(run["default_instruction"]).strip()):
+                        run["custom_instruction"] = True
             if live and run["status"] == "running" and run.get("monitor_id"):
                 run["live"] = live(run["monitor_id"])
         return items
@@ -378,14 +445,197 @@ class Workbench:
         return usage_totals(self.runs() if runs is None else runs)
 
     def find_run(self, ref: str) -> dict[str, Any]:
-        """A run by directory name, short ID or launch ID (also as ``#short``)."""
+        """A run by canonical key first, else directory name, short ID or launch ID (also ``#short``)."""
         ref = ref.lstrip("#")
-        matches = [r for r in self.runs() if ref in (r.get("id"), r.get("directory"), r.get("short_id"), r.get("launch_id"))]
+        all_runs = self.runs()
+        exact = [r for r in all_runs if r.get("key") == ref]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            raise Invalid(f"run reference {ref!r} is ambiguous")
+        matches = [
+            r for r in all_runs
+            if ref in (r.get("id"), r.get("directory"), r.get("short_id"), r.get("launch_id"))
+        ]
         if not matches:
             raise NotFound(f"unknown run {ref!r}")
         if len(matches) > 1:
             raise Invalid(f"run reference {ref!r} is ambiguous")
         return matches[0]
+
+    def _run_launch_ids(self, run: dict[str, Any], target_dir: Path | None) -> tuple[list[str], bool]:
+        """Collect associated launch IDs for ``run`` and report whether any launch process is alive."""
+        launch_ids: list[str] = []
+        seen: set[str] = set()
+        any_alive = False
+        if run.get("launch_id"):
+            lid = str(run["launch_id"])
+            launch_ids.append(lid)
+            seen.add(lid)
+        for rec in load_launches(self.runs_root):
+            lid = rec.get("launch_id")
+            rec_dir = rec.get("run_dir")
+            matches_lid = isinstance(lid, str) and lid in seen
+            matches_dir = False
+            if target_dir is not None and isinstance(rec_dir, str):
+                try:
+                    matches_dir = Path(rec_dir).resolve() == target_dir
+                except OSError:
+                    matches_dir = False
+            if matches_lid or matches_dir:
+                if rec.get("alive"):
+                    any_alive = True
+                if isinstance(lid, str) and lid not in seen:
+                    launch_ids.append(lid)
+                    seen.add(lid)
+        return launch_ids, any_alive
+
+    def _target_dir_for(self, run: dict[str, Any]) -> tuple[Path | None, Path | None]:
+        """Return ``(raw_path, resolved_path)`` for a run directory inside ``runs_root``."""
+        run_id = run.get("id")
+        if not run_id:
+            return None, None
+        raw = self._run_dirs.get(run_id)
+        if raw is None:
+            self._run_dirs = run_directories(self.runs_root)
+            raw = self._run_dirs.get(run_id)
+        if raw is None:
+            return None, None
+        root_resolved = self.runs_root.resolve()
+        if raw.is_symlink():
+            if not raw.parent.resolve().is_relative_to(root_resolved):
+                raise Invalid("run path escapes runs root")
+            return raw, None
+        resolved = raw.resolve()
+        if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+            raise Invalid("run path escapes runs root")
+        return raw, resolved
+
+    def set_run_archived(self, ref: str, archived: bool) -> dict[str, Any]:
+        """Hide or restore a run in Studio/CLI listings without removing its disk artifacts."""
+        run = self.find_run(ref)
+        raw, target_dir = self._target_dir_for(run)
+        launch_ids, any_alive = self._run_launch_ids(run, target_dir)
+        if archived and (run.get("status") in ("running", "starting") or any_alive):
+            raise Conflict("Cannot archive a running run; stop it first.")
+        aliases = tuple(f"launch/{lid}" for lid in launch_ids)
+        stamp = set_archived(self.runs_root, run["key"], archived, aliases=aliases)
+        return {
+            "key": run["key"],
+            "short_id": run["short_id"],
+            "archived": bool(archived),
+            "archived_at": stamp,
+        }
+
+    def _cached_video_paths(self, target_dir: Path | None) -> list[Path]:
+        """Deduplicated generated preview videos in ``.studio/video-cache`` belonging to ``target_dir``."""
+        if target_dir is None or not target_dir.is_dir():
+            return []
+        root_resolved = self.runs_root.resolve()
+        cache_dir = (root_resolved / STUDIO_DIR / "video-cache").resolve()
+        if not cache_dir.is_dir() or cache_dir == root_resolved or not cache_dir.is_relative_to(root_resolved):
+            return []
+        found: list[Path] = []
+        seen: set[Path] = set()
+        try:
+            tracks = recordings.sources(target_dir, runs_root=root_resolved)
+            for source in tracks.values():
+                if not isinstance(source, Path):
+                    candidate = recordings.video_path(source, cache_dir).resolve()
+                    if candidate.is_relative_to(cache_dir) and candidate.is_file() and candidate not in seen:
+                        seen.add(candidate)
+                        found.append(candidate)
+        except Exception:  # noqa: BLE001 - best-effort cache discovery must not block sizing or deletion
+            pass
+        return found
+
+    def _has_nested_runs(self, target_dir: Path) -> bool:
+        """True when another discovered run lives strictly inside ``target_dir``."""
+        for path in run_directories(self.runs_root).values():
+            try:
+                other = path.resolve()
+            except OSError:
+                continue
+            if other != target_dir and other.is_relative_to(target_dir):
+                return True
+        return False
+
+    def run_disk_usage(self, ref: str) -> dict[str, Any]:
+        """Calculate total bytes occupied by a run's artifacts, preview cache and launcher logs."""
+        run = self.find_run(ref)
+        raw, target_dir = self._target_dir_for(run)
+        launch_ids, any_alive = self._run_launch_ids(run, target_dir)
+        total = tree_size_bytes(target_dir) if target_dir is not None else (tree_size_bytes(raw) if raw is not None else 0)
+        seen_files: set[Path] = set()
+        for video in self._cached_video_paths(target_dir):
+            if video not in seen_files:
+                seen_files.add(video)
+                total += tree_size_bytes(video)
+        for lid in launch_ids:
+            for artifact in launch_artifact_paths(self.runs_root, lid):
+                if artifact not in seen_files:
+                    seen_files.add(artifact)
+                    total += tree_size_bytes(artifact)
+        return {
+            "key": run["key"],
+            "short_id": run["short_id"],
+            "directory": run.get("directory"),
+            "launch_id": run.get("launch_id"),
+            "bytes": total,
+            "running": bool(run.get("status") in ("running", "starting") or any_alive),
+        }
+
+    def delete_run(self, ref: str) -> dict[str, Any]:
+        """Permanently delete a finished run's directory, launcher logs, video cache and archive entry."""
+        import shutil
+
+        run = self.find_run(ref)
+        raw, target_dir = self._target_dir_for(run)
+        launch_ids, any_alive = self._run_launch_ids(run, target_dir)
+        if run.get("status") in ("running", "starting") or any_alive:
+            raise Conflict("Cannot delete a running run; stop it first.")
+        if target_dir is not None and target_dir.is_dir() and self._has_nested_runs(target_dir):
+            raise Conflict("Cannot delete a directory containing nested runs; delete nested runs first.")
+
+        freed_bytes = 0
+        cached_videos = self._cached_video_paths(target_dir)
+        if target_dir is not None and target_dir.is_dir():
+            freed_bytes += tree_size_bytes(target_dir)
+            shutil.rmtree(target_dir)
+        elif raw is not None and raw.is_symlink():
+            freed_bytes += tree_size_bytes(raw)
+            raw.unlink(missing_ok=True)
+
+        removed_files: set[Path] = set()
+        for video in cached_videos:
+            if video in removed_files:
+                continue
+            removed_files.add(video)
+            try:
+                freed_bytes += video.stat().st_size
+                video.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+        for lid in launch_ids:
+            for artifact in launch_artifact_paths(self.runs_root, lid):
+                if artifact in removed_files:
+                    continue
+                removed_files.add(artifact)
+                try:
+                    freed_bytes += artifact.stat().st_size
+                    artifact.unlink(missing_ok=True)
+                except OSError:
+                    continue
+
+        remove_archived_keys(self.runs_root, (run["key"], *(f"launch/{lid}" for lid in launch_ids)))
+        self._run_dirs = run_directories(self.runs_root)
+        return {
+            "deleted": run["key"],
+            "short_id": run["short_id"],
+            "directory": run.get("directory"),
+            "freed_bytes": freed_bytes,
+        }
 
     @contextmanager
     def _claim_episode(self, request: LaunchRequest) -> Iterator[int | None]:
@@ -486,7 +736,12 @@ class Workbench:
 
     def trace(self, run_id: str) -> dict[str, Any]:
         run_dir = self.run_dir(run_id)
-        return direct_trace.build(run_dir) if direct_trace.is_direct(run_dir) else trace.build_trace(run_dir)
+        live_check = lambda: is_run_live(self.runs_root, run_dir, self._run_dirs)
+        return (
+            direct_trace.build(run_dir, live=live_check)
+            if direct_trace.is_direct(run_dir)
+            else trace.build_trace(run_dir, live=live_check)
+        )
 
     def round(self, run_id: str, index: int) -> dict[str, Any]:
         """One model round (agent runs) or one inference (Direct runs), 0-based."""
@@ -494,7 +749,11 @@ class Workbench:
         try:
             if direct_trace.is_direct(run_dir):
                 return direct_trace.call_detail(run_dir, index + 1)
-            return trace.round_detail(run_dir, index)
+            return trace.round_detail(
+                run_dir,
+                index,
+                live=lambda: is_run_live(self.runs_root, run_dir, self._run_dirs),
+            )
         except IndexError as error:
             raise NotFound("unknown round") from error
 

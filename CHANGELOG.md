@@ -15,6 +15,65 @@
   episode URL. The official fixed-pedestal robot supports wrist pose control, measured
   gripper opening, three RGB cameras and left- or right-wrist reach evaluation.
 
+- Add visual scene selection and inline initial-scene preview on Studio's New Run
+  screen (`evoab/apps/workbench/scene_previews.py`, `evoab/envs/libero/preview.py`,
+  `evoab/envs/calvin/preview.py`, and
+  `GET|POST /api/benchmarks/{integration}/{profile}/previews/...`): opening the
+  scene picker presents a two-column visual browser with thumbnails, suite
+  filters, object-aware search, batch thumbnail generation and live hover
+  preview; selecting a scene renders an inline stage card above the prompt
+  composer with real step-0 `scene`/`wrist` camera views, lightbox zoom, and
+  clickable BDDL/scene object chips that insert directly into the prompt.
+  Previews are rendered inside the benchmark's prepared Docker container on
+  demand and cached under `<runtime_root>/scene_previews/` with symlink
+  containment; `POST .../previews/ensure` enforces loopback operator
+  authorization while status and image `GET` routes remain readable without it.
+- Add run archiving and permanent deletion across Studio, the Workbench API, and
+  CLI (`POST /api/runs/archive`, `GET /api/runs/disk-usage`, `DELETE /api/runs`,
+  `evoab runs archive|unarchive|delete --yes`, and `evoab runs list --archived|--all`):
+  archiving hides finished runs from the active sidebar via `.studio/archived.json`
+  with one-click undo while preserving files and usage totals; permanent deletion
+  shows exact disk space to be freed behind a confirmation dialog, blocks active
+  runs, enforces loopback operator authorization and symlink containment, and
+  removes the run directory, launcher records and cached preview videos.
+- Add independent VLM visual verification for custom-instruction and robot runs
+  through the shared verifier (`evoab/servers/verifier/`): `Episode.finalize`
+  forwards overridden benchmark instructions so fixed native detectors do not
+  score custom goals, `evoab.servers.verifier.model` issues independent
+  `success` / `failure` / `insufficient_evidence` verdicts when
+  `native.task_success` is `null` without leaking `scene_outcome`, and
+  `evoab run --verifier-model` / `evoab runs launch --verifier-model` runs the
+  verifier in-process after sealing the trajectory (enabled automatically by
+  Studio and the workbench launcher for custom-instruction and robot runs when
+  no external verifier service is configured).
+- Refine the Studio v2 right-hand execution inspector and run-status
+  projection: unfold **详情** as an inline drawer above the always-visible
+  semantic step rail alongside key-step filtering and a floating jump-to-latest
+  button, render VLM verification verdicts with clickable evidence-frame jump
+  chips and per-step frame-sync pills, classify user-cancelled runs as
+  `interrupted`, and prefer authoritative container native instructions when
+  detecting custom-instruction overrides.
+
+- Rebuild the EvoAB Studio desktop web client (`evoab/apps/studio/static/`) into
+  a three-pane workbench: a searchable run-history sidebar with quick links to
+  models, benchmarks and usage; a single-screen launch canvas (`#new`) with
+  capsule pickers and free-form task instruction input (replacing the old
+  six-step wizard, history table, and split `studio.js`/`run.js`/`direct.js`/
+  `composition.js` scripts); and a run view pairing a large multi-camera stage,
+  physical telemetry bar and outcome card with a full-height semantic
+  `步骤 | 详情` inspector.
+- Unlock optional custom `--instruction` overrides for managed benchmark runs in
+  Studio (`POST /api/runs`) and `evoab runs launch --instruction`. Preserve
+  custom instructions in `LiveMonitor` (`monitor.json`), expose
+  `default_instruction` and `custom_instruction` on run summaries and traces,
+  and report finished custom-instruction benchmark runs whose native verifier
+  returns `task_success: null` as `unverified` instead of `failure`.
+- Hydrate stride-sampled camera images (`observation_sampled` in
+  `trajectory.jsonl`) and per-arm telemetry in both `trace.build_trace` and
+  `direct_trace.build`, allow reading `environment/images/` and legacy
+  `environment/artifacts/images/` frames through Studio's run-file route, and
+  include cached and reasoning token totals in Direct traces.
+
 - R1 Lite hardware with calibrated kinematics now checks each pose step before
   SDK dispatch. Hardware and MuJoCo use the same IK joint-jump, singularity
   and optional controller-limit guards. Existing `[kinematics]` configurations

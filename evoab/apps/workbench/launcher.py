@@ -46,6 +46,7 @@ class LaunchRequest:
     episode_id: str | None = None
     episode_instance_id: str | None = None
     instruction: str | None = None
+    verifier_model: str | None = None
 
 
 def _agent_choice(name: str, launch: AgentLaunch) -> dict:
@@ -121,9 +122,21 @@ def preferred_choice(integration: str, method: str | None, agent: str | None) ->
     return "tools", None
 
 
+def _normalize_instruction(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("instruction must be a string")
+    cleaned = value.strip()
+    if "\x00" in cleaned or len(cleaned) > 8192:
+        raise ValueError("instruction must be at most 8192 characters without NUL")
+    return cleaned or None
+
+
 def resolve_selection(request: LaunchRequest) -> tuple[LaunchRequest, dict, AgentLaunch]:
     if not isinstance(request.method, str) or (request.agent is not None and not isinstance(request.agent, str)):
         raise ValueError("method and agent must be string identifiers")
+    instruction = _normalize_instruction(request.instruction)
     method_id, agent_id = request.method, request.agent
     method = next((item for item in methods(request.integration) if item["id"] == method_id), None)
     if method is None:
@@ -134,7 +147,7 @@ def resolve_selection(request: LaunchRequest) -> tuple[LaunchRequest, dict, Agen
     agent = agent_launch(chosen)
     if agent is None:
         raise ValueError(f"Agent {chosen!r} has no Studio launch configuration")
-    return replace(request, method=method_id, agent=agent_id,
+    return replace(request, method=method_id, agent=agent_id, instruction=instruction,
                    reasoning_effort=method["fixed_effort"] or request.reasoning_effort), method, agent
 
 
@@ -208,6 +221,8 @@ def _build_command(request: LaunchRequest, method: dict, agent: AgentLaunch, out
     else:
         benchmark = request.profile if request.integration == "custom" else request.integration
         flags = ["--benchmark", benchmark, "--task", request.task, "--env-port", str(free_port())]
+        if request.instruction:
+            flags.extend(("--instruction", request.instruction))
     command = [
         sys.executable, "-m", "evoab", "run", *flags,
         "--recipe", str(recipe_path) if recipe_path else method["id"],
@@ -219,6 +234,8 @@ def _build_command(request: LaunchRequest, method: dict, agent: AgentLaunch, out
     ]
     if request.seed is not None:
         command.extend(("--seed", str(request.seed)))
+    if request.verifier_model:
+        command.extend(("--verifier-model", request.verifier_model))
     return command + [
         "--output-dir", str(output_root),
         # Port 0 picks a free port; the CLI then prints the run directory at start.
@@ -249,7 +266,7 @@ def validate(request: LaunchRequest) -> dict:
             raise ValueError("Select a robot backend and enter an instruction")
         task = {"suite": None, "embodiment": target.robot, "instruction": request.instruction}
     else:
-        if request.env_url or request.episode_id or request.episode_instance_id or request.instruction:
+        if request.env_url or request.episode_id or request.episode_instance_id:
             raise ValueError("Studio launches benchmark tasks in managed Docker containers. Select a catalog task.")
         benchmarks.launch_target(request.integration, request.profile, request.task)
         task = benchmarks.task_info(request.integration, request.profile, request.task)
@@ -262,6 +279,8 @@ def validate(request: LaunchRequest) -> dict:
 
     if not isinstance(request.model, str) or not request.model:
         raise ValueError("A model preset is required")
+    if request.verifier_model is not None and (not isinstance(request.verifier_model, str) or not request.verifier_model.strip()):
+        raise ValueError("verifier_model must be a non-empty preset name")
     _agent_option_flags(request, agent)
     if request.visible_tools is not None:
         if not isinstance(request.visible_tools, list) or not all(isinstance(name, str) for name in request.visible_tools):
@@ -275,6 +294,8 @@ def validate(request: LaunchRequest) -> dict:
     if request.team and recipe.entry.brain.model_preset not in (None, request.model):
         raise ValueError("The entry Agent preset must match the launch model")
     presets = {request.model}
+    if request.verifier_model and request.verifier_model.strip().lower() != "none":
+        presets.add(request.verifier_model.strip())
     if request.team:
         presets.update(role.brain.model_preset for role in recipe.roles.values() if role.brain.model_preset)
     if agent.validate_preset is not None:
@@ -367,8 +388,28 @@ def launch(request: LaunchRequest, task: dict, runs_root: Path, *, episode_fd: i
         env["_EVOAB_EPISODE_LOCK_FD"] = str(episode_fd)
         if target and target.physical:
             claim = partial(_mark_hardware_claim, episode_fd)
+    custom_instruction = bool(
+        not target and request.instruction and request.instruction != (task.get("instruction") or "").strip()
+    )
+    raw_verifier = (request.verifier_model or "").strip()
+    env_verifier_model = (env.get("EVOAB_VERIFIER_MODEL") or "").strip()
+    opt_out = raw_verifier.lower() == "none" or (not raw_verifier and env_verifier_model.lower() == "none")
+    if opt_out:
+        # Disable automatic/inherited in-process model verification without overriding an operator verifier URL.
+        env.pop("EVOAB_VERIFIER_MODEL", None)
+    auto_verify = (
+        not opt_out
+        and (target is not None or custom_instruction)
+        and not env.get("EVOAB_VERIFIER_URL")
+        and not env_verifier_model
+    )
+    verifier_model = None if opt_out else (raw_verifier or (request.model if auto_verify else None))
+    effective_request = replace(
+        request if (target or custom_instruction) else replace(request, instruction=None),
+        verifier_model=verifier_model,
+    )
     jobs.start(
-        _build_command(request, method, agent, runs_root, recipe_path),
+        _build_command(effective_request, method, agent, runs_root, recipe_path),
         runs_root / STUDIO_DIR / f"{launch_id}.json",
         env=env,
         pass_fds=(episode_fd,) if episode_fd is not None else (),
@@ -379,7 +420,10 @@ def launch(request: LaunchRequest, task: dict, runs_root: Path, *, episode_fd: i
         profile=request.profile,
         simulated=not target.physical if target else True,
         benchmark=task["suite"],
-        instruction=task.get("instruction"),
+        instruction=request.instruction or task.get("instruction"),
+        default_instruction=task.get("instruction"),
+        custom_instruction=custom_instruction,
+        verifier_model=verifier_model,
         embodiment=task["embodiment"],
         max_steps=task.get("max_steps"),
         task=request.task,

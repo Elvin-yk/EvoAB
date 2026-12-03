@@ -65,14 +65,31 @@ Every method runs on EvoAB's built-in agent; `--model` picks the preset.
 tmux new-session -d -s evoab-studio "evoab studio --port 8770"
 ```
 
-Open `http://<host>:8770`. The header shows the commit Studio runs and turns
-amber when that build has local changes or was updated while the page was open.
-Under **发起任务**, choose **运行评测集** and select a task from a deployed
-benchmark. Starting the run launches its Docker container on the Studio host.
-If the catalog is empty, deploy a benchmark under **设置 → 评测集**.
-For robot simulation or hardware, choose **连接机器人**, select the backend,
-enter its service URL and choose **只读检测连接**. Review the active episode ID
-and cameras before continuing. Editing the target or address requires a new probe.
+Open `http://<host>:8770`. The sidebar header shows the commit Studio runs and
+turns amber when that build has local changes or was updated while the page was
+open. Under **新运行**, choose a deployed benchmark, scene, method (`tools`,
+`code`, `action`) and model preset with reasoning effort from the capsule
+pickers, then enter any task instruction (or click **填入默认指令** to load the
+scene's native reference task). Opening the scene picker on wide viewports shows a two-column visual browser
+with cached initial-frame thumbnails, tabletop object summaries, suite filters
+and a live hover preview pane (plus one-click batch thumbnail generation for
+uncached suites); on viewports `<= 820px` it keeps the scrollable thumbnail
+list while hiding the right hover pane, and selecting a scene still displays
+the full preview above the prompt composer. Selecting a scene displays its initial camera
+views (`scene` / `wrist` toggle, mini PiP and lightbox zoom) and clickable
+scene-object chips directly above the instruction composer, automatically
+rendering and caching step-0 previews inside the benchmark's container when not
+yet cached (`<runtime_root>/scene_previews/`). Starting the run launches its Docker container
+on the Studio host; custom instructions override the scene's default task via
+`--instruction` and automatically attach the shared VLM verifier
+(`--verifier-model` using the selected model preset unless `EVOAB_VERIFIER_URL`
+or `EVOAB_VERIFIER_MODEL` is set) so custom-instruction runs receive a visual
+`success` / `failure` / `insufficient_evidence` verdict instead of relying on
+the fixed native detector.
+If no benchmarks are ready yet, deploy or import one under **评测集** in the
+sidebar footer. For robot simulation or hardware, choose **连接外部机器人服务…**
+from the benchmark picker, select the backend, enter its service URL and choose
+**只读检测并连接**. Review the active episode ID and cameras before launching.
 Studio reserves the service-generated episode instance ID until the run exits.
 Launchers sharing the same Studio configuration reject a duplicate with HTTP 409
 across all addresses of that service. Independent services can reuse a run ID.
@@ -81,12 +98,25 @@ Use its default loopback binding and an authenticated tunnel for remote operator
 Studio's stop action interrupts the local run process. Use the robot's hardware
 controls to stop physical motion and confirm it has stopped.
 Studio and `evoab runs list` read runs throughout the configured runs root,
-including sessions inside experiment folders. Search **运行记录** by task, run ID,
-or relative directory. The CLI accepts that directory as a run reference even
-when several experiments use the same run folder name.
-Open a completed simulation under **运行记录**. In the camera player, use
-**回放来源** to switch between the event timeline and a recording, then press
-play. Runs with only a recording open directly in video mode.
+including sessions inside experiment folders. Filter the sidebar run list by
+instruction, task, run ID, or relative directory, switch between active and
+archived runs (`活跃 / 已归档`), archive or restore finished runs with one click
+(metadata recorded under `.studio/archived.json` without moving files or
+dropping usage history), or permanently delete finished runs after reviewing
+their disk footprint to remove the run directory, launcher logs and cached
+preview videos (`evoab runs archive|unarchive|delete --yes`). The CLI accepts
+that directory as a run reference even when several experiments use the same
+run folder name.
+Selecting a run opens the center scene stage (user task instruction banner,
+synchronized multi-camera live/replay viewport with physical end-effector
+telemetry, and outcome card, plus **同场景重跑** to relaunch in the same scene)
+paired with a full-height right execution inspector that projects `action`,
+`tools` and `code` traces into a continuous semantic step rail (with key-step
+filtering, per-step frame-sync chips, clickable VLM verification evidence
+frames, and a collapsible **详情** drawer unfolding above the timeline for
+token, verifier and environment telemetry). Clicking any step jumps the camera
+stage to that frame; in the viewport header, switch between the frame timeline
+and any recorded MP4/WebM track. Runs with only a recording open directly in video mode.
 Studio plays MP4 or WebM files in the run directory or its `videos/` folder.
 Open Studio on loopback or through an authenticated SSH tunnel to list and play
 recordings. For runs with camera frames, the first playback creates a seekable
@@ -100,10 +130,11 @@ run files, including originals in its replay monitor. Viewers with access to
 Studio can read run summaries, structured traces and resized replay previews
 from the selected runs root and its discovered subdirectories.
 Runs without recorded footage show an empty state.
-**运行记录** also replays the agent timeline with token costs. **设置** manages models and benchmark runtimes. Every Studio action is also
-a command (`evoab runs launch|list|trace|stop`, `evoab benchmarks list|tasks`,
-add `--json`); the HTTP API is at `/openapi.json`. Studio is frozen while new
-capabilities land in the CLI, recipes and SDK first.
+The sidebar footer links to **模型** (provider and preset management), **评测集**
+(Docker deployment, offline image import and uninstall) and **用量** (30-day
+model usage overview). Every Studio action is also a command
+(`evoab runs launch [--instruction TEXT]`, `evoab runs list|trace|stop`,
+`evoab benchmarks list|tasks`, add `--json`); the HTTP API is at `/openapi.json`.
 
 ## Run from the command line
 
@@ -135,6 +166,7 @@ evoab run --benchmark calvin --task open_drawer --recipe tools --model my-model 
 | `--env-gpu` | Which GPU the environment's container uses |
 | `--sam3-url`, `--action-model-url`, `--action-model-checkpoint-sha256` | Where perception and policy services run, and which checkpoint |
 | `--model`, `--reasoning-effort` | Which model preset, and its effort |
+| `--verifier-model`, `--verifier-url` | Run post-episode VLM visual verification in-process with a model preset (`none` disables automatic verification), or submit to a shared verifier service |
 | `--episode-timeout-s`, `--output-dir`, `--experience-dir`, `--monitor` | Wall-clock budget, outputs, live console |
 | `--debug` | Verbose logs and raw model requests in the run record; never changes what the agent sees or does |
 | `--validate-config`, `--print-config` | Check or print the resolved configuration offline |

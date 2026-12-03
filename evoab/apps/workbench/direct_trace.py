@@ -9,13 +9,15 @@ real wait, so the timeline shows both simulated and wall-clock time.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
+import time
 from typing import Any
 
 from evoab.apps.workbench import trace as base
 from evoab.records.artifacts.discovery import recording_only
 from evoab.records.artifacts.trajectory import read_run_records
-from evoab.records.artifacts.usage import read_run_calls, sum_usages
+from evoab.records.artifacts.usage import collect_run_accounting, read_run_calls, sum_usages
 
 
 def is_direct(run_dir: Path) -> bool:
@@ -50,7 +52,8 @@ def _attempts(record: dict, usage_groups: dict) -> list[dict]:
     return attempts
 
 
-def _ending(result: dict | None, native: dict, calls: list[dict], policy: dict, steps: int) -> dict | None:
+def _ending(result: dict | None, native: dict, calls: list[dict], policy: dict, steps: int,
+            events: list[dict] | None = None) -> dict | None:
     if result is None:
         return None
     budget = policy.get("max_episode_steps")
@@ -69,20 +72,37 @@ def _ending(result: dict | None, native: dict, calls: list[dict], policy: dict, 
     if holds:
         chain.append(f"第 {', '.join(map(str, holds))} 次推理没有得到合法动作块，执行了一步原地保持。")
     verdict = result.get("task_success")
-    chain.append("环境验证器判定：" + ("任务成功。" if verdict is True else "任务未完成。" if verdict is False else "无判定。"))
+    verification = base.enrich_verification(result.get("verification"), events or [])
+    chain.append(base.verification_chain_line(verdict, verification))
     return {"task_success": verdict, "failure_category": result.get("failure_category"), "stop_reason": stop,
-            "native_outcome": native, "steps": steps, "step_limit": budget, "chain": chain}
+            "native_outcome": native, "verification": verification, "steps": steps, "step_limit": budget, "chain": chain}
 
 
-def build(run_dir: Path) -> dict[str, Any]:
+_LIVE_CALL_FIELDS = (
+    "index", "phase", "start_step", "observed_steps", "attempt", "max_attempts",
+    "started_at", "attempt_started_at", "api_latency_s", "execution_started_at",
+    "model", "tool", "note", "horizon", "executed_steps", "current_step",
+    "last_error", "updated_at",
+)
+
+
+def build(run_dir: Path, *, live: bool | Callable[[], bool] | None = None) -> dict[str, Any]:
     root = run_dir / "direct"
     policy = base._read_json(root / "policy.json") or {}
-    run = read_run_records(run_dir)
+    events = base._jsonl(run_dir / "trajectory.jsonl")
+    run = read_run_records(run_dir, events=events)
     result = run.result
     monitor = base._read_json(run_dir / "monitor.json") or {}
+    deployment = base._read_json(run_dir / "deployment.json") or {}
+    identity = (result or {}).get("episode_identity") or {}
+    sampled = base.sampled_image_map(run_dir, events=events)
     frames = [{"step": f["step"], "t": f.get("captured_at"), "proprio": f.get("proprio"),
-               "images": f["images"]}
+               "images": f.get("images") or sampled.get(int(f["step"]), {})}
               for f in base._jsonl(root / "frames.jsonl")]
+    is_live = base._resolve_live(run_dir, result, monitor, live)
+    # Read live_state.json BEFORE calls.jsonl (writer appends calls.jsonl first, then clears
+    # live_state.json) so a concurrent inference completion never drops the active call.
+    raw_live_call = base._read_contained_json(run_dir, "direct/live_state.json") if is_live else None
     calls = []
     groups = _attempt_usage(run_dir)
     for record in base._jsonl(root / "calls.jsonl"):
@@ -107,17 +127,40 @@ def build(run_dir: Path) -> dict[str, Any]:
         "repairs": sum(max(0, (c["output_attempts"] or 1) - 1) for c in calls),
         "safe_holds": sum(1 for c in calls if c["safe_hold"]),
         "clamped_calls": sum(1 for c in calls if c["safety_clamped"]),
-        **{key: sum(c["usage"][key] for c in calls) if all(c["usage"] is not None for c in calls) else None
-           for key in ("input_tokens", "output_tokens", "total_tokens")},
+        **{key: sum(c["usage"].get(key, 0) for c in calls) if all(c["usage"] is not None for c in calls) else None
+           for key in ("input_tokens", "cached_input_tokens", "cache_write_tokens",
+                       "output_tokens", "reasoning_tokens", "total_tokens")},
     }
-    t0 = monitor.get("started_at") or policy.get("started_at")
+    t0 = monitor.get("started_at") or deployment.get("started_at") or policy.get("started_at")
     t_end = monitor.get("finished_at") or (result or {}).get("finished_at")
+    live_call = (
+        {k: raw_live_call.get(k) for k in _LIVE_CALL_FIELDS if k in raw_live_call}
+        if isinstance(raw_live_call, dict) and isinstance(raw_live_call.get("index"), int) and raw_live_call["index"] > len(calls)
+        else None
+    )
+    first_request = calls[0]["requested_at"] if calls else (live_call.get("started_at") if live_call else None)
+    try:
+        accounting = collect_run_accounting(run_dir)
+    except OSError:
+        accounting = {}
     return {
-        "kind": "direct", "t0": t0, "t_end": t_end, "live": result is None and not recording_only(run_dir, result),
-        "instruction": policy.get("instruction") or monitor.get("instruction"),
+        "kind": "direct", "t0": t0, "t_end": t_end, "server_now": time.time(), "live": is_live,
+        "instruction": policy.get("instruction") or (result or {}).get("instruction") or monitor.get("instruction"),
+        "default_instruction": (
+            (identity.get("metadata") or {}).get("instruction")
+            or identity.get("task")
+            or monitor.get("default_instruction")
+        ),
+        "deployment": base._deployment_summary(deployment),
+        "stages": base._stages(
+            run_dir, events, base._spans(run_dir), frames, first_request, result,
+            live=is_live, direct=True, policy=policy,
+        ),
+        "live_call": live_call,
+        "usage_by_phase": accounting.get("usage_by_phase"),
         "max_steps": policy.get("max_episode_steps"), "policy": {k: v for k, v in policy.items() if k != "blocks"},
         "prompt_blocks": policy.get("blocks") or {}, "frames": frames, "calls": calls, "totals": totals,
-        "ending": _ending(result, run.native_outcome or {}, calls, policy, steps),
+        "ending": _ending(result, run.native_outcome or {}, calls, policy, steps, events),
     }
 
 

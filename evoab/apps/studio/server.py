@@ -148,6 +148,38 @@ def create_app(runs_root: Path) -> FastAPI:
     def benchmark_demo(integration: str, profile: str, task: str) -> FileResponse:
         return FileResponse(bench.demo(integration, profile, task), media_type="video/mp4")
 
+    @app.get("/api/benchmarks/{integration}/{profile}/previews/status")
+    def benchmark_preview_status(integration: str, profile: str) -> dict[str, Any]:
+        return bench.scene_preview_status(integration, profile)
+
+    @app.post("/api/benchmarks/{integration}/{profile}/previews/ensure")
+    def benchmark_preview_ensure(
+        integration: str,
+        profile: str,
+        request: Request,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict[str, Any]:
+        authorize_operator(request)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="request body must be a JSON object")
+        tasks = payload.get("tasks")
+        suite = payload.get("suite")
+        if suite is not None and not isinstance(suite, str):
+            raise HTTPException(status_code=422, detail="suite must be a string")
+        force = payload.get("force", False)
+        if not isinstance(force, bool):
+            raise HTTPException(status_code=422, detail="force must be a boolean")
+        return bench.ensure_scene_previews(integration, profile, tasks=tasks, suite=suite, force=force)
+
+    @app.get("/api/benchmarks/{integration}/{profile}/previews/{task:path}")
+    def benchmark_preview_image(integration: str, profile: str, task: str, camera: str = "scene") -> FileResponse:
+        path = bench.scene_preview_file(integration, profile, task, camera=camera)
+        return FileResponse(
+            path,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.get("/api/system/check")
     def system_check() -> dict[str, Any]:
         return bench.system_check()
@@ -222,6 +254,29 @@ def create_app(runs_root: Path) -> FastAPI:
             authorize_robot(request, str(payload.get("env_url") or ""))
         return bench.launch(payload)
 
+    @app.post("/api/runs/archive")
+    def run_archive(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        authorize_operator(request)
+        key = payload.get("key")
+        archived = payload.get("archived")
+        if not isinstance(key, str) or not key.strip() or not isinstance(archived, bool):
+            raise HTTPException(status_code=422, detail="key (string) and archived (boolean) are required")
+        return bench.set_run_archived(key.strip(), archived)
+
+    @app.get("/api/runs/disk-usage")
+    def run_disk_usage(key: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
+        if not key.strip():
+            raise HTTPException(status_code=422, detail="key is required")
+        return bench.run_disk_usage(key.strip())
+
+    @app.delete("/api/runs")
+    def run_delete(key: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
+        if not key.strip():
+            raise HTTPException(status_code=422, detail="key is required")
+        return bench.delete_run(key.strip())
+
     @app.post("/api/runs/{launch_id}/stop")
     def run_stop(launch_id: str, request: Request) -> dict[str, Any]:
         return bench.stop(launch_id, authorize_robot=lambda: authorize_operator(request))
@@ -233,11 +288,13 @@ def create_app(runs_root: Path) -> FastAPI:
     # -- trace: step-by-step reconstruction of one run ------------------------
 
     @app.get("/api/trace/{run_id}")
-    def run_trace(run_id: str) -> dict[str, Any]:
+    def run_trace(run_id: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.trace(run_id)
 
     @app.get("/api/trace/{run_id}/rounds/{index}")
-    def run_round(run_id: str, index: int) -> dict[str, Any]:
+    def run_round(run_id: str, index: int, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.round(run_id, index)
 
     @app.get("/api/trace/{run_id}/videos")
@@ -274,7 +331,7 @@ def create_app(runs_root: Path) -> FastAPI:
                 raise HTTPException(400, "unsupported preview size")
             return Response(preview_image(str(path), path.stat().st_mtime_ns, width),
                             media_type="image/jpeg", headers=headers)
-        if path.suffix in (".md", ".json"):
+        if path.suffix in (".md", ".json", ".log"):
             headers["Cache-Control"] = "no-cache"
             return FileResponse(path, media_type="text/plain; charset=utf-8", headers=headers)
         return FileResponse(path, headers=headers)

@@ -54,6 +54,10 @@ def _tool_time(call: dict) -> str:
 
 def _runs_list(bench, args) -> None:
     runs = bench.runs()
+    if getattr(args, "archived", False):
+        runs = [r for r in runs if r.get("archived")]
+    elif not getattr(args, "all", False):
+        runs = [r for r in runs if not r.get("archived")]
     if args.status:
         runs = [r for r in runs if r["status"] == args.status]
     runs = runs[: args.limit] if args.limit else runs
@@ -64,6 +68,32 @@ def _runs_list(bench, args) -> None:
              r.get("model"), r.get("attempt"), r.get("environment_steps"), f"{r.get('elapsed_s') or 0:.0f}s",
              _tokens(r["usage"].get("total_tokens")), _when(r.get("started_at"))] for r in runs],
            ["ID", "STATUS", "TASK", "SUITE", "MODEL", "N", "STEPS", "TIME", "TOKENS", "STARTED"])
+
+
+def _runs_archive(bench, args) -> None:
+    archived = args.action == "archive"
+    result = bench.set_run_archived(args.run, archived)
+    if args.json:
+        _print_json(result)
+        return
+    verb = "Archived" if archived else "Restored"
+    print(f"{verb} #{result['short_id']} ({result['key']})")
+
+
+def _runs_delete(bench, args) -> None:
+    if not args.yes:
+        info = bench.run_disk_usage(args.run)
+        mb = info["bytes"] / (1024 * 1024)
+        raise ValueError(
+            f"Permanent deletion removes #{info['short_id']} ({info.get('directory') or info['key']}, "
+            f"{mb:.2f} MiB). Re-run with --yes to confirm."
+        )
+    result = bench.delete_run(args.run)
+    if args.json:
+        _print_json(result)
+        return
+    mb = result["freed_bytes"] / (1024 * 1024)
+    print(f"Deleted #{result['short_id']} ({result.get('directory') or result['deleted']}), freed {mb:.2f} MiB")
 
 
 def _runs_show(bench, args) -> None:
@@ -77,6 +107,8 @@ def _runs_show(bench, args) -> None:
         if run.get(key) not in (None, ""):
             print(f"{key:18} {run[key]}")
     print(f"{'started':18} {_when(run.get('started_at'))}")
+    if run.get("archived"):
+        print(f"{'archived':18} {_when(run.get('archived_at'))}")
     usage = run.get("usage") or {}
     cache_bits = [f"{_tokens(usage.get('cached_input_tokens'))} cached"]
     if usage.get("cache_write_tokens"):
@@ -258,6 +290,10 @@ def _runs_launch(bench, args) -> None:
     }
     if agent is not None:
         payload["agent"] = agent
+    if args.instruction is not None:
+        payload["instruction"] = args.instruction
+    if args.verifier_model is not None:
+        payload["verifier_model"] = args.verifier_model
     if params:
         payload["params"] = params
     result = bench.launch(payload)
@@ -473,18 +509,26 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--json", action="store_true", help="Print the machine-readable payload")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    runs = sub.add_parser("runs", help="List, launch, inspect and stop runs").add_subparsers(dest="action", required=True)
-    p = runs.add_parser("list", parents=[common], help="List runs, newest first")
+    runs = sub.add_parser("runs", help="List, launch, inspect, archive, delete and stop runs").add_subparsers(dest="action", required=True)
+    p = runs.add_parser("list", parents=[common], help="List runs, newest first (active only by default)")
     p.add_argument("--status", choices=("running", "starting", "success", "unverified", "failure", "error", "interrupted", "failed"))
     p.add_argument("--limit", type=int, default=0)
+    scope = p.add_mutually_exclusive_group()
+    scope.add_argument("--archived", action="store_true", help="List archived runs only")
+    scope.add_argument("--all", action="store_true", help="Include archived runs alongside active ones")
     p.set_defaults(handler=_runs_list)
     for name, handler, help_text in (("show", _runs_show, "Summary of one run"),
                                      ("stop", _runs_stop, "Stop a running run"),
-                                     ("log", _runs_log, "Launcher log of a run")):
+                                     ("log", _runs_log, "Launcher log of a run"),
+                                     ("archive", _runs_archive, "Archive a run (hides from active list; keeps files)"),
+                                     ("unarchive", _runs_archive, "Restore an archived run to the active list"),
+                                     ("delete", _runs_delete, "Permanently delete a run's files from disk")):
         p = runs.add_parser(name, parents=[common], help=help_text)
         p.add_argument("run", help="Short ID (e.g. 721e018e), run directory name or launch ID")
         if name == "log":
             p.add_argument("--lines", type=int, default=200)
+        if name == "delete":
+            p.add_argument("-y", "--yes", action="store_true", help="Confirm permanent deletion")
         p.set_defaults(handler=handler)
     p = runs.add_parser("trace", parents=[common], help="Step-by-step account of a run (rounds, tool calls, ending)")
     p.add_argument("run")
@@ -493,6 +537,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = runs.add_parser("launch", parents=[common], help="Start a run in the background (same as Studio)")
     p.add_argument("--benchmark", required=True, help="libero, libero_pro, calvin or a registered custom benchmark")
     p.add_argument("--task", required=True, help="Task ID as listed by `evoab benchmarks tasks`, e.g. libero_object/pick_up_...")
+    p.add_argument("--instruction", help="Override the benchmark task's default instruction")
+    p.add_argument("--verifier-model", help="EvoAB model preset for post-run VLM verification (auto-enabled on custom instructions)")
     p.add_argument("--model", help="Model preset (default: the last one launched)")
     p.add_argument("--effort", help="Reasoning effort (default: settings.default_effort or low)")
     p.add_argument("--method", help="Method id from `evoab methods list` (default: the last one launched)")
