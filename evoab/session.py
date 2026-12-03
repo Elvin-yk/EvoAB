@@ -719,6 +719,7 @@ class Session:
                     session_dir=assembly.session_dir,
                     should_stop=should_stop,
                     deadline=self._deadline,
+                    on_abort=self._abort_active_work,
                 )
             _log_agent_result(self._agent_result)
         except KeyboardInterrupt as error:
@@ -819,6 +820,7 @@ class Session:
                     announce_finish=False,
                     should_stop=should_stop,
                     deadline=self._deadline,
+                    on_abort=self._abort_active_work,
                 )
         except Exception as error:  # noqa: BLE001 - a failed sub-run is a report, not a crashed episode.
             logger.exception("Role %s failed", role)
@@ -867,12 +869,16 @@ class Session:
             raise RuntimeError("Session is closed")
         self._subscriptions.add(callback)
 
+    def _abort_active_work(self, reason: str = "interrupted") -> None:
+        """Revoke code bridge admission and stop in-flight motion/code work without replaying receipts."""
+        self._cancel_event.set()
+        if self._assembly is not None and self._assembly.code_tools is not None:
+            self._assembly.code_tools.cancel(reason)
+
     def cancel(self) -> None:
         if self._closed:
             return
-        self._cancel_event.set()
-        if self._assembly is not None and self._assembly.code_tools is not None:
-            self._assembly.code_tools.cancel("interrupted")
+        self._abort_active_work("interrupted")
         with self._role_lock:
             agents = [self._agent, *self._role_agents]
         for agent in agents:

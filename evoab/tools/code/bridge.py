@@ -15,7 +15,14 @@ from typing import Any
 from uuid import uuid4
 
 from evoab.runtime import ExecutionResult, ToolExecutor
-from evoab.runtime.correlation import call_context, execution_role, held_resources_scope
+from evoab.runtime.correlation import (
+    ResourceLease,
+    call_context,
+    current_call,
+    current_http_scope_token,
+    execution_role,
+    held_resources_scope,
+)
 from evoab.servers.mcp.http import HttpMcpServer
 from evoab.servers.mcp.results import encode_call_error, encode_call_result
 from evoab.tools.client import ToolClient
@@ -26,9 +33,9 @@ from evoab.tools.toolkit import ToolOutput
 class _ActiveScope:
     role: str
     role_run: str | None = None
-    call_id: str | None = None
+    parent_call_id: str | None = None
     batch_id: str = ""
-    held_resources: dict[str, str] | None = None
+    held_leases: dict[str, ResourceLease] | None = None
 
 
 class CodePolicyBridge(ToolExecutor):
@@ -53,7 +60,7 @@ class CodePolicyBridge(ToolExecutor):
         self._lock = Lock()
         self._scope_lock = Lock()
         self._active_tokens: dict[str, _ActiveScope] = {}
-        self._channels: list[Callable[[], None]] = []
+        self._channels: set[Callable[[], None]] = set()
         self._event_bus = event_bus
         self._clients = {
             role: ToolClient(executor, self._require_active)
@@ -104,18 +111,18 @@ class CodePolicyBridge(ToolExecutor):
         role_run: str | None = None,
         call_id: str | None = None,
         batch_id: str = "",
-        held_resources: dict[str, str] | None = None,
+        held_leases: dict[str, ResourceLease] | None = None,
     ):
-        """Mint a single-call cryptographic token bound strictly to ``role`` and its leases."""
+        """Mint a single-call cryptographic scope token bound strictly to ``role`` and its live leases."""
         if role not in self._executors:
             raise PermissionError(f"Role {role!r} is not authorized to invoke robot tools from code")
         token = secrets.token_urlsafe(32)
         scope = _ActiveScope(
             role=role,
             role_run=role_run,
-            call_id=call_id,
+            parent_call_id=call_id,
             batch_id=batch_id,
-            held_resources=dict(held_resources) if held_resources else None,
+            held_leases=dict(held_leases) if held_leases else None,
         )
         with self._scope_lock:
             self._active_tokens[token] = scope
@@ -154,6 +161,7 @@ class CodePolicyBridge(ToolExecutor):
         *,
         auth_token: str | None,
         expected_role: str | None = None,
+        child_call_id: str | None = None,
     ) -> ExecutionResult:
         """Execute one robot tool call only when ``auth_token`` matches an active scope."""
         with self._lock:
@@ -176,16 +184,17 @@ class CodePolicyBridge(ToolExecutor):
                         extra={"no_execution": True},
                     )
                 )
-            call_ctx = (
-                call_context(scope.call_id, scope.batch_id)
-                if scope.call_id
-                else nullcontext()
+            effective_call_id = child_call_id or current_call().get("call_id") or ("mcp_" + uuid4().hex)
+            call_ctx = call_context(
+                effective_call_id,
+                scope.batch_id,
+                parent_call_id=scope.parent_call_id,
             )
             try:
                 with (
                     execution_role(scope.role, scope.role_run),
                     call_ctx,
-                    held_resources_scope(scope.held_resources),
+                    held_resources_scope(scope.held_leases),
                 ):
                     output = client.call(name, arguments)
             except Exception:
@@ -201,10 +210,15 @@ class CodePolicyBridge(ToolExecutor):
             return ExecutionResult.completed(output)
 
     def call(self, name, arguments):
-        """Deny unauthenticated calls lacking an active per-call scope token."""
-        token = arguments.get("_auth_token") if isinstance(arguments, dict) else None
-        clean_args = {k: v for k, v in arguments.items() if k != "_auth_token"} if isinstance(arguments, dict) else arguments
-        return self.call_with_token(name, clean_args, auth_token=token)
+        """HTTP MCP dispatch entrypoint: reads the per-call scope token from HTTP header context."""
+        scope_token = current_http_scope_token()
+        child_call_id = current_call().get("call_id")
+        return self.call_with_token(
+            name,
+            arguments,
+            auth_token=scope_token,
+            child_call_id=child_call_id,
+        )
 
     def open_role_channel(self, role: str) -> tuple[socket.socket, Callable[[], None]]:
         """Create a dedicated AF_UNIX socketpair serving ONLY ``role``'s authorized ToolView."""
@@ -254,10 +268,13 @@ class CodePolicyBridge(ToolExecutor):
                             )
                         )
                     try:
-                        with call_context(transport_call_id):
-                            res = self.call_with_token(
-                                name, arguments, auth_token=token, expected_role=role
-                            )
+                        res = self.call_with_token(
+                            name,
+                            arguments,
+                            auth_token=token,
+                            expected_role=role,
+                            child_call_id=transport_call_id,
+                        )
                         encoded = encode_call_result(res)
                     except Exception as error:  # noqa: BLE001 - tool errors are MCP results.
                         encoded = encode_call_error(error)
@@ -302,6 +319,8 @@ class CodePolicyBridge(ToolExecutor):
 
         def _close_channel() -> None:
             stop_event.set()
+            with self._scope_lock:
+                self._channels.discard(_close_channel)
             try:
                 parent_sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -312,7 +331,7 @@ class CodePolicyBridge(ToolExecutor):
                 pass
 
         with self._scope_lock:
-            self._channels.append(_close_channel)
+            self._channels.add(_close_channel)
         return child_sock, _close_channel
 
     def close(self) -> None:

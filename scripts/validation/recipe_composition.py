@@ -570,6 +570,9 @@ class MultiRoleAssembly(unittest.TestCase):
             "OPENAI_API_KEY": "sk-env-secret-test",
             "EVOAB_AGENT_HOME": str(secret_dir),
         }):
+            # Give secret_file a future mtime so only symlink rejection (not mtime filtering) excludes leak.png.
+            future = time.time() + 60.0
+            os.utime(secret_file, (future, future))
             code_tools = CodeTools(scratch_dir, image_dir)
             try:
                 snippet = f"""
@@ -595,8 +598,10 @@ except PermissionError as err:
     results["net_policy"] = f"EPERM:{{err.errno in (errno.EPERM, errno.EACCES)}}"
 except OSError as err:
     results["net_policy"] = f"OTHER:{{err.errno}}"
-# Plant a symlink inside image_dir pointing outside sandbox; collector must reject it (CWE-59).
+# Plant a symlink inside image_dir pointing outside sandbox AND a real new PNG.
 os.symlink({str(secret_file)!r}, os.path.join(os.environ["EVOAB_CODE_IMAGES"], "leak.png"))
+with open(os.path.join(os.environ["EVOAB_CODE_IMAGES"], "ok.png"), "wb") as fh:
+    fh.write(b"\\x89PNG\\r\\n\\x1a\\nTEST")
 print(results)
 """
                 out = code_tools.run_code(code=snippet, timeout_s=15)
@@ -608,21 +613,41 @@ print(results)
                 self.assertIn("'write_escape': 'BLOCKED'", stdout)
                 self.assertIn("'net_policy': 'EPERM:True'", stdout)
                 self.assertFalse(escape_file.exists())
-                # Symlink inside image_dir must NOT be attached as an image!
-                self.assertEqual(out.images, [])
+                # Only the real regular PNG is attached; the symlink with future mtime must NOT be attached!
+                self.assertEqual([img.name for img in out.images], ["ok.png"])
 
-                # Verify close() returns within a short bounded deadline even if a script is sleeping.
+                # Deterministic snapshot diffing: a follow-up call writing no new images returns [] (no duplicates).
+                out2 = code_tools.run_code(code="print('SECOND_OK')", timeout_s=10)
+                self.assertTrue(out2.success, out2.error or out2.extra)
+                self.assertEqual(out2.images, [])
+
+                # Verify close() returns within a short bounded deadline even when a script is actively sleeping.
+                started_flag = scratch_dir / "started.flag"
                 holder = {}
                 t = threading.Thread(
-                    target=lambda: holder.setdefault("out", code_tools.run_code(code="import time; time.sleep(60)", timeout_s=60)),
+                    target=lambda: holder.setdefault(
+                        "out",
+                        code_tools.run_code(
+                            code=(
+                                "import pathlib, time\n"
+                                f"pathlib.Path({str(started_flag)!r}).write_text('ready')\n"
+                                "time.sleep(60)\n"
+                            ),
+                            timeout_s=60,
+                        ),
+                    ),
                     daemon=True,
                 )
                 t.start()
-                time.sleep(0.25)
+                wait_until = time.monotonic() + 5.0
+                while not started_flag.exists() and time.monotonic() < wait_until:
+                    time.sleep(0.02)
+                self.assertTrue(started_flag.exists(), "sleeping script never entered sleep")
                 t0 = time.monotonic()
                 code_tools.close()
                 elapsed = time.monotonic() - t0
                 t.join(timeout=3.0)
+                self.assertFalse(t.is_alive(), "run_code thread stayed blocked after close()")
                 self.assertLess(elapsed, 3.0)
             finally:
                 listener.close()
@@ -702,7 +727,8 @@ print(results)
         self.assertEqual(out.action.executed, "some")
         self.assertFalse(out.action.complete)
 
-        # 3) NativeAgent enforces absolute deadline before issuing model calls.
+        # 3) NativeAgent enforces absolute deadline and invokes on_abort before returning.
+        aborted = []
         agent = NativeAgent(model="demo")
         res = agent.run(
             prompt=SimpleNamespace(system="s", user="u", images=()),
@@ -711,10 +737,144 @@ print(results)
             executor=SimpleNamespace(get_tool_schemas=lambda: []),
             session_dir=Path(tempfile.mkdtemp()),
             deadline=time.monotonic() - 1.0,
+            on_abort=aborted.append,
         )
         self.assertFalse(res.success)
         self.assertEqual(res.stop_reason, "timeout")
         self.assertEqual(res.turns_used, 0)
+        self.assertEqual(aborted, ["timeout"])
+
+    def test_round3_leases_correlation_http_dual_auth_and_aborted_round(self):
+        import asyncio
+        import threading
+        import time
+        from evoab.agent.calls import RecordingHook
+        from evoab.runtime.correlation import ResourceLease, call_context, current_call
+        from evoab.runtime.serial import SerialToolExecutor
+        from evoab.tools.code.bridge import CodePolicyBridge
+        from evoab.tools.code.client import Robot, ToolCallError
+        from evoab.tools.code.provider import CodeTools
+        from evoab.tools.toolkit import ToolDef, ToolOutput, Toolkit
+
+        # 1) RecordingHook.finalize_aborted_iteration persists incomplete round with unconfirmed/not_started status.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "agent"
+            hook = RecordingHook(root)
+            ctx = SimpleNamespace(
+                iteration=0,
+                response=SimpleNamespace(
+                    content="planning",
+                    reasoning_content="",
+                    usage={"prompt_tokens": 10, "completion_tokens": 5},
+                    finish_reason="tool_calls",
+                ),
+                tool_calls=[
+                    SimpleNamespace(id="c1", name="capture_scene", arguments={}),
+                    SimpleNamespace(id="c2", name="move", arguments={"x": 1}),
+                    SimpleNamespace(id="c3", name="finish", arguments={}),
+                ],
+                tool_results=["{\"ok\": true}"],
+            )
+            asyncio.run(hook.before_iteration(ctx))
+            asyncio.run(hook.before_execute_tools(ctx))
+            asyncio.run(hook.before_execute_tool(ctx, ctx.tool_calls[0], None, {}))
+            asyncio.run(hook.after_execute_tool(ctx, ctx.tool_calls[0], None, {}, '{"ok": true}'))
+            asyncio.run(hook.before_execute_tool(ctx, ctx.tool_calls[1], None, {"x": 1}))
+            hook.finalize_aborted_iteration("timeout")
+            self.assertEqual(hook.completed_rounds, 0)
+            rounds_path = root / "rounds.jsonl"
+            self.assertTrue(rounds_path.is_file())
+            record = json.loads(rounds_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertTrue(record["incomplete"])
+            self.assertEqual(record["stop_reason"], "timeout")
+            self.assertEqual(
+                [tc["status"] for tc in record["tool_calls"]],
+                ["completed", "unconfirmed", "not_started"],
+            )
+
+        # 2) ResourceLease drains in-flight nested calls before releasing and rejects post-revoke entries.
+        lease = ResourceLease("outer-1")
+        self.assertTrue(lease.try_enter_nested())
+        drained = threading.Event()
+        def _revoke():
+            lease.revoke_and_drain()
+            drained.set()
+        revoker = threading.Thread(target=_revoke, daemon=True)
+        revoker.start()
+        time.sleep(0.05)
+        self.assertFalse(drained.is_set(), "revoke_and_drain returned while nested call was in-flight")
+        self.assertFalse(lease.try_enter_nested(), "revoked lease must reject new nested entries")
+        lease.exit_nested()
+        revoker.join(timeout=2.0)
+        self.assertTrue(drained.is_set())
+
+        # 3) Concurrent Robot calls over AF_UNIX preserve distinct child call_ids + parent_call_id without interleaving.
+        observed_calls = []
+        tk = Toolkit()
+        def echo_call(tag: str = ""):
+            observed_calls.append((tag, current_call()))
+            return ToolOutput(extra={"tag": tag})
+        tk.register_tools([
+            ToolDef(
+                "echo_call",
+                {
+                    "name": "echo_call",
+                    "description": "echo",
+                    "input_schema": {"type": "object", "properties": {"tag": {"type": "string"}}},
+                },
+                handler=echo_call,
+            ),
+        ])
+        serial_exec = SerialToolExecutor(tk)
+        code_tools = CodeTools(self.directory / "conc_scratch", self.directory / "conc_images")
+        code_tools.bind_executor(serial_exec)
+        try:
+            with call_context("parent-call-99", "batch-7"):
+                out = code_tools.run_code(
+                    code=(
+                        "import concurrent.futures\n"
+                        "with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:\n"
+                        "    f1 = pool.submit(robot.tools.echo_call, tag='A')\n"
+                        "    f2 = pool.submit(robot.tools.echo_call, tag='B')\n"
+                        "    r1, r2 = f1.result(), f2.result()\n"
+                        "print('TAGS', sorted([r1.data['tag'], r2.data['tag']]), 'IDS_DIFF', r1.call_id != r2.call_id)\n"
+                    ),
+                    timeout_s=15,
+                )
+            self.assertTrue(out.success, out.error or out.extra)
+            self.assertIn("TAGS ['A', 'B'] IDS_DIFF True", out.extra.get("stdout", ""))
+            self.assertEqual(len(observed_calls), 2)
+            ids = {info.get("call_id") for _, info in observed_calls}
+            parents = {info.get("parent_call_id") for _, info in observed_calls}
+            self.assertEqual(len(ids), 2)
+            self.assertNotIn("parent-call-99", ids)
+            self.assertEqual(parents, {"parent-call-99"})
+        finally:
+            code_tools.close()
+
+        # 4) HTTP MCP dual credentials: server Bearer token + per-call X-EvoAB-Scope-Token header are both required.
+        bridge = CodePolicyBridge(serial_exec)
+        url = bridge.start()
+        try:
+            # Missing HTTP server Bearer token fails at HTTP 401.
+            with self.assertRaises(RuntimeError):
+                Robot(url=url, image_dir=self.directory / "http_imgs")
+            # Valid Bearer token but missing scope token fails server-side scope authorization.
+            with Robot(url=url, auth_token=bridge.http_auth_token, image_dir=self.directory / "http_imgs") as rob_no_scope:
+                with self.assertRaises(ToolCallError):
+                    rob_no_scope.tools.echo_call(tag="no_scope")
+            # Valid Bearer token + active scope token succeeds without mutating tool arguments.
+            with bridge.active_scope(role="main", call_id="http-parent") as scope_tok:
+                with Robot(
+                    url=url,
+                    auth_token=bridge.http_auth_token,
+                    scope_token=scope_tok,
+                    image_dir=self.directory / "http_imgs",
+                ) as rob:
+                    res = rob.tools.echo_call(tag="http_ok")
+                    self.assertEqual(res.data["tag"], "http_ok")
+        finally:
+            bridge.close()
 
 
 class ToolViewChecks(unittest.TestCase):

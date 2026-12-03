@@ -65,7 +65,7 @@ def _summarize_namespace(ns: dict[str, Any]) -> list[str]:
     return sorted(summary)
 
 
-def main() -> int:
+def main(*, emit_ready: bool = False) -> int:
     # Kernel sandbox is already active before execve; now enter the writable episode scratch workspace.
     workspace = Path(os.environ.get("EVOAB_CODE_WORKSPACE") or os.getcwd()).resolve()
     os.chdir(workspace)
@@ -75,6 +75,9 @@ def main() -> int:
     has_bridge = bool(os.environ.get("EVOAB_CODE_BRIDGE_FD") or os.environ.get("EVOAB_CODE_URL"))
     robot_instance = _make_robot() if has_bridge else None
     namespace = _new_namespace(workspace, robot_instance)
+    if emit_ready:
+        rpc_out.write(json.dumps({"ready": True}) + "\n")
+        rpc_out.flush()
 
     for raw in rpc_in:
         raw = raw.strip()

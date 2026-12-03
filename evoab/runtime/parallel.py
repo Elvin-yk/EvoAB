@@ -127,7 +127,15 @@ class ParallelToolExecutor(ToolExecutor):
             self._result_read(job)
         return cancelled
 
-    def _call(self, name: str, arguments: dict[str, Any], *, background=False, defer_wait=False) -> ExecutionResult:
+    def _call(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        background=False,
+        defer_wait=False,
+        _nested_lease_held: bool = False,
+    ) -> ExecutionResult:
         if name in self._control_names:
             execution_id = uuid.uuid4().hex[:12]
             self.emit_execution("started", execution_id, name, arguments, "jobs")
@@ -153,17 +161,26 @@ class ParallelToolExecutor(ToolExecutor):
             policy = replace(policy, return_mode="background")
         if self._resource_scheduling == "global-serial":
             policy = replace(policy, resource_key="__global__", concurrency="exclusive")
-        from evoab.runtime.correlation import active_held_resources
+        from evoab.runtime.correlation import active_held_leases
 
-        # A nested call from inside a tool that already holds this exclusive resource
+        # A nested call from inside a tool that STILL actively holds this exclusive resource
         # (e.g. robot.tools.* via ToolClient.call -> submit() inside run_code under global-serial)
-        # must run inline instead of queuing behind its own parent job and deadlocking.
-        nested_on_held = policy.resource_key in active_held_resources()
-        if nested_on_held:
+        # must run inline while holding an in-flight reference on the outer lease so the outer
+        # job cannot release the resource before the nested call completes.
+        if _nested_lease_held:
             policy = replace(policy, return_mode="immediate")
             return ExecutionResult.completed(
                 self._execute_with_events(name, arguments, policy)
             )
+        outer_lease = active_held_leases().get(policy.resource_key)
+        if outer_lease is not None and outer_lease.try_enter_nested():
+            try:
+                policy = replace(policy, return_mode="immediate")
+                return ExecutionResult.completed(
+                    self._execute_with_events(name, arguments, policy)
+                )
+            finally:
+                outer_lease.exit_nested()
         # concurrency chooses execution placement; mode chooses whether the caller waits.
         if policy.return_mode == "immediate" and policy.concurrency == "parallel":
             return ExecutionResult.completed(

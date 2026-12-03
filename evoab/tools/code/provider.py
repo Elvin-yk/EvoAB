@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Mapping
+import heapq
 import json
 import os
 from pathlib import Path
 import queue
+import select
 import socket
 import stat
 import subprocess
@@ -23,7 +25,7 @@ from typing import Any
 
 from evoab.agent.context.prompt import PromptContribution
 from evoab.envs.composition import ModuleSelection, ToolModule
-from evoab.runtime.correlation import active_held_resources, current_call, current_role, current_role_run
+from evoab.runtime.correlation import active_held_leases, current_call, current_role, current_role_run
 from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.tools.code.bridge import CodePolicyBridge
 from evoab.tools.code.sandbox import prepare_worker_launch
@@ -35,8 +37,10 @@ NAMES = (WRITE_CODE, RUN_CODE)
 DEFAULT_FILE = "main.py"
 MAX_OUTPUT_CHARS = 12_000
 MAX_IMAGES = 6
-_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+_MAX_TOTAL_IMAGE_BYTES = 32 * 1024 * 1024
 _SHUTDOWN_GRACE_S = 1.5
+_STARTUP_TIMEOUT_S = 15.0
 
 
 def tool_policies(names=NAMES) -> dict[str, ToolExecutionPolicy]:
@@ -129,6 +133,10 @@ class _WorkerCancelled(RuntimeError):
     """Raised when a worker is cancelled or closed before or during spawn."""
 
 
+class _WorkerStartupError(RuntimeError):
+    """Raised when the isolated worker fails to complete sandbox startup within the budget."""
+
+
 class _PersistentWorker:
     """Supervise one sandboxed, long-lived Python subprocess for continuous ``run_code`` calls."""
 
@@ -155,19 +163,20 @@ class _PersistentWorker:
         self._closed = False
 
     def _spawn_locked(self) -> tuple[subprocess.Popen[str], queue.Queue[str | None]]:
-        """Spawn a new worker generation with its own dedicated response queue and AF_UNIX channel."""
+        """Spawn a new sandboxed worker generation (no ``preexec_fn``) with its own response queue."""
         if self._cancelled or self._closed:
             raise _WorkerCancelled("Code worker was cancelled or closed")
         self._workspace_dir.mkdir(parents=True, exist_ok=True)
         child_sock: socket.socket | None = None
         channel_close: Callable[[], None] | None = None
-        pass_fds: tuple[int, ...] = ()
+        spec_r_fd: int | None = None
+        pass_fds: list[int] = []
         bridge_fd: int | None = None
         if self._open_channel is not None:
             child_sock, channel_close = self._open_channel()
             bridge_fd = child_sock.fileno()
             os.set_inheritable(bridge_fd, True)
-            pass_fds = (bridge_fd,)
+            pass_fds.append(bridge_fd)
         try:
             launch = prepare_worker_launch(
                 self._workspace_dir,
@@ -176,33 +185,50 @@ class _PersistentWorker:
                 bridge_fd=bridge_fd,
                 extra_env=self._extra_env,
             )
+            env = dict(launch.env)
+            if launch.sandbox_spec_bytes is not None:
+                r_fd, w_fd = os.pipe()
+                view = memoryview(launch.sandbox_spec_bytes)
+                try:
+                    while view:
+                        written = os.write(w_fd, view)
+                        view = view[written:]
+                finally:
+                    os.close(w_fd)
+                os.set_inheritable(r_fd, True)
+                spec_r_fd = r_fd
+                pass_fds.append(r_fd)
+                env["EVOAB_CODE_SANDBOX_FD"] = str(r_fd)
+
             proc = subprocess.Popen(
                 launch.argv,
                 cwd=launch.cwd,
-                env=launch.env,
+                env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
-                pass_fds=pass_fds,
-                preexec_fn=launch.preexec_fn,
+                pass_fds=tuple(pass_fds),
             )
         except BaseException:
-            if child_sock is not None:
-                try:
-                    child_sock.close()
-                except OSError:
-                    pass
             if channel_close is not None:
                 channel_close()
             raise
         finally:
+            if spec_r_fd is not None:
+                try:
+                    os.close(spec_r_fd)
+                except OSError:
+                    pass
             if child_sock is not None:
                 try:
                     child_sock.close()
                 except OSError:
                     pass
+
+        assert proc.stdin is not None
+        os.set_blocking(proc.stdin.fileno(), False)
 
         resp_queue: queue.Queue[str | None] = queue.Queue()
         self._proc = proc
@@ -227,22 +253,69 @@ class _PersistentWorker:
         ).start()
         return proc, resp_queue
 
-    def _ensure_process(self) -> tuple[subprocess.Popen[str], queue.Queue[str | None]]:
+    def _ensure_process(self, *, deadline: float) -> tuple[subprocess.Popen[str], queue.Queue[str | None]]:
+        stale_proc: subprocess.Popen[str] | None = None
+        stale_ch: Callable[[], None] | None = None
+        spawned = False
         with self._proc_lock:
             if self._cancelled or self._closed:
                 raise _WorkerCancelled("Code worker was cancelled or closed")
             if self._proc is None or self._proc.poll() is not None or self._resp_queue is None:
-                self._detach_and_reap_locked(timeout_s=0.5)
-                return self._spawn_locked()
-            return self._proc, self._resp_queue
+                stale_proc, stale_ch = self._detach_locked()
+                proc, resp_queue = self._spawn_locked()
+                spawned = True
+            else:
+                proc, resp_queue = self._proc, self._resp_queue
+        if stale_proc is not None or stale_ch is not None:
+            self._terminate_proc(stale_proc, stale_ch, graceful=False, timeout_s=0.5)
+        if spawned:
+            # Wait for the trusted launcher's {"ready": true} handshake under a bounded startup deadline.
+            startup_wait = min(_STARTUP_TIMEOUT_S, max(0.05, deadline - time.monotonic()))
+            try:
+                ready_line = resp_queue.get(timeout=startup_wait)
+            except queue.Empty as exc:
+                self._drop_and_terminate(proc, graceful=False, timeout_s=0.5)
+                raise _WorkerStartupError("Sandboxed code worker timed out during isolation startup") from exc
+            if ready_line is None:
+                stderr_tail = self._bounded_stderr(proc)
+                self._drop_and_terminate(proc, graceful=False, timeout_s=0.5)
+                with self._proc_lock:
+                    if self._cancelled or self._closed:
+                        raise _WorkerCancelled("Code worker cancelled during startup")
+                raise _WorkerStartupError(
+                    stderr_tail.strip() or "Sandboxed code worker failed during isolation startup"
+                )
+            try:
+                ready_payload = json.loads(ready_line)
+            except ValueError as exc:
+                self._drop_and_terminate(proc, graceful=False, timeout_s=0.5)
+                raise _WorkerStartupError(f"Malformed worker startup handshake: {ready_line[:200]}") from exc
+            if not ready_payload.get("ready"):
+                self._drop_and_terminate(proc, graceful=False, timeout_s=0.5)
+                raise _WorkerStartupError(f"Worker isolation handshake failed: {ready_payload}")
+        return proc, resp_queue
 
-    def _detach_and_reap_locked(self, *, timeout_s: float = _SHUTDOWN_GRACE_S) -> tuple[subprocess.Popen[str] | None, Callable[[], None] | None]:
+    def _detach_locked(self) -> tuple[subprocess.Popen[str] | None, Callable[[], None] | None]:
         proc = self._proc
         channel_close = self._channel_close
         self._proc = None
         self._resp_queue = None
         self._channel_close = None
         return proc, channel_close
+
+    def _drop_and_terminate(
+        self,
+        proc: subprocess.Popen[str],
+        *,
+        graceful: bool = False,
+        timeout_s: float = _SHUTDOWN_GRACE_S,
+    ) -> None:
+        with self._proc_lock:
+            if self._proc is proc:
+                old_proc, old_ch = self._detach_locked()
+            else:
+                old_proc, old_ch = proc, None
+        self._terminate_proc(old_proc, old_ch, graceful=graceful, timeout_s=timeout_s)
 
     @staticmethod
     def _terminate_proc(
@@ -252,6 +325,7 @@ class _PersistentWorker:
         graceful: bool = False,
         timeout_s: float = _SHUTDOWN_GRACE_S,
     ) -> None:
+        """Signal/kill process BEFORE closing pipes so cancellation never blocks on a full stdin pipe."""
         if channel_close is not None:
             try:
                 channel_close()
@@ -261,16 +335,14 @@ class _PersistentWorker:
             return
         if graceful and proc.poll() is None and proc.stdin is not None:
             try:
-                proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
-                proc.stdin.flush()
-                proc.wait(timeout=min(0.5, timeout_s))
-            except (OSError, subprocess.TimeoutExpired):
+                fd = proc.stdin.fileno()
+                _, writable, _ = select.select([], [fd], [], 0.1)
+                if writable:
+                    os.write(fd, (json.dumps({"cmd": "shutdown"}) + "\n").encode("utf-8"))
+                    proc.wait(timeout=min(0.4, timeout_s))
+            except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except OSError:
-            pass
+        # Terminate / kill FIRST to unblock any stalled pipe reader or writer immediately.
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -284,12 +356,47 @@ class _PersistentWorker:
                     proc.wait(timeout=1.0)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-        for stream in (proc.stdout, proc.stderr):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 if stream:
                     stream.close()
             except OSError:
                 pass
+
+    @staticmethod
+    def _write_line_with_deadline(proc: subprocess.Popen[str], data: bytes, *, deadline: float) -> tuple[bool, bool]:
+        """Write ``data`` to non-blocking stdin within ``deadline``.
+
+        Returns ``(completed, bytes_written_any)`` so callers never automatically resend a
+        partially transmitted request.
+        """
+        assert proc.stdin is not None
+        fd = proc.stdin.fileno()
+        view = memoryview(data)
+        sent = 0
+        total = len(data)
+        while sent < total:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, sent > 0
+            try:
+                _, writable, _ = select.select([], [fd], [], min(remaining, 0.25))
+            except (OSError, ValueError):
+                return False, sent > 0
+            if not writable:
+                if proc.poll() is not None:
+                    return False, sent > 0
+                continue
+            try:
+                written = os.write(fd, view[sent:])
+            except BlockingIOError:
+                continue
+            except OSError:
+                return False, sent > 0
+            if written <= 0:
+                return False, sent > 0
+            sent += written
+        return True, sent > 0
 
     @staticmethod
     def _bounded_stderr(proc: subprocess.Popen[str]) -> str:
@@ -307,9 +414,10 @@ class _PersistentWorker:
             return ""
 
     def execute(self, payload: dict[str, Any], *, timeout_s: float) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
         with self._exec_lock:
             try:
-                proc, resp_queue = self._ensure_process()
+                proc, resp_queue = self._ensure_process(deadline=deadline)
             except _WorkerCancelled:
                 return {
                     "ok": False,
@@ -319,41 +427,66 @@ class _PersistentWorker:
                     "traceback": "",
                     "defined_names": [],
                     "cancelled": True,
+                    "no_execution": True,
                 }
-            assert proc.stdin is not None
-            encoded = json.dumps(payload, ensure_ascii=False) + "\n"
-            try:
-                proc.stdin.write(encoded)
-                proc.stdin.flush()
-            except OSError:
-                with self._proc_lock:
-                    old_proc, old_ch = self._detach_and_reap_locked()
-                self._terminate_proc(old_proc, old_ch, timeout_s=0.5)
-                try:
-                    proc, resp_queue = self._ensure_process()
-                except _WorkerCancelled:
-                    return {
-                        "ok": False,
-                        "exit_code": None,
-                        "stdout": "",
-                        "stderr": "run_code cancelled before execution",
-                        "traceback": "",
-                        "defined_names": [],
-                        "cancelled": True,
-                    }
-                assert proc.stdin is not None
-                proc.stdin.write(encoded)
-                proc.stdin.flush()
+            except _WorkerStartupError as error:
+                return {
+                    "ok": False,
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": str(error),
+                    "traceback": "",
+                    "defined_names": [],
+                    "no_execution": True,
+                }
 
-            try:
-                line = resp_queue.get(timeout=timeout_s)
-            except queue.Empty:
+            encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            written_ok, sent_any = self._write_line_with_deadline(proc, encoded, deadline=deadline)
+            if not written_ok:
+                # Never auto-resend if any byte may have reached the worker.
+                if not sent_any and proc.poll() is not None:
+                    self._drop_and_terminate(proc, graceful=False, timeout_s=0.5)
+                    try:
+                        proc, resp_queue = self._ensure_process(deadline=deadline)
+                    except (_WorkerCancelled, _WorkerStartupError) as error:
+                        return {
+                            "ok": False,
+                            "exit_code": None if isinstance(error, _WorkerCancelled) else 1,
+                            "stdout": "",
+                            "stderr": str(error),
+                            "traceback": "",
+                            "defined_names": [],
+                            "no_execution": True,
+                            **({"cancelled": True} if isinstance(error, _WorkerCancelled) else {}),
+                        }
+                    written_ok, sent_any = self._write_line_with_deadline(proc, encoded, deadline=deadline)
+
+            if not written_ok:
+                self._drop_and_terminate(proc, graceful=False, timeout_s=_SHUTDOWN_GRACE_S)
                 with self._proc_lock:
-                    if self._proc is proc:
-                        old_proc, old_ch = self._detach_and_reap_locked()
-                    else:
-                        old_proc, old_ch = proc, None
-                self._terminate_proc(old_proc, old_ch, timeout_s=_SHUTDOWN_GRACE_S)
+                    was_cancelled = self._cancelled or self._closed
+                return {
+                    "ok": False,
+                    "exit_code": None,
+                    "stdout": "",
+                    "stderr": (
+                        "run_code cancelled while sending request"
+                        if was_cancelled
+                        else f"Code request write timed out after {timeout_s:g} s; execution state is uncertain."
+                    ),
+                    "traceback": "",
+                    "defined_names": [],
+                    "timed_out": not was_cancelled,
+                    "cancelled": was_cancelled,
+                    "execution_uncertain": sent_any,
+                    **({"no_execution": True} if not sent_any else {}),
+                }
+
+            remaining = max(0.001, deadline - time.monotonic())
+            try:
+                line = resp_queue.get(timeout=remaining)
+            except queue.Empty:
+                self._drop_and_terminate(proc, graceful=False, timeout_s=_SHUTDOWN_GRACE_S)
                 return {
                     "ok": False,
                     "exit_code": None,
@@ -362,16 +495,13 @@ class _PersistentWorker:
                     "traceback": "",
                     "defined_names": [],
                     "timed_out": True,
+                    "execution_uncertain": True,
                 }
             if line is None:
                 with self._proc_lock:
                     was_cancelled = self._cancelled or self._closed
-                    if self._proc is proc:
-                        old_proc, old_ch = self._detach_and_reap_locked()
-                    else:
-                        old_proc, old_ch = proc, None
                 stderr_tail = self._bounded_stderr(proc)
-                self._terminate_proc(old_proc, old_ch, timeout_s=0.5)
+                self._drop_and_terminate(proc, graceful=False, timeout_s=0.5)
                 return {
                     "ok": False,
                     "exit_code": None if was_cancelled else (proc.returncode if proc.returncode is not None else 1),
@@ -391,14 +521,14 @@ class _PersistentWorker:
         """Stop this worker immediately without waiting on ``_exec_lock`` and forbid future spawns."""
         with self._proc_lock:
             self._cancelled = True
-            proc, channel_close = self._detach_and_reap_locked()
+            proc, channel_close = self._detach_locked()
         self._terminate_proc(proc, channel_close, graceful=False, timeout_s=_SHUTDOWN_GRACE_S)
 
     def close(self) -> None:
         """Close this worker with a bounded deadline independent of any in-flight script timeout."""
         with self._proc_lock:
             self._closed = True
-            proc, channel_close = self._detach_and_reap_locked()
+            proc, channel_close = self._detach_locked()
         self._terminate_proc(proc, channel_close, graceful=True, timeout_s=_SHUTDOWN_GRACE_S)
 
 
@@ -705,16 +835,17 @@ class CodeTools(ToolProvider):
                 extra={"no_execution": True, "cancelled": True},
             )
 
-        since = time.time()
+        # Snapshot existing regular images BEFORE execution for deterministic per-call attribution.
+        prior_images = self._snapshot_image_files()
         call_info = current_call()
-        held = active_held_resources()
+        held_leases = active_held_leases()
         if self._bridge is not None:
             with self._bridge.active_scope(
                 role=caller_role,
                 role_run=current_role_run.get() or None,
                 call_id=call_info.get("call_id"),
                 batch_id=call_info.get("batch_id", ""),
-                held_resources=held,
+                held_leases=held_leases,
             ) as auth_token:
                 reply = worker.execute(
                     {
@@ -731,7 +862,7 @@ class CodeTools(ToolProvider):
                 {"path": rel_path, "code": code, "entry": entry, "reset": bool(reset)},
                 timeout_s=float(timeout_s),
             )
-        images = self._new_images(since)
+        images = self._collect_new_images(prior_images)
         ok = bool(reply.get("ok"))
         stdout = _clip(str(reply.get("stdout") or ""))
         stderr = _clip(str(reply.get("stderr") or ""))
@@ -747,6 +878,10 @@ class CodeTools(ToolProvider):
         }
         if reply.get("cancelled"):
             extra["cancelled"] = True
+        if reply.get("no_execution"):
+            extra["no_execution"] = True
+        if reply.get("execution_uncertain"):
+            extra["execution_uncertain"] = True
         if tb:
             extra["traceback"] = tb
         if images:
@@ -754,20 +889,18 @@ class CodeTools(ToolProvider):
         error_msg = None if ok else (tb.splitlines()[-1] if tb else stderr.splitlines()[-1] if stderr else "code execution failed")
         return ToolOutput(success=ok, error=error_msg, extra=extra, images=images)
 
-    def _new_images(self, since: float) -> list[ImageAttachment]:
-        """Collect newly written regular image files strictly inside ``image_dir`` without following symlinks."""
+    def _snapshot_image_files(self) -> dict[str, tuple[int, int, int, int]]:
+        """Record existing regular image files (rel_path -> (st_dev, st_ino, st_mtime_ns, st_size)) without following symlinks."""
         dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
             root_fd = os.open(self.image_dir, dir_flags)
         except OSError:
-            return []
-
-        found: list[tuple[float, str, str, bytes]] = []
+            return {}
+        seen: dict[str, tuple[int, int, int, int]] = {}
 
         def _walk(dir_fd: int, prefix: str) -> None:
             try:
-                names = sorted(os.listdir(dir_fd))
+                names = os.listdir(dir_fd)
             except OSError:
                 return
             for name in names:
@@ -789,48 +922,121 @@ class CodeTools(ToolProvider):
                         _walk(sub_fd, rel)
                     finally:
                         os.close(sub_fd)
-                    continue
-                suffix = Path(name).suffix.lower()
-                if suffix not in {".png", ".jpg", ".jpeg"}:
-                    continue
-                try:
-                    fd = os.open(name, file_flags, dir_fd=dir_fd)
-                except OSError:
-                    continue
-                try:
-                    fst = os.fstat(fd)
-                    if not stat.S_ISREG(fst.st_mode):
-                        continue
-                    if fst.st_mtime < since - 0.05 or fst.st_size > _MAX_IMAGE_BYTES:
-                        continue
-                    chunks: list[bytes] = []
-                    total = 0
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > _MAX_IMAGE_BYTES:
-                            chunks = []
-                            break
-                        chunks.append(chunk)
-                    if not chunks:
-                        continue
-                    mime = "image/png" if suffix == ".png" else "image/jpeg"
-                    found.append((fst.st_mtime, rel, mime, b"".join(chunks)))
-                finally:
-                    os.close(fd)
+                elif stat.S_ISREG(lst.st_mode) and Path(name).suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                    seen[rel] = (lst.st_dev, lst.st_ino, lst.st_mtime_ns, lst.st_size)
 
         try:
             _walk(root_fd, "")
         finally:
             os.close(root_fd)
+        return seen
 
-        found.sort(key=lambda item: (item[0], item[1]))
-        return [
-            ImageAttachment(data, mime, rel)
-            for _, rel, mime, data in found[-MAX_IMAGES:]
-        ]
+    def _collect_new_images(self, prior: dict[str, tuple[int, int, int, int]]) -> list[ImageAttachment]:
+        """Collect only images created/updated since ``prior``, bounding memory and rejecting symlinks."""
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            root_fd = os.open(self.image_dir, dir_flags)
+        except OSError:
+            return []
+
+        # Phase 1: walk metadata only, retaining a bounded min-heap of the MAX_IMAGES newest candidates.
+        top_candidates: list[tuple[int, str, str]] = []
+
+        def _scan(dir_fd: int, prefix: str) -> None:
+            try:
+                names = sorted(os.listdir(dir_fd))
+            except OSError:
+                return
+            for name in names:
+                if name in {".", ".."}:
+                    continue
+                rel = f"{prefix}/{name}" if prefix else name
+                try:
+                    lst = os.lstat(name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode):
+                    continue
+                if stat.S_ISDIR(lst.st_mode):
+                    try:
+                        sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                    except OSError:
+                        continue
+                    try:
+                        _scan(sub_fd, rel)
+                    finally:
+                        os.close(sub_fd)
+                    continue
+                suffix = Path(name).suffix.lower()
+                if not stat.S_ISREG(lst.st_mode) or suffix not in {".png", ".jpg", ".jpeg"}:
+                    continue
+                if lst.st_size <= 0 or lst.st_size > _MAX_IMAGE_BYTES:
+                    continue
+                sig = (lst.st_dev, lst.st_ino, lst.st_mtime_ns, lst.st_size)
+                if prior.get(rel) == sig:
+                    continue
+                item = (lst.st_mtime_ns, rel, suffix)
+                if len(top_candidates) < MAX_IMAGES:
+                    heapq.heappush(top_candidates, item)
+                elif item > top_candidates[0]:
+                    heapq.heapreplace(top_candidates, item)
+
+        def _open_rel_nofollow(rel: str) -> int | None:
+            parts = rel.split("/")
+            cur_fd = root_fd
+            opened_dirs: list[int] = []
+            try:
+                for segment in parts[:-1]:
+                    nxt = os.open(segment, dir_flags, dir_fd=cur_fd)
+                    opened_dirs.append(nxt)
+                    cur_fd = nxt
+                return os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            except OSError:
+                return None
+            finally:
+                for dfd in reversed(opened_dirs):
+                    os.close(dfd)
+
+        attachments: list[ImageAttachment] = []
+        total_bytes = 0
+        try:
+            _scan(root_fd, "")
+            # Phase 2: open and read ONLY the bounded newest candidates under a cumulative byte cap.
+            for _, rel, suffix in sorted(top_candidates):
+                fd = _open_rel_nofollow(rel)
+                if fd is None:
+                    continue
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0 or fst.st_size > _MAX_IMAGE_BYTES:
+                        continue
+                    remaining_budget = _MAX_TOTAL_IMAGE_BYTES - total_bytes
+                    if remaining_budget <= 0 or fst.st_size > remaining_budget:
+                        continue
+                    limit = min(_MAX_IMAGE_BYTES, remaining_budget)
+                    chunks: list[bytes] = []
+                    read_size = 0
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        read_size += len(chunk)
+                        if read_size > limit:
+                            chunks = []
+                            break
+                        chunks.append(chunk)
+                    if not chunks:
+                        continue
+                    raw = b"".join(chunks)
+                    total_bytes += len(raw)
+                    mime = "image/png" if suffix == ".png" else "image/jpeg"
+                    attachments.append(ImageAttachment(raw, mime, rel))
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(root_fd)
+        return attachments
 
     def close(self) -> None:
         with self._lock:

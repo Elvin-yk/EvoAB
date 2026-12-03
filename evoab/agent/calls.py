@@ -304,6 +304,86 @@ class RecordingHook(AgentHook):
             except OSError:
                 pass
 
+    def finalize_aborted_iteration(self, reason: str) -> None:
+        """Persist an explicitly incomplete round record when the loop aborts mid-iteration."""
+        with self._lock:
+            iteration = self._iteration
+            phase = self._phase
+            if iteration is None or phase in ("idle", "between_rounds"):
+                return
+            started = self.started
+            reasoning = self._stream_reasoning or None
+            content = self._stream_content or None
+            live_tools = [dict(item) for item in self._live_tools]
+            pending_timings = dict(self._tool_timings)
+            queue_wait_s = round(self._round_queue_wait_s, 4)
+            model_intervals = list(self._model_intervals)
+            self._phase = "idle"
+            self._iteration = None
+
+        finished_at = time.time()
+        end_clock = time.perf_counter()
+        round_s = round(max(0.0, end_clock - self._iter_clock), 4) if self._iter_clock else 0.0
+        model_start = self._model_clock if self._model_clock is not None else self._iter_clock
+        if model_intervals:
+            llm_s = round(interval_duration(model_intervals), 4)
+        elif self._tools_clock is not None and model_start:
+            llm_s = round(max(0.0, self._tools_clock - model_start), 4)
+        elif model_start:
+            llm_s = round(max(0.0, end_clock - model_start), 4)
+        else:
+            llm_s = 0.0
+        tool_s = round(max(0.0, end_clock - self._tools_clock), 4) if self._tools_clock is not None else 0.0
+
+        tool_calls: list[dict[str, Any]] = []
+        for item in live_tools:
+            status = item.get("status")
+            outcome_state = (
+                "completed" if status == "completed"
+                else "failed" if status == "failed"
+                else "unconfirmed" if status == "running"
+                else "not_started"
+            )
+            entry: dict[str, Any] = {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "arguments": item.get("arguments"),
+                "status": outcome_state,
+            }
+            if item.get("result_preview"):
+                entry["result_preview"] = item["result_preview"]
+            if item.get("error"):
+                entry["error"] = item["error"]
+            entry.update(pending_timings.get(item.get("id"), {}))
+            tool_calls.append(entry)
+
+        record = {
+            "iteration": iteration,
+            "incomplete": True,
+            "aborted_phase": phase,
+            "started_at": started,
+            "finished_at": finished_at,
+            "timing": {
+                "round_s": round_s,
+                "llm_s": llm_s,
+                "tool_s": tool_s,
+                "queue_wait_s": queue_wait_s,
+            },
+            "input": [],
+            "content": content,
+            "reasoning": reasoning,
+            "finish_reason": reason,
+            "tool_calls": tool_calls,
+            "tool_events": [],
+            "stop_reason": reason,
+            "error": "Episode timeout budget exhausted" if reason == "timeout" else None,
+        }
+        try:
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except OSError:
+            pass
+
     def observe_model_attempt(self, start: float, duration: float) -> None:
         with self._lock:
             self._model_intervals.append((start, start + duration))

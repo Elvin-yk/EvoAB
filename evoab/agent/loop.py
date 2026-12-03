@@ -118,6 +118,7 @@ class NativeAgent:
         role: str | None = None,
         should_stop: Callable[[], bool] | None = None,
         deadline: float | None = None,
+        on_abort: Callable[[str], None] | None = None,
     ) -> AgentResult:
         """Run the unified tool-calling loop with only this role's enabled tools registered."""
         from nanobot.agent.runner import AgentRunner, AgentRunSpec
@@ -154,6 +155,8 @@ class NativeAgent:
                 trace_format="native",
             )
         if is_expired is not None and is_expired():
+            if on_abort is not None:
+                on_abort("timeout")
             return AgentResult(
                 success=False,
                 message="",
@@ -287,6 +290,11 @@ class NativeAgent:
 
                 def _expire() -> None:
                     self._timed_out = True
+                    if on_abort is not None:
+                        try:
+                            on_abort("timeout")
+                        except Exception:  # noqa: BLE001
+                            pass
                     if task is not None and not task.done():
                         task.cancel()
 
@@ -313,6 +321,20 @@ class NativeAgent:
             with self._lock:
                 self._active_task = None
                 self._active_loop = None
+            if timed_out or (self._timed_out and not self._cancel_event.is_set()):
+                if on_abort is not None:
+                    try:
+                        on_abort("timeout")
+                    except Exception:  # noqa: BLE001
+                        pass
+                hook.finalize_aborted_iteration("timeout")
+            elif cancelled or self._cancel_event.is_set():
+                if on_abort is not None:
+                    try:
+                        on_abort("cancelled")
+                    except Exception:  # noqa: BLE001
+                        pass
+                hook.finalize_aborted_iteration("cancelled")
             hook.clear_live_state()
             if event_bus is not None:
                 event_bus.unsubscribe(observer)
