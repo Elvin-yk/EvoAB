@@ -152,6 +152,8 @@ class CalvinActorChecks(unittest.TestCase):
                 self.assertEqual(result.extra["execution"]["stop_reason"], "native_terminal")
                 self.assertEqual(result.extra["execution"]["executed_actions"], 3)
                 self.assertEqual({image.name for image in result.images}, {"static", "gripper"})
+                self.assertEqual(result.extra["image_state_version"], result.extra["state"]["state_version"])
+                self.assertEqual(result.extra["state"]["native_steps"], 3)
                 self.assertEqual(len(fixture.observations), 2)
                 for observation, step in zip(fixture.observations, [0, 2], strict=True):
                     self.assertEqual(observation.instruction, "open drawer")
