@@ -17,6 +17,7 @@ LIVE_ROBOT_STATE = "live_robot_state"
 HOLD_CURRENT_POSE = "hold_current_pose"
 POSE_PATH_IK = "pose_path_ik"
 INSTRUCTION_AWARE_FINISH = "instruction_aware_finish"
+MAX_PATH_SEGMENTS = 48
 
 
 class Contract(BaseModel):
@@ -184,7 +185,7 @@ class PathCommand(Contract):
     kind: Literal["path"] = "path"
     arms: dict[str, ArmCommand | JointTarget]
     # Bounds on the path: at most max_segments straight segments of at most segment_m each.
-    max_segments: int = Field(ge=1, le=24, strict=True)
+    max_segments: int = Field(ge=1, le=MAX_PATH_SEGMENTS, strict=True)
     segment_m: FiniteFloat = Field(gt=0)
     # The command lasts at least this long; a pure hold keeps every joint for this time.
     min_duration_s: FiniteFloat = Field(default=0., ge=0)
@@ -233,7 +234,7 @@ class PreviewRequest(Contract):
 class PosePathCheckRequest(Contract):
     """An ordered sequence of complete control-frame poses, bound to a measured state."""
 
-    waypoints: list[dict[str, Pose]] = Field(min_length=1, max_length=24)
+    waypoints: list[dict[str, Pose]] = Field(min_length=1, max_length=MAX_PATH_SEGMENTS)
     start: StateMeasurement
 
 

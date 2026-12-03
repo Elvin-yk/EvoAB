@@ -18,4 +18,4 @@ roles:
 loop:
   entry: main
   episodes: {repeat: 1, carry: [], keep: success}
-execution: {return_mode: background, resource_scheduling: per-resource}
+execution: {return_mode: immediate, resource_scheduling: per-resource}

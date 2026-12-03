@@ -13,10 +13,12 @@ not an object recipe or an attachment detector. Reuse adequate measurements.
 
 Use these helpers only when the environment publishes the named hand-geometry
 schema and permits reading it with file/code tools. The calculation assumes
-parallel opposed fingers, closing along local Y with pad overlap in X/Z, and the
-published translation-per-gap model. Verify those assumptions from the current
-robot description. Other hand models need their own geometry calculation; do not
-invent missing calibration, measured gaps or force information.
+parallel opposed fingers and the published translation-per-gap model. Do **not**
+assume fingers always close along local Y—some embodiments (e.g., robosuite /
+LIBERO Panda) close along local X. Always derive the closing axis from the
+Embodiment section of the system prompt or from `translation_per_gap_m`. Other
+hand models need their own geometry calculation; do not invent missing
+calibration, measured gaps or force information.
 
 ## Inputs from the existing tools
 
@@ -89,11 +91,21 @@ def finger_points(hand, gap_m, key):
     return result
 
 
+def closing_axis_index(hand):
+    for finger in hand["fingers"].values():
+        vec = np.asarray(finger["translation_per_gap_m"], dtype=float)
+        if np.linalg.norm(vec) > 1e-9:
+            return int(np.argmax(np.abs(vec)))
+    return 1
+
+
 def inspect_candidate(hand, position, rotation, gap_m, material_points_world,
                       support_point, support_normal, uncertainty_m):
     # The normal points out of the support, toward free space.
     normal = np.asarray(support_normal, dtype=float)
     normal /= np.linalg.norm(normal)
+    close_ax = closing_axis_index(hand)
+    overlap_axes = [ax for ax in (0, 1, 2) if ax != close_ax]
     material = (np.asarray(material_points_world) - position) @ rotation
     low, high = material.min(axis=0), material.max(axis=0)
     pads = finger_points(hand, gap_m, "pad_bounds_m")
@@ -107,9 +119,10 @@ def inspect_candidate(hand, position, rotation, gap_m, material_points_world,
         result[name] = {
             "support_clearance_m": clearance,
             "clearance_after_uncertainty_m": clearance - uncertainty_m,
-            "sampled_material_overlap_xz_m": overlap[[0, 2]].tolist(),
+            "sampled_material_overlap_pad_plane_m": overlap[overlap_axes].tolist(),
         }
-    result["sampled_material_y_range_m"] = [float(low[1]), float(high[1])]
+    result["closing_axis_local"] = ("X", "Y", "Z")[close_ax]
+    result["sampled_material_closing_range_m"] = [float(low[close_ax]), float(high[close_ax])]
     result["gap_m"] = float(gap_m)
     return result
 ```
@@ -127,10 +140,10 @@ a clearance lower bound at this pose; a negative value rejects or questions the
 candidate but can overestimate interference. Check the wrist/forearm, neighbors
 and intermediate poses separately. Endpoint clearance is not path clearance.
 
-The X/Z overlap compares the selected material's bounding range with the pad
+The pad-plane overlap compares the selected material's bounding range with the pad
 range; positive overlap is only a candidate screen. It does not establish solid
 material in a hole, opposing contact, identity, friction or attachment. Inspect
-the actual selected material and the Y closing interval. Sparse surface points
+the actual selected material and the closing-axis interval. Sparse surface points
 may not describe the required extent; do not label their bounding range as the
 whole object's dimensions. Include localization, pose and orientation error in
 uncertainty_m; orientation error grows into position error away from the site.

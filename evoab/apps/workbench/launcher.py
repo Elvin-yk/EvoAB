@@ -288,6 +288,9 @@ def validate(request: LaunchRequest) -> dict:
             raise ValueError("visible_tools must be a list of tool names")
         groups = tool_groups(request.integration, request.method, request.agent)
         allowed = {name for names in groups.values() for name in names}
+        if isinstance(request.params, dict) and request.params.get("execution.return_mode") == "background":
+            from evoab.tools.selection import TOOL_GROUPS
+            allowed.update(TOOL_GROUPS["@jobs"])
         if set(request.visible_tools) - allowed:
             raise ValueError("Selection contains tools not available for this benchmark and Agent")
     _override_flags(request)

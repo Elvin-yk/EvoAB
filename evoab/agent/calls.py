@@ -24,6 +24,59 @@ from evoab.records.artifacts.usage import interval_duration
 _LIVE_TEXT_LIMIT = 16_000
 _LIVE_TEXT_HEAD = 2_000
 _LIVE_FLUSH_INTERVAL_S = 0.35
+#: Batch-pruned visual context window: keep latest N image turns, prune only when > threshold to preserve KV prefix cache.
+_KEEP_RECENT_IMAGE_TURNS = 2
+_PRUNE_IMAGE_THRESHOLD = 4
+_OMITTED_IMAGE_NOTE = "[Earlier observation image omitted to save tokens; rely on the latest images and tool feedback JSON for current state.]"
+
+
+def _message_has_image(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(isinstance(part, dict) and part.get("type") in ("image_url", "image") for part in content)
+
+
+def _strip_message_images(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    kept: list[Any] = []
+    removed = 0
+    for part in content:
+        if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
+            removed += 1
+        else:
+            kept.append(part)
+    if not removed:
+        return False
+    kept.append({"type": "text", "text": f"{_OMITTED_IMAGE_NOTE} ({removed} image(s) omitted)"})
+    message["content"] = kept
+    return True
+
+
+def prune_stale_images(
+    messages: list[dict[str, Any]],
+    *,
+    keep_recent: int = _KEEP_RECENT_IMAGE_TURNS,
+    prune_threshold: int = _PRUNE_IMAGE_THRESHOLD,
+) -> int:
+    """Batch-prune stale observation images in-place while preserving KV prefix cache between prunes.
+
+    Only mutates ``messages`` once image-bearing messages exceed ``prune_threshold``,
+    replacing image blocks in all but the ``keep_recent`` newest image-bearing messages
+    while preserving all text, instructions, and tool feedback JSON intact.
+    """
+    if keep_recent < 1 or prune_threshold < keep_recent:
+        raise ValueError("prune_threshold must be >= keep_recent >= 1")
+    image_indices = [i for i, msg in enumerate(messages) if _message_has_image(msg)]
+    if len(image_indices) <= prune_threshold:
+        return 0
+    pruned = 0
+    for idx in image_indices[:-keep_recent]:
+        if _strip_message_images(messages[idx]):
+            pruned += 1
+    return pruned
 
 
 def _bound_live_text(text: str, limit: int = _LIVE_TEXT_LIMIT) -> str:
@@ -478,6 +531,8 @@ class RecordingHook(AgentHook):
         self._iter_clock = time.perf_counter()
         self._model_clock = None
         self._tools_clock = None
+        if getattr(context, "messages", None):
+            prune_stale_images(context.messages)
         new_messages = context.messages[self.seen:] if getattr(context, "messages", None) else []
         with self._lock:
             self._tool_timings = {}

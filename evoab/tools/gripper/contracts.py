@@ -13,11 +13,14 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from evoab.envs.protocol.contracts import (
+    MAX_PATH_SEGMENTS,
     Contract,
     FiniteFloat,
 )
 
 Profile = Literal["standard", "approach", "precision"]
+DEFAULT_MOVE_STEPS = 32
+MAX_MOVE_STEPS = MAX_PATH_SEGMENTS
 
 
 class MoveTarget(Contract):
@@ -33,9 +36,9 @@ class MotionParameters(Contract):
 
 
 MOTION_PROFILES: dict[str, MotionParameters] = {
-    "standard": MotionParameters(max_step_m=0.04, position_tolerance_m=0.03, orientation_tolerance_rad=0.1),
-    "approach": MotionParameters(max_step_m=0.04, position_tolerance_m=0.02, orientation_tolerance_rad=0.05),
-    "precision": MotionParameters(max_step_m=0.01, position_tolerance_m=0.005, orientation_tolerance_rad=0.05),
+    "standard": MotionParameters(max_step_m=0.04, position_tolerance_m=0.015, orientation_tolerance_rad=0.08),
+    "approach": MotionParameters(max_step_m=0.03, position_tolerance_m=0.008, orientation_tolerance_rad=0.05),
+    "precision": MotionParameters(max_step_m=0.015, position_tolerance_m=0.004, orientation_tolerance_rad=0.04),
 }
 
 
@@ -56,7 +59,7 @@ def motion_profiles(overrides: Mapping[str, Any] | None = None) -> dict[str, Mot
 class MoveRequest(Contract):
     targets: list[MoveTarget] = Field(min_length=1)
     profile: Profile = "standard"
-    max_steps: int = Field(default=24, ge=1, le=24, strict=True)
+    max_steps: int = Field(default=DEFAULT_MOVE_STEPS, ge=1, le=MAX_MOVE_STEPS, strict=True)
     position_tolerance_m: FiniteFloat | None = Field(default=None, ge=0.001, le=0.1)
     orientation_tolerance_rad: FiniteFloat | None = Field(default=None, ge=0.02, le=0.5)
 

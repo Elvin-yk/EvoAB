@@ -15,7 +15,14 @@ from evoab.tools.gripper.chunks import (
     ChunkConfig,
     execute_chunk,
 )
-from evoab.tools.gripper.contracts import MOTION_PROFILES, MoveRequest, StationaryRequest, motion_profiles
+from evoab.tools.gripper.contracts import (
+    DEFAULT_MOVE_STEPS,
+    MAX_MOVE_STEPS,
+    MOTION_PROFILES,
+    MoveRequest,
+    StationaryRequest,
+    motion_profiles,
+)
 from evoab.tools.gripper.opening import native_opening, normalized_opening_tolerance
 from evoab.tools.gripper.motion import ClientPrimitiveBackend, MotionExecutor, motion_execution, nominal_pose_path
 from evoab.tools.presentation import round_physical, state_for_model
@@ -89,7 +96,12 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
         target_fields["gripper"] = {"anyOf": [gripper_command, OPENING]}
     targets = {"type": "array", "minItems": 1, "maxItems": len(arms), "items": schema(target_fields, ("arm",))}
 
-    budget = {"type": "integer", "minimum": 1, "maximum": 24, "description": "Pose goals only. Defaults to 24."}
+    budget = {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_MOVE_STEPS,
+        "description": f"Pose goals only. Defaults to {DEFAULT_MOVE_STEPS}.",
+    }
     position_tolerance = {"type": "number", "minimum": .001, "maximum": .1}
     orientation_tolerance = {"type": "number", "minimum": .02, "maximum": .5}
     profiles = "; ".join(
@@ -367,7 +379,8 @@ class GripperTools(ToolProvider):
             raise RequestRejected("Use a separate move for stationary gripper commands and pose goals")
         if steps is not None:
             raise RequestRejected("Use max_steps for a pose goal")
-        request = MoveRequest(profile=profile, targets=moving, max_steps=24 if max_steps is None else max_steps,
+        request = MoveRequest(profile=profile, targets=moving,
+                              max_steps=DEFAULT_MOVE_STEPS if max_steps is None else max_steps,
                               position_tolerance_m=position_tolerance_m,
                               orientation_tolerance_rad=orientation_tolerance_rad)
         return request, opening_feedback
