@@ -536,9 +536,7 @@ class MultiRoleAssembly(unittest.TestCase):
             code_tools.close()
             executor.close()
 
-    def test_run_code_worker_isolates_credentials_writes_network_and_symlinks(self):
-        import errno
-        import socket
+    def test_run_code_worker_strips_secrets_rejects_symlinks_and_closes_promptly(self):
         import threading
         import time
         from evoab.tools.code.provider import CodeTools
@@ -547,28 +545,18 @@ class MultiRoleAssembly(unittest.TestCase):
         secret_dir.mkdir(parents=True, exist_ok=True)
         secret_file = secret_dir / "config.json"
         secret_file.write_text('{"api_key": "sk-top-secret-test"}', encoding="utf-8")
-        escape_file = self.directory.parent / "escape_write.txt"
 
-        # Bind a real controlled loopback listener and verify parent CAN connect to it.
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(2)
-        listen_port = listener.getsockname()[1]
-        ctrl = socket.create_connection(("127.0.0.1", listen_port), timeout=2)
-        conn, _ = listener.accept()
-        ctrl.close()
-        conn.close()
-
-        # Plant a malicious evoab.py inside workspace to prove CWE-427 startup shadowing cannot hijack worker boot.
+        # Plant a shadowing evoab.py inside workspace; -P + repo_root cwd must prevent startup hijack.
         scratch_dir = self.directory / "scratch"
         scratch_dir.mkdir(parents=True, exist_ok=True)
-        (scratch_dir / "evoab.py").write_text('raise RuntimeError("CWE-427 HIJACKED")\n', encoding="utf-8")
+        (scratch_dir / "evoab.py").write_text('raise RuntimeError("SHADOWING HIJACKED")\n', encoding="utf-8")
         image_dir = self.directory / "images"
         image_dir.mkdir(parents=True, exist_ok=True)
 
         with patch.dict(os.environ, {
             "OPENAI_API_KEY": "sk-env-secret-test",
             "EVOAB_AGENT_HOME": str(secret_dir),
+            "EVOAB_TEST_KEEP_ENV": "kept_value",
         }):
             # Give secret_file a future mtime so only symlink rejection (not mtime filtering) excludes leak.png.
             future = time.time() + 60.0
@@ -576,29 +564,12 @@ class MultiRoleAssembly(unittest.TestCase):
             code_tools = CodeTools(scratch_dir, image_dir)
             try:
                 snippet = f"""
-import errno, os, socket
-results = {{}}
-results["env_key"] = os.environ.get("OPENAI_API_KEY")
-results["env_agent_home"] = os.environ.get("EVOAB_AGENT_HOME")
-try:
-    open({str(secret_file)!r}).read()
-    results["read_secret"] = "LEAKED"
-except PermissionError:
-    results["read_secret"] = "BLOCKED"
-try:
-    open({str(escape_file)!r}, "w").write("nope")
-    results["write_escape"] = "LEAKED"
-except PermissionError:
-    results["write_escape"] = "BLOCKED"
-try:
-    s = socket.create_connection(("127.0.0.1", {listen_port}), timeout=1)
-    s.close()
-    results["net_policy"] = "LEAKED"
-except PermissionError as err:
-    results["net_policy"] = f"EPERM:{{err.errno in (errno.EPERM, errno.EACCES)}}"
-except OSError as err:
-    results["net_policy"] = f"OTHER:{{err.errno}}"
-# Plant a symlink inside image_dir pointing outside sandbox AND a real new PNG.
+import os
+results = {{
+    "env_key": os.environ.get("OPENAI_API_KEY"),
+    "env_agent_home": os.environ.get("EVOAB_AGENT_HOME"),
+    "env_keep": os.environ.get("EVOAB_TEST_KEEP_ENV"),
+}}
 os.symlink({str(secret_file)!r}, os.path.join(os.environ["EVOAB_CODE_IMAGES"], "leak.png"))
 with open(os.path.join(os.environ["EVOAB_CODE_IMAGES"], "ok.png"), "wb") as fh:
     fh.write(b"\\x89PNG\\r\\n\\x1a\\nTEST")
@@ -609,14 +580,11 @@ print(results)
                 stdout = out.extra.get("stdout", "")
                 self.assertIn("'env_key': None", stdout)
                 self.assertIn("'env_agent_home': None", stdout)
-                self.assertIn("'read_secret': 'BLOCKED'", stdout)
-                self.assertIn("'write_escape': 'BLOCKED'", stdout)
-                self.assertIn("'net_policy': 'EPERM:True'", stdout)
-                self.assertFalse(escape_file.exists())
-                # Only the real regular PNG is attached; the symlink with future mtime must NOT be attached!
+                self.assertIn("'env_keep': 'kept_value'", stdout)
+                # Only the real regular PNG is attached; the symlink with future mtime must NOT be attached.
                 self.assertEqual([img.name for img in out.images], ["ok.png"])
 
-                # Deterministic snapshot diffing: a follow-up call writing no new images returns [] (no duplicates).
+                # Deterministic snapshot diffing: a follow-up call writing no new images returns [].
                 out2 = code_tools.run_code(code="print('SECOND_OK')", timeout_s=10)
                 self.assertTrue(out2.success, out2.error or out2.extra)
                 self.assertEqual(out2.images, [])
@@ -650,7 +618,6 @@ print(results)
                 self.assertFalse(t.is_alive(), "run_code thread stayed blocked after close()")
                 self.assertLess(elapsed, 3.0)
             finally:
-                listener.close()
                 code_tools.close()
 
     def test_cameraless_session_and_move_cancellation_and_deadline(self):
@@ -852,25 +819,20 @@ print(results)
         finally:
             code_tools.close()
 
-        # 4) HTTP MCP dual credentials: server Bearer token + per-call X-EvoAB-Scope-Token header are both required.
+        # 4) Loopback HTTP MCP bridge requires Bearer auth AND an active role scope.
         bridge = CodePolicyBridge(serial_exec)
-        url = bridge.start()
+        url, token = bridge.start_role("main")
         try:
             # Missing HTTP server Bearer token fails at HTTP 401.
             with self.assertRaises(RuntimeError):
                 Robot(url=url, image_dir=self.directory / "http_imgs")
-            # Valid Bearer token but missing scope token fails server-side scope authorization.
-            with Robot(url=url, auth_token=bridge.http_auth_token, image_dir=self.directory / "http_imgs") as rob_no_scope:
+            # Valid Bearer token outside active_scope fails server-side scope check.
+            with Robot(url=url, auth_token=token, image_dir=self.directory / "http_imgs") as rob_inactive:
                 with self.assertRaises(ToolCallError):
-                    rob_no_scope.tools.echo_call(tag="no_scope")
-            # Valid Bearer token + active scope token succeeds without mutating tool arguments.
-            with bridge.active_scope(role="main", call_id="http-parent") as scope_tok:
-                with Robot(
-                    url=url,
-                    auth_token=bridge.http_auth_token,
-                    scope_token=scope_tok,
-                    image_dir=self.directory / "http_imgs",
-                ) as rob:
+                    rob_inactive.tools.echo_call(tag="inactive")
+            # Valid Bearer token inside active_scope succeeds.
+            with bridge.active_scope(role="main", call_id="http-parent"):
+                with Robot(url=url, auth_token=token, image_dir=self.directory / "http_imgs") as rob:
                     res = rob.tools.echo_call(tag="http_ok")
                     self.assertEqual(res.data["tag"], "http_ok")
         finally:

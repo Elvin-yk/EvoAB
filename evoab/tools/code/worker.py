@@ -1,9 +1,8 @@
 """Persistent Python execution worker for continuous episode-scoped ``run_code``.
 
-Launched directly as a trusted script with ``python -P -u`` from a read-only
-working directory AFTER OS kernel isolation (Seatbelt on macOS, or
-``unshare(CLONE_NEWNET)`` + Landlock LSM + ``seccomp-BPF`` on Linux) is already
-active. Only then does the worker ``chdir`` into the episode scratch workspace.
+Launched with ``python -P -u /abs/path/worker.py`` from the read-only package root
+so workspace scripts (e.g. ``scratch/evoab.py``) cannot shadow ``evoab`` at startup,
+then changes into the episode scratch workspace and serves JSON-line execution requests.
 """
 
 from __future__ import annotations
@@ -22,17 +21,16 @@ _RESERVED_NAMES = frozenset({"__builtins__", "__name__", "__file__", "__package_
 
 
 def _make_robot():
-    raw_fd = os.environ.pop("EVOAB_CODE_BRIDGE_FD", None)
-    if raw_fd:
-        from evoab.tools.code.client import Robot
-
-        return Robot(bridge_fd=int(raw_fd), image_dir=os.environ.get("EVOAB_CODE_IMAGES"))
     url = os.environ.get("EVOAB_CODE_URL")
     if not url:
         return None
     from evoab.tools.code.client import Robot
 
-    return Robot(url=url, image_dir=os.environ.get("EVOAB_CODE_IMAGES"))
+    return Robot(
+        url=url,
+        image_dir=os.environ.get("EVOAB_CODE_IMAGES"),
+        auth_token=os.environ.get("EVOAB_CODE_TOKEN"),
+    )
 
 
 def _new_namespace(workspace: Path, robot_instance: Any) -> dict[str, Any]:
@@ -65,19 +63,15 @@ def _summarize_namespace(ns: dict[str, Any]) -> list[str]:
     return sorted(summary)
 
 
-def main(*, emit_ready: bool = False) -> int:
-    # Kernel sandbox is already active before execve; now enter the writable episode scratch workspace.
+def main() -> int:
+    # Import evoab cleanly first (launched with -P from repo root), then enter scratch workspace.
+    robot_instance = _make_robot()
     workspace = Path(os.environ.get("EVOAB_CODE_WORKSPACE") or os.getcwd()).resolve()
     os.chdir(workspace)
+    namespace = _new_namespace(workspace, robot_instance)
 
     rpc_in = sys.stdin
     rpc_out = sys.stdout
-    has_bridge = bool(os.environ.get("EVOAB_CODE_BRIDGE_FD") or os.environ.get("EVOAB_CODE_URL"))
-    robot_instance = _make_robot() if has_bridge else None
-    namespace = _new_namespace(workspace, robot_instance)
-    if emit_ready:
-        rpc_out.write(json.dumps({"ready": True}) + "\n")
-        rpc_out.flush()
 
     for raw in rpc_in:
         raw = raw.strip()
@@ -97,10 +91,6 @@ def main(*, emit_ready: bool = False) -> int:
             namespace = _new_namespace(workspace, robot_instance)
         elif robot_instance is not None and "robot" not in namespace:
             namespace["robot"] = robot_instance
-
-        auth_token = req.get("auth_token")
-        if robot_instance is not None:
-            robot_instance.set_auth_token(auth_token)
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
@@ -141,9 +131,6 @@ def main(*, emit_ready: bool = False) -> int:
             ok = False
             exit_code = 1
             tb_text = traceback.format_exc()
-        finally:
-            if robot_instance is not None:
-                robot_instance.set_auth_token(None)
 
         reply = {
             "ok": ok,

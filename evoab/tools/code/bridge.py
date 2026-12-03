@@ -1,15 +1,11 @@
-"""Per-role authenticated bridge between isolated code workers and the session executor."""
+"""Per-role authenticated loopback MCP bridge for ``run_code`` workers."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
-import hmac
-import json
 import secrets
-import socket
-import threading
 from threading import Event, Lock
 from typing import Any
 from uuid import uuid4
@@ -19,12 +15,10 @@ from evoab.runtime.correlation import (
     ResourceLease,
     call_context,
     current_call,
-    current_http_scope_token,
     execution_role,
     held_resources_scope,
 )
 from evoab.servers.mcp.http import HttpMcpServer
-from evoab.servers.mcp.results import encode_call_error, encode_call_result
 from evoab.tools.client import ToolClient
 from evoab.tools.toolkit import ToolOutput
 
@@ -38,8 +32,29 @@ class _ActiveScope:
     held_leases: dict[str, ResourceLease] | None = None
 
 
+class _RoleBridgeExecutor(ToolExecutor):
+    """Per-role ToolExecutor adapter exposed by one authenticated loopback HttpMcpServer."""
+
+    def __init__(self, bridge: CodePolicyBridge, role: str):
+        self._bridge = bridge
+        self._role = role
+
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        return self._bridge.get_tool_schemas(self._role)
+
+    def call(self, name: str, arguments: dict[str, Any]) -> ExecutionResult:
+        return self._bridge.call_for_role(self._role, name, arguments)
+
+    @property
+    def tool_execution_seq(self):
+        return self._bridge.tool_execution_seq
+
+    def close(self) -> None:
+        return None
+
+
 class CodePolicyBridge(ToolExecutor):
-    """Authorize per-call code requests over private AF_UNIX channels (or authenticated HTTP)."""
+    """Route code worker tool calls to each role's authorized ToolView over loopback HTTP."""
 
     def __init__(
         self,
@@ -59,42 +74,57 @@ class CodePolicyBridge(ToolExecutor):
         self._closed = Event()
         self._lock = Lock()
         self._scope_lock = Lock()
-        self._active_tokens: dict[str, _ActiveScope] = {}
-        self._channels: set[Callable[[], None]] = set()
+        self._active_scopes: dict[str, _ActiveScope] = {}
+        self._servers: dict[str, tuple[HttpMcpServer, str]] = {}
         self._event_bus = event_bus
         self._clients = {
             role: ToolClient(executor, self._require_active)
             for role, executor in self._executors.items()
         }
-        self._http_auth_token = secrets.token_urlsafe(32)
-        self._server: HttpMcpServer | None = None
         self.finish_request: dict | None = None
 
-    @property
-    def http_auth_token(self) -> str:
-        return self._http_auth_token
+    def start_role(self, role: str | None = None) -> tuple[str, str]:
+        """Start (or reuse) an authenticated loopback HttpMcpServer bound strictly to ``role``."""
+        target_role = role or self._default_role
+        if target_role not in self._executors:
+            raise PermissionError(f"Role {target_role!r} is not authorized to invoke robot tools from code")
+        with self._scope_lock:
+            existing = self._servers.get(target_role)
+            if existing is not None:
+                server, token = existing
+                return server.url, token
+            token = secrets.token_urlsafe(32)
+            server = HttpMcpServer(
+                _RoleBridgeExecutor(self, target_role),
+                event_bus=self._event_bus,
+                auth_token=token,
+            )
+            url = server.start()
+            self._servers[target_role] = (server, token)
+            return url, token
 
     def start(self) -> str:
-        """Start an optional authenticated loopback HTTP MCP server (for external HTTP clients)."""
-        if self._server is None:
-            self._server = HttpMcpServer(
-                self,
-                event_bus=self._event_bus,
-                auth_token=self._http_auth_token,
-            )
-            return self._server.start()
-        return self._server.url
+        """Start the default role's authenticated loopback server and return its URL."""
+        url, _ = self.start_role(self._default_role)
+        return url
+
+    def auth_token_for(self, role: str | None = None) -> str | None:
+        target_role = role or self._default_role
+        with self._scope_lock:
+            entry = self._servers.get(target_role)
+            return entry[1] if entry is not None else None
 
     def set_event_bus(self, event_bus) -> None:
         self._event_bus = event_bus
-        if self._server is not None:
-            self._server._event_bus = event_bus
+        with self._scope_lock:
+            for server, _ in self._servers.values():
+                server._event_bus = event_bus
 
     def revoke(self) -> None:
-        # Never wait behind a physical action to revoke subsequent admissions.
+        # Never wait behind a physical action to stop further admissions.
         self._closed.set()
         with self._scope_lock:
-            self._active_tokens.clear()
+            self._active_scopes.clear()
 
     def _require_active(self) -> None:
         if self._closed.is_set():
@@ -113,10 +143,9 @@ class CodePolicyBridge(ToolExecutor):
         batch_id: str = "",
         held_leases: dict[str, ResourceLease] | None = None,
     ):
-        """Mint a single-call cryptographic scope token bound strictly to ``role`` and its live leases."""
+        """Activate tool-bridge admission for ``role`` for the duration of one ``run_code`` call."""
         if role not in self._executors:
             raise PermissionError(f"Role {role!r} is not authorized to invoke robot tools from code")
-        token = secrets.token_urlsafe(32)
         scope = _ActiveScope(
             role=role,
             role_run=role_run,
@@ -125,23 +154,16 @@ class CodePolicyBridge(ToolExecutor):
             held_leases=dict(held_leases) if held_leases else None,
         )
         with self._scope_lock:
-            self._active_tokens[token] = scope
+            previous = self._active_scopes.get(role)
+            self._active_scopes[role] = scope
         try:
-            yield token
+            yield
         finally:
             with self._scope_lock:
-                self._active_tokens.pop(token, None)
-
-    def _resolve_scope(self, token: str | None, *, expected_role: str | None = None) -> _ActiveScope | None:
-        if not token or not isinstance(token, str):
-            return None
-        with self._scope_lock:
-            for active_token, scope in self._active_tokens.items():
-                if hmac.compare_digest(active_token, token):
-                    if expected_role is not None and scope.role != expected_role:
-                        return None
-                    return scope
-        return None
+                if previous is None:
+                    self._active_scopes.pop(role, None)
+                else:
+                    self._active_scopes[role] = previous
 
     def get_tool_schemas(self, role: str | None = None) -> list[dict[str, Any]]:
         target_role = role or self._default_role
@@ -154,19 +176,11 @@ class CodePolicyBridge(ToolExecutor):
     def tool_execution_seq(self):
         return self._executors[self._default_role].tool_execution_seq
 
-    def call_with_token(
-        self,
-        name: str,
-        arguments: dict[str, Any],
-        *,
-        auth_token: str | None,
-        expected_role: str | None = None,
-        child_call_id: str | None = None,
-    ) -> ExecutionResult:
-        """Execute one robot tool call only when ``auth_token`` matches an active scope."""
+    def call_for_role(self, role: str, name: str, arguments: dict[str, Any]) -> ExecutionResult:
         with self._lock:
             self._require_active()
-            scope = self._resolve_scope(auth_token, expected_role=expected_role)
+            with self._scope_lock:
+                scope = self._active_scopes.get(role)
             if scope is None:
                 return ExecutionResult.completed(
                     ToolOutput(
@@ -175,25 +189,20 @@ class CodePolicyBridge(ToolExecutor):
                         extra={"no_execution": True},
                     )
                 )
-            client = self._clients.get(scope.role)
+            client = self._clients.get(role)
             if client is None:
                 return ExecutionResult.completed(
                     ToolOutput(
                         success=False,
-                        error=f"Role {scope.role!r} is not authorized to invoke robot tools from code",
+                        error=f"Role {role!r} is not authorized to invoke robot tools from code",
                         extra={"no_execution": True},
                     )
                 )
-            effective_call_id = child_call_id or current_call().get("call_id") or ("mcp_" + uuid4().hex)
-            call_ctx = call_context(
-                effective_call_id,
-                scope.batch_id,
-                parent_call_id=scope.parent_call_id,
-            )
+            child_call_id = current_call().get("call_id") or ("mcp_" + uuid4().hex)
             try:
                 with (
                     execution_role(scope.role, scope.role_run),
-                    call_ctx,
+                    call_context(child_call_id, scope.batch_id, parent_call_id=scope.parent_call_id),
                     held_resources_scope(scope.held_leases),
                 ):
                     output = client.call(name, arguments)
@@ -209,141 +218,13 @@ class CodePolicyBridge(ToolExecutor):
                 self.revoke()
             return ExecutionResult.completed(output)
 
-    def call(self, name, arguments):
-        """HTTP MCP dispatch entrypoint: reads the per-call scope token from HTTP header context."""
-        scope_token = current_http_scope_token()
-        child_call_id = current_call().get("call_id")
-        return self.call_with_token(
-            name,
-            arguments,
-            auth_token=scope_token,
-            child_call_id=child_call_id,
-        )
-
-    def open_role_channel(self, role: str) -> tuple[socket.socket, Callable[[], None]]:
-        """Create a dedicated AF_UNIX socketpair serving ONLY ``role``'s authorized ToolView."""
-        if role not in self._executors:
-            raise PermissionError(f"Role {role!r} is not authorized to open a code bridge channel")
-        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        stop_event = Event()
-
-        def _dispatch_rpc(body: dict[str, Any]) -> dict[str, Any]:
-            req_id = body.get("id")
-            method = body.get("method")
-            params = body.get("params") or {}
-            if method == "initialize":
-                result = {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "evoab-code-bridge", "version": "0.2.0"},
-                }
-            elif method == "tools/list":
-                result = {
-                    "tools": [
-                        {
-                            "name": spec["name"],
-                            "description": spec.get("description", ""),
-                            "inputSchema": spec.get("input_schema", {"type": "object"}),
-                        }
-                        for spec in self.get_tool_schemas(role)
-                    ]
-                }
-            elif method == "tools/call":
-                name = params.get("name", "")
-                arguments = params.get("arguments", {})
-                token = body.get("auth_token") or params.get("auth_token")
-                if not isinstance(name, str) or not isinstance(arguments, dict):
-                    result = {"content": [{"type": "text", "text": "Invalid tool name or arguments"}], "isError": True}
-                else:
-                    transport_call_id = "mcp_" + uuid4().hex
-                    if self._event_bus is not None:
-                        from evoab.records.events import ToolCall as ToolCallEvent
-
-                        self._event_bus.emit(
-                            ToolCallEvent(
-                                tool_name=name,
-                                arguments=arguments,
-                                call_id=transport_call_id,
-                                source_step=self.tool_execution_seq + 1,
-                            )
-                        )
-                    try:
-                        res = self.call_with_token(
-                            name,
-                            arguments,
-                            auth_token=token,
-                            expected_role=role,
-                            child_call_id=transport_call_id,
-                        )
-                        encoded = encode_call_result(res)
-                    except Exception as error:  # noqa: BLE001 - tool errors are MCP results.
-                        encoded = encode_call_error(error)
-                    encoded["_meta"] = {"evoab/call_id": transport_call_id}
-                    result = encoded
-            else:
-                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown method: {method}"}}
-            return {"jsonrpc": "2.0", "id": req_id, "result": result}
-
-        def _serve() -> None:
-            reader = parent_sock.makefile("r", encoding="utf-8", buffering=1)
-            writer = parent_sock.makefile("w", encoding="utf-8", buffering=1)
-            try:
-                for raw in reader:
-                    if stop_event.is_set():
-                        break
-                    raw = raw.strip()
-                    if not raw:
-                        continue
-                    try:
-                        body = json.loads(raw)
-                        reply = _dispatch_rpc(body)
-                    except Exception as exc:  # noqa: BLE001
-                        reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-                    writer.write(json.dumps(reply, ensure_ascii=False) + "\n")
-                    writer.flush()
-            except OSError:
-                pass
-            finally:
-                for stream in (reader, writer):
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-                try:
-                    parent_sock.close()
-                except OSError:
-                    pass
-
-        thread = threading.Thread(target=_serve, name=f"evoab-code-bridge-{role}", daemon=True)
-        thread.start()
-
-        def _close_channel() -> None:
-            stop_event.set()
-            with self._scope_lock:
-                self._channels.discard(_close_channel)
-            try:
-                parent_sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                parent_sock.close()
-            except OSError:
-                pass
-
-        with self._scope_lock:
-            self._channels.add(_close_channel)
-        return child_sock, _close_channel
+    def call(self, name: str, arguments: dict[str, Any]) -> ExecutionResult:
+        return self.call_for_role(self._default_role, name, arguments)
 
     def close(self) -> None:
         self.revoke()
         with self._scope_lock:
-            closers = list(self._channels)
-            self._channels.clear()
-        for closer in closers:
-            try:
-                closer()
-            except Exception:  # noqa: BLE001
-                pass
-        if self._server is not None:
-            self._server.stop()
-            self._server = None
+            servers = [server for server, _ in self._servers.values()]
+            self._servers.clear()
+        for server in servers:
+            server.stop()

@@ -7,7 +7,6 @@ import threading
 
 _call = ContextVar("tool_call_identity", default=None)
 _held_resources: ContextVar[dict[str, "ResourceLease"] | None] = ContextVar("held_resource_leases", default=None)
-_http_scope_token: ContextVar[str | None] = ContextVar("http_code_scope_token", default=None)
 
 
 current_role: ContextVar[str] = ContextVar("execution_role", default="")
@@ -126,16 +125,3 @@ def call_context(call_id, batch_id="", *, parent_call_id: str | None = None):
         yield
     finally:
         _call.reset(token)
-
-
-def current_http_scope_token() -> str | None:
-    return _http_scope_token.get()
-
-
-@contextmanager
-def http_scope_token_context(token_value: str | None):
-    token = _http_scope_token.set(token_value)
-    try:
-        yield
-    finally:
-        _http_scope_token.reset(token)

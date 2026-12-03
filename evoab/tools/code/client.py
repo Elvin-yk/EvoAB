@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import threading
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -76,38 +75,6 @@ class ToolCallError(RuntimeError):
         self.result = result
 
 
-class _SocketPairTransport:
-    """Serialized JSON-RPC transport over an inherited pre-connected AF_UNIX socketpair.
-
-    Uses raw POSIX ``read``/``write`` via ``os.fdopen`` rather than ``socket.send`` so
-    Linux ``seccomp-BPF`` can unconditionally deny ``sendto``/``sendmsg``/``socket``/``connect``.
-    A single transport lock keeps each write+flush+readline pair atomic across threads.
-    """
-
-    def __init__(self, fd: int):
-        read_fd = os.dup(fd)
-        self._io_lock = threading.Lock()
-        self._reader = os.fdopen(read_fd, "r", encoding="utf-8", buffering=1)
-        self._writer = os.fdopen(fd, "w", encoding="utf-8", buffering=1)
-
-    def post(self, payload: dict[str, Any]) -> dict[str, Any]:
-        with self._io_lock:
-            self._writer.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._writer.flush()
-            line = self._reader.readline()
-            if not line:
-                raise ValueError("Code bridge socket closed unexpectedly")
-            return json.loads(line)
-
-    def close(self) -> None:
-        with self._io_lock:
-            for obj in (self._reader, self._writer):
-                try:
-                    obj.close()
-                except OSError:
-                    pass
-
-
 class Robot:
     """Connect to the current episode; each call waits for completed feedback."""
 
@@ -116,28 +83,13 @@ class Robot:
         url: str | None = None,
         *,
         image_dir: str | Path | None = None,
-        bridge_fd: int | None = None,
         auth_token: str | None = None,
-        scope_token: str | None = None,
     ):
+        self._url = url or os.environ["EVOAB_CODE_URL"]
         self._image_dir = Path(image_dir or os.environ["EVOAB_CODE_IMAGES"])
-        # For HTTP mode: auth_token is the server Bearer credential and scope_token is the
-        # per-call X-EvoAB-Scope-Token header. For AF_UNIX mode: scope_token (or auth_token)
-        # carries the per-call scope token.
-        self._http_auth_token: str | None = auth_token
-        self._scope_token: str | None = scope_token if scope_token is not None else (
-            auth_token if bridge_fd is not None else None
-        )
-        self._sock_transport: _SocketPairTransport | None = None
-        self._http: httpx.Client | None = None
-        self._url: str | None = None
+        self._auth_token = auth_token if auth_token is not None else os.environ.get("EVOAB_CODE_TOKEN")
+        self._http = httpx.Client(timeout=None, trust_env=False)
         self._closed = False
-
-        if bridge_fd is not None:
-            self._sock_transport = _SocketPairTransport(bridge_fd)
-        else:
-            self._url = url or os.environ["EVOAB_CODE_URL"]
-            self._http = httpx.Client(timeout=None, trust_env=False)
         try:
             self._request("initialize", {})
             self.schemas = self._request("tools/list", {})["tools"]
@@ -148,14 +100,6 @@ class Robot:
             self.close()
             raise
 
-    def set_auth_token(self, token: str | None) -> None:
-        """Update the active per-call scope token."""
-        self._scope_token = token
-
-    def set_scope_token(self, token: str | None) -> None:
-        """Update the active per-call scope token."""
-        self._scope_token = token
-
     def __enter__(self) -> Robot:
         return self
 
@@ -164,31 +108,20 @@ class Robot:
 
     def close(self) -> None:
         self._closed = True
-        if self._sock_transport is not None:
-            self._sock_transport.close()
-        if self._http is not None:
-            self._http.close()
+        self._http.close()
 
     def _request(self, method: str, params: dict) -> dict:
         if self._closed:
             raise RuntimeError("Robot client is closed; do not replay an uncertain action")
         request_id = uuid4().hex
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        headers = {"Accept": "application/json"}
+        if self._auth_token:
+            headers["Authorization"] = f"Bearer {self._auth_token}"
         try:
-            if self._sock_transport is not None:
-                if self._scope_token is not None:
-                    payload["auth_token"] = self._scope_token
-                body = self._sock_transport.post(payload)
-            else:
-                assert self._http is not None and self._url is not None
-                headers = {"Accept": "application/json"}
-                if self._http_auth_token is not None:
-                    headers["Authorization"] = f"Bearer {self._http_auth_token}"
-                if self._scope_token is not None:
-                    headers["X-EvoAB-Scope-Token"] = self._scope_token
-                response = self._http.post(self._url, json=payload, headers=headers)
-                response.raise_for_status()
-                body = response.json()
+            response = self._http.post(self._url, json=payload, headers=headers)
+            response.raise_for_status()
+            body = response.json()
             if body.get("id") != request_id or "result" not in body:
                 raise ValueError(f"Invalid MCP response: {body}")
             return body["result"]

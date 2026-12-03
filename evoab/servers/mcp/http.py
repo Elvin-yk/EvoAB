@@ -125,24 +125,17 @@ class HttpMcpServer:
                 )
             if body["id"] is None or isinstance(body["id"], bool) or not isinstance(body["id"], (str, int)):
                 return JSONResponse(self._error(None, -32600, "Invalid request id"), status_code=400)
-            scope_token = request.headers.get("x-evoab-scope-token")
-            from evoab.runtime.correlation import http_scope_token_context
-
-            def _run_dispatch():
-                with http_scope_token_context(scope_token):
-                    return self._dispatch(body)
-
             if (body["method"] == "tools/call"
                     and "text/event-stream" in request.headers.get("accept", "")):
                 async def stream():
                     # StreamingResponse sends headers before entering this generator. Codex
                     # releases its next concurrent request only after receiving those headers.
-                    result = await run_in_threadpool(_run_dispatch)
+                    result = await run_in_threadpool(self._dispatch, body)
                     yield f"event: message\ndata: {json.dumps(result)}\n\n"
 
                 return StreamingResponse(stream(), media_type="text/event-stream",
                                          headers={"Cache-Control": "no-cache"})
-            return JSONResponse(await run_in_threadpool(_run_dispatch))
+            return JSONResponse(await run_in_threadpool(self._dispatch, body))
 
         return router
 
