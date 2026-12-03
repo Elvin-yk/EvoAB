@@ -85,6 +85,7 @@ class NativeAgent:
         self._cancel_event = threading.Event()
         self._cancel_reason: str | None = None
         self._cancelled = False
+        self._timed_out = False
         self._active_loop: asyncio.AbstractEventLoop | None = None
         self._active_task: asyncio.Task[Any] | None = None
 
@@ -116,6 +117,7 @@ class NativeAgent:
         session_dir: Path | None = None,
         role: str | None = None,
         should_stop: Callable[[], bool] | None = None,
+        deadline: float | None = None,
     ) -> AgentResult:
         """Run the unified tool-calling loop with only this role's enabled tools registered."""
         from nanobot.agent.runner import AgentRunner, AgentRunSpec
@@ -124,19 +126,39 @@ class NativeAgent:
         from nanobot.llm_usage.context import llm_usage_source
         from nanobot.utils.llm_runtime import LLMRuntime
 
-        from evoab.agent.calls import ImageInbox, RecordingHook, robot_tools
+        from evoab.agent.calls import ImageInbox, RecordingHook, _LoopAborted, robot_tools
         from evoab.agent.models.catalog import ModelClient
 
         resolved_role = role or self.role
         call_dir = self.accounting_dir or session_dir
         role_run = Path(session_dir).name if self.accounting_dir is not None else None
         started = time.time()
+        effective_deadline = deadline
+        if effective_deadline is None and self.timeout_s is not None:
+            effective_deadline = time.monotonic() + max(0.0, float(self.timeout_s))
+        is_expired = (
+            (lambda: time.monotonic() >= effective_deadline)
+            if effective_deadline is not None
+            else None
+        )
         if self._cancel_event.is_set():
             return AgentResult(
                 success=False,
                 message="",
                 error=None,
                 stop_reason="cancelled",
+                turns_used=0,
+                tool_calls=0,
+                steps_used=0,
+                elapsed_s=0.0,
+                trace_format="native",
+            )
+        if is_expired is not None and is_expired():
+            return AgentResult(
+                success=False,
+                message="",
+                error="Episode timeout budget exhausted",
+                stop_reason="timeout",
                 turns_used=0,
                 tool_calls=0,
                 steps_used=0,
@@ -155,6 +177,7 @@ class NativeAgent:
             reasoning_effort=client.reasoning_effort,
             should_stop=should_stop,
             is_cancelled=self._cancel_event.is_set,
+            is_expired=is_expired,
         )
         for tool in robot_tools(executor, inbox, hook=hook):
             registry.register(tool)
@@ -243,21 +266,49 @@ class NativeAgent:
             event_bus.subscribe(observer)
         outcome = None
         cancelled = False
+        timed_out = False
+        self._timed_out = False
 
         async def _run_tracked():
             task = asyncio.current_task()
+            loop = asyncio.get_running_loop()
+            timer_handle = None
             with self._lock:
-                self._active_loop = asyncio.get_running_loop()
+                self._active_loop = loop
                 self._active_task = task
                 already_cancelled = self._cancel_event.is_set()
             if already_cancelled:
-                raise asyncio.CancelledError(self._cancel_reason or "cancelled")
-            return await go()
+                raise _LoopAborted("cancelled")
+            if effective_deadline is not None:
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    self._timed_out = True
+                    raise _LoopAborted("timeout")
+
+                def _expire() -> None:
+                    self._timed_out = True
+                    if task is not None and not task.done():
+                        task.cancel()
+
+                timer_handle = loop.call_later(remaining, _expire)
+            try:
+                return await go()
+            finally:
+                if timer_handle is not None:
+                    timer_handle.cancel()
 
         try:
             outcome = client._loop.run_until_complete(_run_tracked())
+        except _LoopAborted as exc:
+            if exc.reason == "timeout":
+                timed_out = True
+            else:
+                cancelled = True
         except asyncio.CancelledError:
-            cancelled = True
+            if self._timed_out and not self._cancel_event.is_set():
+                timed_out = True
+            else:
+                cancelled = True
         finally:
             with self._lock:
                 self._active_task = None
@@ -266,6 +317,18 @@ class NativeAgent:
             if event_bus is not None:
                 event_bus.unsubscribe(observer)
             client.close()
+        if timed_out or (self._timed_out and not self._cancel_event.is_set()):
+            return AgentResult(
+                success=False,
+                message="",
+                error="Episode timeout budget exhausted",
+                stop_reason="timeout",
+                turns_used=hook.completed_rounds,
+                tool_calls=hook.completed_tool_calls,
+                steps_used=hook.completed_rounds + hook.completed_tool_calls,
+                elapsed_s=time.time() - started,
+                trace_format="native",
+            )
         if cancelled or self._cancel_event.is_set():
             return AgentResult(
                 success=False,

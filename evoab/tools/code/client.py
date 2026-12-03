@@ -75,14 +75,57 @@ class ToolCallError(RuntimeError):
         self.result = result
 
 
+class _SocketPairTransport:
+    """Newline-delimited JSON-RPC transport over an inherited pre-connected AF_UNIX socketpair.
+
+    Uses raw POSIX ``read``/``write`` via ``os.fdopen`` rather than ``socket.send`` so
+    Linux ``seccomp-BPF`` can unconditionally deny ``sendto``/``sendmsg``/``socket``/``connect``.
+    """
+
+    def __init__(self, fd: int):
+        read_fd = os.dup(fd)
+        self._reader = os.fdopen(read_fd, "r", encoding="utf-8", buffering=1)
+        self._writer = os.fdopen(fd, "w", encoding="utf-8", buffering=1)
+
+    def post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._writer.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self._writer.flush()
+        line = self._reader.readline()
+        if not line:
+            raise ValueError("Code bridge socket closed unexpectedly")
+        return json.loads(line)
+
+    def close(self) -> None:
+        for obj in (self._reader, self._writer):
+            try:
+                obj.close()
+            except OSError:
+                pass
+
+
 class Robot:
     """Connect to the current episode; each call waits for completed feedback."""
 
-    def __init__(self, url: str | None = None, *, image_dir: str | Path | None = None):
-        self._url = url or os.environ["EVOAB_CODE_URL"]
+    def __init__(
+        self,
+        url: str | None = None,
+        *,
+        image_dir: str | Path | None = None,
+        bridge_fd: int | None = None,
+        auth_token: str | None = None,
+    ):
         self._image_dir = Path(image_dir or os.environ["EVOAB_CODE_IMAGES"])
-        self._http = httpx.Client(timeout=None, trust_env=False)
+        self._auth_token: str | None = auth_token
+        self._sock_transport: _SocketPairTransport | None = None
+        self._http: httpx.Client | None = None
+        self._url: str | None = None
         self._closed = False
+
+        if bridge_fd is not None:
+            self._sock_transport = _SocketPairTransport(bridge_fd)
+        else:
+            self._url = url or os.environ["EVOAB_CODE_URL"]
+            self._http = httpx.Client(timeout=None, trust_env=False)
         try:
             self._request("initialize", {})
             self.schemas = self._request("tools/list", {})["tools"]
@@ -93,6 +136,9 @@ class Robot:
             self.close()
             raise
 
+    def set_auth_token(self, token: str | None) -> None:
+        self._auth_token = token
+
     def __enter__(self) -> Robot:
         return self
 
@@ -101,24 +147,33 @@ class Robot:
 
     def close(self) -> None:
         self._closed = True
-        self._http.close()
+        if self._sock_transport is not None:
+            self._sock_transport.close()
+        if self._http is not None:
+            self._http.close()
 
     def _request(self, method: str, params: dict) -> dict:
         if self._closed:
             raise RuntimeError("Robot client is closed; do not replay an uncertain action")
         request_id = uuid4().hex
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        if self._auth_token is not None:
+            payload["auth_token"] = self._auth_token
         try:
-            response = self._http.post(
-                self._url,
-                json={"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
-                headers={"Accept": "application/json"},
-            )
-            response.raise_for_status()
-            body = response.json()
+            if self._sock_transport is not None:
+                body = self._sock_transport.post(payload)
+            else:
+                assert self._http is not None and self._url is not None
+                headers = {"Accept": "application/json"}
+                if self._auth_token is not None:
+                    headers["Authorization"] = f"Bearer {self._auth_token}"
+                response = self._http.post(self._url, json=payload, headers=headers)
+                response.raise_for_status()
+                body = response.json()
             if body.get("id") != request_id or "result" not in body:
                 raise ValueError(f"Invalid MCP response: {body}")
             return body["result"]
-        except (httpx.HTTPError, ValueError) as error:
+        except (httpx.HTTPError, ValueError, OSError) as error:
             self.close()
             raise RuntimeError(
                 "Robot connection failed. Execution may have occurred; do not replay "

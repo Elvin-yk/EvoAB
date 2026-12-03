@@ -32,9 +32,10 @@ class SerialToolExecutor(ToolExecutor):
         # Execution locking belongs to runtime, not MCP; parallel runtimes choose
         # which resources require exclusion and which calls may overlap.
         execution_id = uuid4().hex
+        lease_key = f"serial:{id(self)}"
         self.emit_execution("queued", execution_id, name, arguments, "serial")
-        lock_ctx = nullcontext() if "serial" in active_held_resources() else self._lock
-        with lock_ctx, execution_context(execution_id), resource_lease("serial", execution_id):
+        lock_ctx = nullcontext() if lease_key in active_held_resources() else self._lock
+        with lock_ctx, execution_context(execution_id), resource_lease(lease_key, execution_id):
             self.emit_execution("started", execution_id, name, arguments, "serial")
             output = None
             error = None

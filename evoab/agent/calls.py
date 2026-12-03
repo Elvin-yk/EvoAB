@@ -159,6 +159,14 @@ def _scrub(content: Any) -> Any:
     return content
 
 
+class _LoopAborted(asyncio.CancelledError):
+    """Internal cancellation carrying whether abort came from cancellation or episode deadline."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class RecordingHook(AgentHook):
     """Append one record per model round to ``rounds.jsonl`` and mirror active progress to ``live_state.json``."""
 
@@ -172,6 +180,7 @@ class RecordingHook(AgentHook):
         reasoning_effort: str | None = None,
         should_stop=None,
         is_cancelled=None,
+        is_expired=None,
     ):
         super().__init__()
         self.root = root
@@ -181,6 +190,7 @@ class RecordingHook(AgentHook):
         self.reasoning_effort = reasoning_effort
         self._should_stop = should_stop
         self._is_cancelled = is_cancelled
+        self._is_expired = is_expired
         self._spec = None
         self.stopped_by_episode = False
         self.completed_rounds = 0
@@ -318,7 +328,9 @@ class RecordingHook(AgentHook):
 
     def _check_cancelled(self) -> None:
         if self._is_cancelled is not None and self._is_cancelled():
-            raise asyncio.CancelledError("cancelled")
+            raise _LoopAborted("cancelled")
+        if self._is_expired is not None and self._is_expired():
+            raise _LoopAborted("timeout")
 
     async def before_execute_tool(self, context, tool_call, tool, params) -> None:
         del context, tool
@@ -342,6 +354,8 @@ class RecordingHook(AgentHook):
         is_error = bool(getattr(result, "is_error", False))
         preview = _preview_tool_result(result)
         with self._lock:
+            if not is_error:
+                self.completed_tool_calls += 1
             for item in self._live_tools:
                 if item["id"] == tool_call.id:
                     item["status"] = "failed" if is_error else "completed"
@@ -531,7 +545,6 @@ class RecordingHook(AgentHook):
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
         self.completed_rounds += 1
-        self.completed_tool_calls += len(tool_calls)
         if self._should_stop is not None and self._spec is not None and self._should_stop():
             self.stopped_by_episode = True
             self._spec.max_iterations = context.iteration + 1

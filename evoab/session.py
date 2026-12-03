@@ -68,6 +68,7 @@ class SessionAssembly:
     obs_proxy: Any | None = None
     experience_lock: BinaryIO | None = None
     code_tools: Any | None = None
+    role_code_tools: dict[str, frozenset[str]] = field(default_factory=dict)
     cancellable_providers: tuple[Any, ...] = ()
 
 
@@ -135,24 +136,36 @@ def _capture_observation(
     capture_fresh: bool,
     persist_path: Path | None = None,
 ) -> tuple[tuple, str | None]:
-    """Capture a Step-0 or role-start observation and optionally persist its metadata."""
-    if getattr(episode, "description", None) is None:
+    """Capture a Step-0 or role-start observation with images and state from one consistent version."""
+    description = getattr(episode, "description", None)
+    if description is None:
         return (), None
     from evoab.tools.clean import result_view
     from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
 
-    snapshot = episode.observation() if capture_fresh else episode.latest_snapshot
+    has_cameras = bool(getattr(getattr(description, "environment", None), "cameras", ()))
+    if capture_fresh and has_cameras:
+        snapshot = episode.observation()
+    else:
+        snapshot = episode.latest_snapshot
     captured_at = time.time()
-    cameras_present = bool(isinstance(snapshot, dict) and snapshot.get("cameras"))
+    cameras_present = bool(has_cameras and isinstance(snapshot, dict) and snapshot.get("cameras"))
     images = tuple(snapshot_images(episode.env, snapshot, mirror=episode.artifact_mirror)) if cameras_present else ()
     snap_meta = (
         snapshot_metadata(snapshot, [image.name for image in images], mirror=episode.artifact_mirror)
         if cameras_present
         else {}
     )
+    # Keep state metadata aligned with the snapshot's own state_version so concurrent
+    # per-resource updates cannot tear images/calibration from the attached robot state.
+    snapshot_state = snapshot.get("state") if isinstance(snapshot, dict) else None
+    if isinstance(snapshot_state, dict) and snapshot_state:
+        raw_state = snapshot_state
+    else:
+        raw_state = episode.state.model_dump(mode="json")
     metadata = {
         "captured_at": captured_at,
-        "state": without_evaluation_facts(episode.state.model_dump(mode="json")),
+        "state": without_evaluation_facts(raw_state),
         **snap_meta,
         "image_cameras": [image.name for image in images],
     }
@@ -334,6 +347,7 @@ def assemble_session(args) -> SessionAssembly:
             else set()
         )
         cancellable_providers = []
+        role_code_tools: dict[str, frozenset[str]] = {}
         for provider in assembly.providers:
             if callable(getattr(provider, "set_cancel_event", None)):
                 cancellable_providers.append(provider)
@@ -346,6 +360,7 @@ def assemble_session(args) -> SessionAssembly:
                     allowed_for_role = set(granted) - excluded_from_code
                     if not multi_role and role_name == entry_name and augmented_code_tools:
                         allowed_for_role |= augmented_code_tools - excluded_from_code
+                    role_code_tools[role_name] = frozenset(allowed_for_role)
                     role_code_views[role_name] = ToolView(
                         executor,
                         frozenset(allowed_for_role),
@@ -454,7 +469,9 @@ def assemble_session(args) -> SessionAssembly:
         preassembled_entry_prompt = _assemble_static_prompt(entry_instruction)
 
         # Stage 3: Capture Step 0 initial observation AFTER prompt & tools are assembled.
-        can_self_observe = bool(set(visible_schema_names) & {"capture_scene", "view_env_state", "run_code"})
+        # Check whether the entry role can self-observe either directly or via its actual code view.
+        entry_obs_tools = set(visible_schema_names) | set(role_code_tools.get(entry_name, ()))
+        can_self_observe = bool(entry_obs_tools & {"capture_scene", "view_env_state"})
         attach_initial_observation = bool(args.initial_observation) or not can_self_observe
         initial_images, initial_obs_text = _capture_observation(
             session.episode,
@@ -495,6 +512,7 @@ def assemble_session(args) -> SessionAssembly:
             obs_proxy=obs_proxy,
             experience_lock=experience_lock,
             code_tools=code_tools_provider,
+            role_code_tools=role_code_tools,
             cancellable_providers=tuple(cancellable_providers),
         )
     except BaseException as exc:
@@ -619,12 +637,17 @@ class Session:
             entry_role = getattr(getattr(getattr(args, "compiled_recipe", None), "recipe", None), "loop", None)
             entry_role_name = getattr(entry_role, "entry", "main") or "main"
             if args.agent_backend is not None:
-                self._agent = NativeAgent(
+                entry_agent = NativeAgent(
                     model=args.model,
                     timeout_s=timeout_s,
                     role=entry_role_name,
                     **NativeAgent.config_options(args),
                 )
+                with self._role_lock:
+                    self._agent = entry_agent
+                    already_cancelled = self._cancel_event.is_set()
+                if already_cancelled:
+                    entry_agent.cancel("interrupted")
             self._assembly = assemble_session(args)
             assembly = self._assembly
             if self._console:
@@ -633,6 +656,8 @@ class Session:
             assembly.toolkit.set_event_bus(self.events)
             if assembly.code_tools is not None:
                 assembly.code_tools.set_event_bus(self.events)
+                if self._cancel_event.is_set():
+                    assembly.code_tools.cancel("interrupted")
             for provider in assembly.cancellable_providers:
                 provider.set_cancel_event(self._cancel_event)
             connect_execution_events(assembly.executor, self.events)
@@ -693,6 +718,7 @@ class Session:
                     event_bus=self.events,
                     session_dir=assembly.session_dir,
                     should_stop=should_stop,
+                    deadline=self._deadline,
                 )
             _log_agent_result(self._agent_result)
         except KeyboardInterrupt as error:
@@ -737,13 +763,14 @@ class Session:
         role_visible = assembly.role_tools.get(role, frozenset())
         has_finish = "finish" in role_visible
         should_stop = (lambda: bool(episode.state.ended)) if not has_finish else None
-        role_can_self_observe = bool(role_visible & {"capture_scene", "view_env_state", "run_code"})
+        role_obs_tools = set(role_visible) | set(assembly.role_code_tools.get(role, ()))
+        role_can_self_observe = bool(role_obs_tools & {"capture_scene", "view_env_state"})
         role_wants_initial_obs = bool(compiled.role.initial_observation) or (
             not role_can_self_observe and bool(role_visible & {"move", "move_chunk"})
         )
         role_images: tuple = ()
         role_obs_text: str | None = None
-        if role_wants_initial_obs and callable(getattr(episode, "observation", None)):
+        if role_wants_initial_obs and getattr(episode, "description", None) is not None:
             role_images, role_obs_text = _capture_observation(
                 episode,
                 capture_fresh=True,
@@ -791,6 +818,7 @@ class Session:
                     session_dir=run_dir,
                     announce_finish=False,
                     should_stop=should_stop,
+                    deadline=self._deadline,
                 )
         except Exception as error:  # noqa: BLE001 - a failed sub-run is a report, not a crashed episode.
             logger.exception("Role %s failed", role)
@@ -994,7 +1022,8 @@ def _finalize_run(
         if result is not None and result.cleanup_error
         else None
     )
-    close_resource(assembly.code_tools)
+    # Normal finalize drains accepted background jobs (including run_code) BEFORE
+    # closing the code bridge/workers; cancellation already revoked the bridge early.
     try:
         assembly.executor.close()
     except Exception as exc:
@@ -1005,6 +1034,7 @@ def _finalize_run(
             retryable=True,
             failure_category="execution_uncertain",
         )
+    close_resource(assembly.code_tools)
 
     close_resource(assembly.observation_profile)
 

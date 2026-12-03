@@ -420,12 +420,14 @@ class MultiRoleAssembly(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Planner cannot use execution tools"):
             team_roles("libero", [{"role": "planner", "tools": ["capture_scene", "run_code"], "delegate_to": []}])
 
-        # Multi-role recipe: entry has code + capture_scene + delegate; worker owns gripper (move).
-        # Entry's run_code MUST be able to call capture_scene, and MUST be refused move!
+        # Multi-role recipe: entry has code + view_env_state + capture_scene + delegate; worker owns gripper (move).
+        # Entry's run_code MUST succeed calling its authorized tool (view_env_state),
+        # MUST be refused worker's move both client-side and server-side, AND unauthenticated bridge calls must fail!
         data = recipe(
             main={
                 "capabilities": [
-                    {"id": "scene", "tools": ["capture_scene"]},
+                    "skills",
+                    {"id": "scene", "tools": ["view_env_state", "capture_scene"]},
                     "code",
                     "episode",
                     {"id": "delegate", "options": {"roles": ["worker"]}},
@@ -439,31 +441,32 @@ class MultiRoleAssembly(unittest.TestCase):
         path = self.directory.parent / "scoped_code.yaml"
         path.write_text(json.dumps(data))
         with assembled(config(recipe=str(path)), self.directory) as (assembly, *_):
-            # Calling move from main's run_code must be rejected by main's role-scoped bridge,
-            # AND calling get_robot_status / finish under global-serial must complete without deadlock!
+            # Unauthenticated call directly on the bridge (outside active_scope) must be rejected.
+            unauth = assembly.code_tools._bridge.call("list_skills", {}).output
+            self.assertFalse(unauth.success)
+            self.assertIn("Unauthorized", unauth.error or "")
+
             written = assembly.entry_executor.call("write_code", {
                 "path": "main.py",
                 "mode": "write",
                 "code": (
-                    "import os, httpx\n"
+                    "allowed = robot.tools.list_skills()\n"
+                    "print('ALLOWED_OK', allowed.call_ok)\n"
                     "print('HAS_MOVE_ATTR', hasattr(robot.tools, 'move'))\n"
                     "try:\n"
                     "    robot.call('move', steps=1)\n"
                     "except ValueError as err:\n"
                     "    print('CLIENT_BLOCKED', err)\n"
-                    "# Also verify server-side CodePolicyBridge rejects raw MCP calls to another role's tool.\n"
-                    "with httpx.Client(trust_env=False) as hc:\n"
-                    "    resp = hc.post(os.environ['EVOAB_CODE_URL'], json={\n"
-                    "        'jsonrpc': '2.0', 'id': 99, 'method': 'tools/call',\n"
-                    "        'params': {'name': 'move', 'arguments': {'steps': 1}},\n"
-                    "    })\n"
-                    "print('SERVER_BLOCKED', resp.text)\n"
+                    "# Raw JSON-RPC call bypassing client schema check must still be rejected by server-side ToolView.\n"
+                    "raw = robot._request('tools/call', {'name': 'move', 'arguments': {'steps': 1}})\n"
+                    "print('SERVER_BLOCKED', raw)\n"
                 ),
             }).output
             self.assertTrue(written.success, written.error)
             ran = assembly.entry_executor.call("run_code", {"path": "main.py", "timeout_s": 15}).output
             self.assertTrue(ran.success, ran.error or ran.extra)
             stdout = ran.extra.get("stdout", "")
+            self.assertIn("ALLOWED_OK True", stdout)
             self.assertIn("HAS_MOVE_ATTR False", stdout)
             self.assertIn("CLIENT_BLOCKED Undeclared robot tool: move", stdout)
             self.assertIn("SERVER_BLOCKED", stdout)
@@ -533,7 +536,11 @@ class MultiRoleAssembly(unittest.TestCase):
             code_tools.close()
             executor.close()
 
-    def test_run_code_worker_isolates_credentials_writes_and_network(self):
+    def test_run_code_worker_isolates_credentials_writes_network_and_symlinks(self):
+        import errno
+        import socket
+        import threading
+        import time
         from evoab.tools.code.provider import CodeTools
 
         secret_dir = self.directory.parent / "fake_agent_home"
@@ -542,14 +549,31 @@ class MultiRoleAssembly(unittest.TestCase):
         secret_file.write_text('{"api_key": "sk-top-secret-test"}', encoding="utf-8")
         escape_file = self.directory.parent / "escape_write.txt"
 
+        # Bind a real controlled loopback listener and verify parent CAN connect to it.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(2)
+        listen_port = listener.getsockname()[1]
+        ctrl = socket.create_connection(("127.0.0.1", listen_port), timeout=2)
+        conn, _ = listener.accept()
+        ctrl.close()
+        conn.close()
+
+        # Plant a malicious evoab.py inside workspace to prove CWE-427 startup shadowing cannot hijack worker boot.
+        scratch_dir = self.directory / "scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        (scratch_dir / "evoab.py").write_text('raise RuntimeError("CWE-427 HIJACKED")\n', encoding="utf-8")
+        image_dir = self.directory / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+
         with patch.dict(os.environ, {
             "OPENAI_API_KEY": "sk-env-secret-test",
             "EVOAB_AGENT_HOME": str(secret_dir),
         }):
-            code_tools = CodeTools(self.directory / "scratch", self.directory / "images")
+            code_tools = CodeTools(scratch_dir, image_dir)
             try:
                 snippet = f"""
-import os, socket
+import errno, os, socket
 results = {{}}
 results["env_key"] = os.environ.get("OPENAI_API_KEY")
 results["env_agent_home"] = os.environ.get("EVOAB_AGENT_HOME")
@@ -564,11 +588,15 @@ try:
 except PermissionError:
     results["write_escape"] = "BLOCKED"
 try:
-    s = socket.create_connection(("1.1.1.1", 80), timeout=1)
+    s = socket.create_connection(("127.0.0.1", {listen_port}), timeout=1)
     s.close()
-    results["ext_net"] = "LEAKED"
-except OSError:
-    results["ext_net"] = "BLOCKED"
+    results["net_policy"] = "LEAKED"
+except PermissionError as err:
+    results["net_policy"] = f"EPERM:{{err.errno in (errno.EPERM, errno.EACCES)}}"
+except OSError as err:
+    results["net_policy"] = f"OTHER:{{err.errno}}"
+# Plant a symlink inside image_dir pointing outside sandbox; collector must reject it (CWE-59).
+os.symlink({str(secret_file)!r}, os.path.join(os.environ["EVOAB_CODE_IMAGES"], "leak.png"))
 print(results)
 """
                 out = code_tools.run_code(code=snippet, timeout_s=15)
@@ -578,10 +606,115 @@ print(results)
                 self.assertIn("'env_agent_home': None", stdout)
                 self.assertIn("'read_secret': 'BLOCKED'", stdout)
                 self.assertIn("'write_escape': 'BLOCKED'", stdout)
-                self.assertIn("'ext_net': 'BLOCKED'", stdout)
+                self.assertIn("'net_policy': 'EPERM:True'", stdout)
                 self.assertFalse(escape_file.exists())
-            finally:
+                # Symlink inside image_dir must NOT be attached as an image!
+                self.assertEqual(out.images, [])
+
+                # Verify close() returns within a short bounded deadline even if a script is sleeping.
+                holder = {}
+                t = threading.Thread(
+                    target=lambda: holder.setdefault("out", code_tools.run_code(code="import time; time.sleep(60)", timeout_s=60)),
+                    daemon=True,
+                )
+                t.start()
+                time.sleep(0.25)
+                t0 = time.monotonic()
                 code_tools.close()
+                elapsed = time.monotonic() - t0
+                t.join(timeout=3.0)
+                self.assertLess(elapsed, 3.0)
+            finally:
+                listener.close()
+                code_tools.close()
+
+    def test_cameraless_session_and_move_cancellation_and_deadline(self):
+        import threading
+        import time
+        from evoab.agent.loop import NativeAgent
+        from evoab.envs.protocol.contracts import ArmState, EnvironmentState, EpisodeInfo, Pose
+        from evoab.tools.gripper.provider import GripperTools
+
+        # 1) Camera-less environment starts cleanly with initial_observation=True (no Observation requires cameras crash).
+        with patch("evoab.envs.prepared_episode.Episode.observation", return_value={"snapshot_id": "s0", "cameras": {}}), \
+                assembled(config(recipe=str(EXAMPLES / "direct.yaml")), self.directory / "cameraless_check") as (assembly, environment, *_):
+            # Force cameras=[] on episode description and test _capture_observation directly (without calling observation()).
+            from evoab.session import _capture_observation
+            ep = assembly.integration_session.episode
+            ep.description = ep.description.model_copy(
+                update={"environment": ep.description.environment.model_copy(update={"cameras": []})}
+            )
+            with patch.object(ep, "observation", side_effect=AssertionError("must not call observation() without cameras")):
+                imgs, text = _capture_observation(ep, capture_fresh=True, persist_path=self.directory / "cameraless_obs.json")
+            self.assertEqual(imgs, ())
+            self.assertIsNotNone(text)
+            self.assertTrue((self.directory / "cameraless_obs.json").is_file())
+
+        # 2) move() stops between primitive steps when cancel_event is set.
+        desc = MoveChunkChecks().description()
+        info = EpisodeInfo(episode_id="cancel-move", task="t", integration="custom", environment=desc)
+        state = EnvironmentState(
+            arms={"arm": ArmState(
+                control_pose=Pose(position=[0.0, 0.0, 0.0], quaternion=[1.0, 0.0, 0.0, 0.0]),
+                joints=[0.0, 0.0], gripper=1.0, gripper_command=1.0,
+            )},
+            state_version=0, native_steps=0, ended=False,
+        )
+        cancel_ev = threading.Event()
+        step_calls = []
+
+        class _StepEnv:
+            uncertain = False
+            def __init__(self):
+                self.info = info
+            def step(self, req):
+                step_calls.append(req)
+                next_state = ep.state.model_copy(update={
+                    "state_version": ep.state.state_version + 1,
+                    "native_steps": ep.state.native_steps + 1,
+                })
+                cancel_ev.set()
+                return SimpleNamespace(
+                    state_before=ep.state, state_after=next_state,
+                    feedback={"accepted": True, "stop_confirmed": True},
+                    snapshot=None, artifact_error=None,
+                    model_copy=lambda update=None: SimpleNamespace(
+                        state_before=(update or {}).get("state_before", ep.state),
+                        state_after=next_state,
+                        feedback=(update or {}).get("feedback", {}),
+                        snapshot=None, artifact_error=None,
+                    ),
+                )
+
+        ep = SimpleNamespace(
+            env=_StepEnv(), description=info, state=state, latest_snapshot=None,
+            artifact_mirror=None, require_active=lambda: None, publish=lambda _r: None,
+        )
+        def accept_primitive(reply):
+            ep.state = reply.state_after
+        ep.accept_primitive = accept_primitive
+        gripper = GripperTools(ep)
+        gripper.set_cancel_event(cancel_ev)
+        out = gripper.move(targets=[{"arm": "arm", "pose": [0.5, 0.0, 0.0, 0.0, 0.0, 0.0]}], max_steps=10)
+        self.assertFalse(out.success)
+        self.assertEqual(len(step_calls), 1)
+        self.assertEqual(out.extra["feedback"]["stop_reason"], "cancelled")
+        self.assertEqual(out.action.executed, "some")
+        self.assertFalse(out.action.complete)
+
+        # 3) NativeAgent enforces absolute deadline before issuing model calls.
+        agent = NativeAgent(model="demo")
+        res = agent.run(
+            prompt=SimpleNamespace(system="s", user="u", images=()),
+            task="t",
+            toolkit=None,
+            executor=SimpleNamespace(get_tool_schemas=lambda: []),
+            session_dir=Path(tempfile.mkdtemp()),
+            deadline=time.monotonic() - 1.0,
+        )
+        self.assertFalse(res.success)
+        self.assertEqual(res.stop_reason, "timeout")
+        self.assertEqual(res.turns_used, 0)
 
 
 class ToolViewChecks(unittest.TestCase):

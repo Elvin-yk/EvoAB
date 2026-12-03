@@ -1,10 +1,9 @@
 """Persistent Python execution worker for continuous episode-scoped ``run_code``.
 
-One worker stays alive across ``run_code`` calls within an episode so user-defined
-helpers, imports, computed 3D coordinates, and the connected ``robot`` client
-persist in one continuous namespace. Communication with the parent process uses
-newline-delimited JSON on the original stdin/stdout while user ``print()`` output
-is captured cleanly into memory buffers.
+Launched directly as a trusted script with ``python -P -u`` from a read-only
+working directory AFTER OS kernel isolation (Seatbelt on macOS, or
+``unshare(CLONE_NEWNET)`` + Landlock LSM + ``seccomp-BPF`` on Linux) is already
+active. Only then does the worker ``chdir`` into the episode scratch workspace.
 """
 
 from __future__ import annotations
@@ -23,6 +22,11 @@ _RESERVED_NAMES = frozenset({"__builtins__", "__name__", "__file__", "__package_
 
 
 def _make_robot():
+    raw_fd = os.environ.pop("EVOAB_CODE_BRIDGE_FD", None)
+    if raw_fd:
+        from evoab.tools.code.client import Robot
+
+        return Robot(bridge_fd=int(raw_fd), image_dir=os.environ.get("EVOAB_CODE_IMAGES"))
     url = os.environ.get("EVOAB_CODE_URL")
     if not url:
         return None
@@ -31,7 +35,7 @@ def _make_robot():
     return Robot(url=url, image_dir=os.environ.get("EVOAB_CODE_IMAGES"))
 
 
-def _new_namespace(cwd: Path, robot_instance: Any) -> dict[str, Any]:
+def _new_namespace(workspace: Path, robot_instance: Any) -> dict[str, Any]:
     from evoab.tools.code.client import Robot
 
     ns: dict[str, Any] = {
@@ -41,9 +45,9 @@ def _new_namespace(cwd: Path, robot_instance: Any) -> dict[str, Any]:
     }
     if robot_instance is not None:
         ns["robot"] = robot_instance
-    cwd_str = str(cwd.resolve())
-    if cwd_str not in sys.path:
-        sys.path.insert(0, cwd_str)
+    ws_str = str(workspace.resolve())
+    if ws_str not in sys.path:
+        sys.path.insert(0, ws_str)
     return ns
 
 
@@ -62,20 +66,15 @@ def _summarize_namespace(ns: dict[str, Any]) -> list[str]:
 
 
 def main() -> int:
-    # Pre-import client transport libraries before locking down filesystem/network access.
-    import evoab.tools.code.client  # noqa: F401
-    from evoab.tools.code.sandbox import apply_worker_sandbox_from_env
+    # Kernel sandbox is already active before execve; now enter the writable episode scratch workspace.
+    workspace = Path(os.environ.get("EVOAB_CODE_WORKSPACE") or os.getcwd()).resolve()
+    os.chdir(workspace)
 
-    apply_worker_sandbox_from_env()
     rpc_in = sys.stdin
     rpc_out = sys.stdout
-    cwd = Path.cwd().resolve()
-    robot_instance = None
-    try:
-        robot_instance = _make_robot()
-    except Exception:  # noqa: BLE001 - worker may run offline tests without bridge URL
-        robot_instance = None
-    namespace = _new_namespace(cwd, robot_instance)
+    has_bridge = bool(os.environ.get("EVOAB_CODE_BRIDGE_FD") or os.environ.get("EVOAB_CODE_URL"))
+    robot_instance = _make_robot() if has_bridge else None
+    namespace = _new_namespace(workspace, robot_instance)
 
     for raw in rpc_in:
         raw = raw.strip()
@@ -92,22 +91,13 @@ def main() -> int:
             break
 
         if req.get("reset"):
-            if robot_instance is not None:
-                try:
-                    robot_instance.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                robot_instance = _make_robot()
-            namespace = _new_namespace(cwd, robot_instance)
-        elif robot_instance is not None and getattr(robot_instance, "_closed", False):
-            # Re-open a fresh client if user code explicitly closed ``robot``.
-            try:
-                robot_instance = _make_robot()
-                namespace["robot"] = robot_instance
-            except Exception:  # noqa: BLE001
-                pass
+            namespace = _new_namespace(workspace, robot_instance)
         elif robot_instance is not None and "robot" not in namespace:
             namespace["robot"] = robot_instance
+
+        auth_token = req.get("auth_token")
+        if robot_instance is not None:
+            robot_instance.set_auth_token(auth_token)
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
@@ -123,8 +113,8 @@ def main() -> int:
         try:
             with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
                 if rel_path:
-                    target = (cwd / rel_path).resolve()
-                    if not target.is_relative_to(cwd) or not target.is_file():
+                    target = (workspace / rel_path).resolve()
+                    if not target.is_relative_to(workspace) or not target.is_file():
                         raise FileNotFoundError(f"Code file not found in workspace: {rel_path}")
                     source = target.read_text(encoding="utf-8")
                     namespace["__file__"] = str(target)
@@ -148,6 +138,9 @@ def main() -> int:
             ok = False
             exit_code = 1
             tb_text = traceback.format_exc()
+        finally:
+            if robot_instance is not None:
+                robot_instance.set_auth_token(None)
 
         reply = {
             "ok": ok,

@@ -29,7 +29,7 @@ CHECK_MOVE_FEASIBILITY = "check_move_feasibility"
 GRIPPER_COMMANDS = {"close": 0.0, "open": 1.0}
 # Motion stops after which the requested action did not finish as planned.
 INCOMPLETE_STOPS = frozenset({"planning_rejected", "unsafe_motion", "tracking_interrupted", "native_end",
-                              "operator_recovery_required",
+                              "operator_recovery_required", "cancelled",
                               # A whole path that ran only its verified reachable part.
                               "reachable_prefix"})
 # The step receipt's recovery facts (StepReceipt) that decide how a failed action may continue.
@@ -279,11 +279,23 @@ class GripperTools(ToolProvider):
         self.episode.require_active()
         start_state = self.episode.state.model_copy(deep=True)
         backend = ClientPrimitiveBackend(self.episode.env, start_state, on_reply=self.episode.accept_primitive)
-        feedback = getattr(MotionExecutor(backend), method)(request)
+        feedback = getattr(MotionExecutor(backend, cancel_event=self._cancel_event), method)(request)
         if opening_feedback:
             feedback["opening_requests"] = opening_feedback
         reply = backend.last_reply
         if reply is None:
+            if feedback.get("stop_reason") == "cancelled":
+                return ToolOutput(
+                    success=False,
+                    error="move cancelled before execution",
+                    extra={
+                        "state": state_for_model(self.episode.state.model_dump(mode="json")),
+                        "feedback": round_physical(feedback),
+                        "no_execution": True,
+                        "cancelled": True,
+                    },
+                    action=ActionOutcome(complete=False, executed="none"),
+                )
             raise RequestRejected("The motion program did not execute a primitive step")
         # The final receipt's recovery facts decide how the executor may continue.
         facts = {key: reply.feedback.get(key) for key in RECOVERY_FACTS}
@@ -293,7 +305,16 @@ class GripperTools(ToolProvider):
             "state_before": start_state,
             "feedback": feedback,
         })
-        return self.action_output(reply, cameras=cameras, facts=facts)
+        output = self.action_output(reply, cameras=cameras, facts=facts)
+        if feedback.get("stop_reason") == "cancelled":
+            output = ToolOutput(
+                success=False,
+                error="move cancelled",
+                extra={**output.extra, "cancelled": True},
+                images=output.images,
+                action=output.action,
+            )
+        return output
 
     def _move_targets(self, targets):
         converted, feedback = [], {}

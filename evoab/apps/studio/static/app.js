@@ -674,7 +674,21 @@ function evaluateToolSelection(toolCatalog) {
   const groups = toolCatalog?.groups || {};
   const all = allToolsFromGroups(groups);
   const explicit = Array.isArray(S.draft.visibleTools);
+  const explicitChunkRep = Boolean(S.draft.chunkRepresentation);
   if (!explicit) {
+    if (status === "error" && explicitChunkRep) {
+      return {
+        status,
+        groups,
+        all,
+        explicit: false,
+        valid: false,
+        narrowed: false,
+        selected: [],
+        missing: [],
+        error: toolCatalog?.error || "工具清单加载失败，为避免丢失已选 move_chunk 动作表示已阻止启动",
+      };
+    }
     return {
       status,
       groups,
@@ -2119,8 +2133,8 @@ function openToolsPopover(anchor, toolCatalog, activeMethod, availMethods) {
         renderNewRun();
       };
 
-      const statusBanner = !toolSel.valid ? el("div", { class: "notice error", style: "margin:0 0 8px;font-size:12px;" },
-        el("div", { text: toolSel.error || "所选工具暂不可用" }),
+      const statusBanner = (!toolSel.valid || toolSel.status === "error") ? el("div", { class: "notice error", style: "margin:0 0 8px;font-size:12px;" },
+        el("div", { text: toolSel.error || "工具清单加载失败或所选工具暂不可用" }),
         el("div", { style: "display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;" },
           toolSel.status === "error"
             ? el("button", {
@@ -2129,14 +2143,21 @@ function openToolsPopover(anchor, toolCatalog, activeMethod, availMethods) {
                 text: "重新加载工具清单",
               })
             : null,
-          toolSel.selected.length > 0
+          toolSel.status === "error" && !toolSel.explicit && S.draft.chunkRepresentation
+            ? el("button", {
+                class: "chip-btn", type: "button",
+                onclick: () => { S.draft.chunkRepresentation = null; draw(); renderNewRun(); },
+                text: "改用配方默认动作表示",
+              })
+            : null,
+          toolSel.selected.length > 0 && toolSel.explicit
             ? el("button", {
                 class: "chip-btn", type: "button",
                 onclick: () => applyTools(toolSel.selected),
                 text: `仅保留可用工具 (${toolSel.selected.length})`,
               })
             : null,
-          all.length > 0
+          all.length > 0 && toolSel.explicit
             ? el("button", {
                 class: "chip-btn", type: "button",
                 onclick: () => applyTools(null),
