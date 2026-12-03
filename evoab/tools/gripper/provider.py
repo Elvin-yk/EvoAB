@@ -89,7 +89,7 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
         target_fields["gripper"] = {"anyOf": [gripper_command, OPENING]}
     targets = {"type": "array", "minItems": 1, "maxItems": len(arms), "items": schema(target_fields, ("arm",))}
 
-    budget = {"type": "integer", "minimum": 1, "maximum": 24, "description": "Pose goals only. Defaults to 24."}
+    budget = {"type": "integer", "minimum": 1, "maximum": 48, "description": "Pose goals only. Defaults to 32."}
     position_tolerance = {"type": "number", "minimum": .001, "maximum": .1}
     orientation_tolerance = {"type": "number", "minimum": .02, "maximum": .5}
     profiles = "; ".join(
@@ -367,7 +367,7 @@ class GripperTools(ToolProvider):
             raise RequestRejected("Use a separate move for stationary gripper commands and pose goals")
         if steps is not None:
             raise RequestRejected("Use max_steps for a pose goal")
-        request = MoveRequest(profile=profile, targets=moving, max_steps=24 if max_steps is None else max_steps,
+        request = MoveRequest(profile=profile, targets=moving, max_steps=32 if max_steps is None else max_steps,
                               position_tolerance_m=position_tolerance_m,
                               orientation_tolerance_rad=orientation_tolerance_rad)
         return request, opening_feedback

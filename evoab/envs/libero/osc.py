@@ -27,6 +27,19 @@ class LiberoOSC:
         orientation = Rotation.from_matrix(self.data.site_xmat[self.site].reshape(3, 3))
         return centre, orientation
 
+    def closing_axis_local(self) -> tuple[str, list[float]]:
+        """Unit finger closing axis in the control_pose local frame, measured from pad geoms."""
+        _, orientation = self._pose()
+        left = self.data.geom_xpos[self.pads[0]].mean(axis=0)
+        right = self.data.geom_xpos[self.pads[1]].mean(axis=0)
+        local_vec = orientation.inv().apply(right - left)
+        norm = float(np.linalg.norm(local_vec))
+        if norm < 1e-9:
+            return "unknown", [0.0, 0.0, 0.0]
+        unit = local_vec / norm
+        axis_name = ("local X", "local Y", "local Z")[int(np.argmax(np.abs(unit)))]
+        return axis_name, [round(float(v), 3) for v in unit]
+
     def read(self, commands):
         centre, orientation = self._pose()
         indices = self.robot._ref_gripper_joint_pos_indexes

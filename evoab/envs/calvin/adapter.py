@@ -47,10 +47,32 @@ class CalvinAdapter:
         robot = env.robot
         joint_names = [env.p.getJointInfo(robot.robot_uid, index, physicsClientId=env.cid)[1].decode("utf-8")
                        for index in robot.arm_joint_ids]
+        closing_note = ""
+        if len(robot.gripper_joint_ids) >= 2:
+            tcp_pos, tcp_quat = env.p.getLinkState(robot.robot_uid, robot.tcp_link_id, physicsClientId=env.cid)[:2]
+            p0 = np.asarray(env.p.getLinkState(robot.robot_uid, robot.gripper_joint_ids[0], physicsClientId=env.cid)[0], dtype=float)
+            p1 = np.asarray(env.p.getLinkState(robot.robot_uid, robot.gripper_joint_ids[1], physicsClientId=env.cid)[0], dtype=float)
+            diff = p1 - p0
+            if float(np.linalg.norm(diff)) > 1e-6:
+                _, inv_quat = env.p.invertTransform(tcp_pos, tcp_quat)
+                local_vec = np.asarray(
+                    env.p.multiplyTransforms([0, 0, 0], inv_quat, diff.tolist(), [0, 0, 0, 1])[0], dtype=float
+                )
+                norm = float(np.linalg.norm(local_vec))
+                if norm > 1e-9:
+                    unit = local_vec / norm
+                    axis_name = ("local X", "local Y", "local Z")[int(np.argmax(np.abs(unit)))]
+                    closing_note = (
+                        f" Fingers close along {axis_name} (unit vector {[round(float(v), 3) for v in unit]} "
+                        "in control_pose local frame)."
+                    )
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                 joint_names=joint_names,
-                grasp_site_description="Native Panda TCP between the longer finger pads; binary opening, 0 closed and 1 open.")],
+                grasp_site_description=(
+                    "Native Panda TCP between the longer finger pads; binary opening, 0 closed and 1 open."
+                    f"{closing_note}"
+                ))],
             cameras=[CameraDescription(
                 name=name,
                 role="wrist" if name == "gripper" else "scene",

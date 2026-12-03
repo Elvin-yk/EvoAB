@@ -47,10 +47,19 @@ class LiberoAdapter:
         self.commands = {"arm": 1.0}
         self.steps, self.success, self.ended, self.closed = 0, False, False, False
         self.outcome = None
+        axis_name, axis_vec = self.binding.closing_axis_local()
+        axis_note = (
+            f" Fingers close along {axis_name} (unit vector {axis_vec} in control_pose local frame, max span ~0.08 m)."
+            if axis_name != "unknown"
+            else ""
+        )
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                                  joint_names=self.binding.joint_names,
-                                 grasp_site_description="Midpoint of the Panda finger pads; opening is normalized 0 closed, 1 open.")],
+                                 grasp_site_description=(
+                                     "Midpoint of the Panda finger pads; opening is normalized 0 closed, 1 open."
+                                     f"{axis_note} Check neighboring obstacle clearance for the outer hand housing in scene view when descending."
+                                 ))],
             cameras=[CameraDescription(
                 name=name,
                 role="wrist" if "eye_in_hand" in name else "scene",

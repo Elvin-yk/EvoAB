@@ -351,12 +351,12 @@ def _narrow_entry_tools(recipe: Recipe, compiled, chosen: set[str]) -> Recipe:
         kept = [name for name in available[capability.id] if name in chosen]
         if kept:
             capabilities.append(capability.model_copy(update={"tools": kept}))
-    jobs = [name for name in TOOL_GROUPS["@jobs"] if name in chosen] \
-        if recipe.execution.return_mode == "background" else None
+    jobs = [name for name in TOOL_GROUPS["@jobs"] if name in chosen] or None
     execution = recipe.execution
-    if execution.return_mode == "background" and not jobs:
+    if jobs:
+        execution = execution.model_copy(update={"return_mode": "background"})
+    elif execution.return_mode == "background":
         execution = execution.model_copy(update={"return_mode": "immediate"})
-        jobs = None
     needs_initial_obs = not bool(chosen & {"capture_scene", "view_env_state", "run_code"})
     role = entry.role.model_copy(update={
         "capabilities": capabilities,

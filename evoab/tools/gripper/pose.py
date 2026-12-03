@@ -69,16 +69,19 @@ def pose_waypoint(
 ) -> np.ndarray:
     """Bound site translation plus rotational displacement within a declared radius."""
     radius = scalar(rotation_radius_m, "rotation_radius_m", 0, math.inf)
-    angle_limit = max_rotation_rad
-    if radius > 1e-12:
-        angle_limit = min(angle_limit, 2 * math.asin(min(1.0, max_step_m / (4 * radius))))
-    next_quat = orientation_waypoint(current[3:], target_quat, angle_limit)
-    # Rotation uses at most half the displacement budget, leaving room for translation.
-    rotation_motion = 2 * radius * math.sin(quaternion_distance(next_quat, current[3:]) / 2)
-    translation_budget = max(0.0, max_step_m - rotation_motion)
     origin = np.asarray(current[:3], dtype=float)
     delta = np.asarray(target_xyz, dtype=float) - origin
-    fraction = min(1.0, translation_budget / max(float(np.linalg.norm(delta)), 1e-12))
+    trans_dist = float(np.linalg.norm(delta))
+    # Reserve at least half the displacement budget for translation when moving,
+    # while letting pure/near-in-place rotations use the full displacement budget.
+    rot_budget_m = max(max_step_m / 2.0, max_step_m - trans_dist)
+    angle_limit = max_rotation_rad
+    if radius > 1e-12:
+        angle_limit = min(angle_limit, 2 * math.asin(min(1.0, rot_budget_m / (2 * radius))))
+    next_quat = orientation_waypoint(current[3:], target_quat, angle_limit)
+    rotation_motion = 2 * radius * math.sin(quaternion_distance(next_quat, current[3:]) / 2)
+    translation_budget = max(0.0, max_step_m - rotation_motion)
+    fraction = min(1.0, translation_budget / max(trans_dist, 1e-12))
     next_xyz = origin + fraction * delta
     return np.concatenate((next_xyz, next_quat))
 

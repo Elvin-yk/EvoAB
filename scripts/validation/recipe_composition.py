@@ -1135,5 +1135,96 @@ class Experience(unittest.TestCase):
             self.assertEqual((root / "exp" / "skills" / "libero" / "learned.md").read_text(), "lesson\n")
 
 
+class HarnessEfficiencyTests(unittest.TestCase):
+    def test_default_agent_uses_immediate_return_mode(self):
+        from evoab.apps.workbench.launcher import tool_groups
+
+        method = get_method("agent").recipe
+        self.assertEqual(method.execution.return_mode, "immediate")
+        groups = tool_groups("libero", "agent")
+        self.assertNotIn("jobs", groups)
+
+    def test_motion_profiles_and_in_place_rotation_waypoint(self):
+        import math
+        import numpy as np
+        from evoab.tools.gripper.contracts import MOTION_PROFILES, MoveRequest
+        from evoab.tools.gripper.pose import pose_waypoint, quaternion_distance, rpy_to_quaternion
+
+        self.assertLessEqual(MOTION_PROFILES["approach"].position_tolerance_m, 0.01)
+        self.assertLessEqual(MOTION_PROFILES["precision"].position_tolerance_m, 0.005)
+        req = MoveRequest(targets=[{"arm": "arm", "pose": [0, 0, 1, 0, 0, 0]}], max_steps=48)
+        self.assertEqual(req.max_steps, 48)
+
+        # In-place 90 deg rotation uses full max_step_m budget (2x faster than half-budget cap).
+        q0 = rpy_to_quaternion([math.pi, 0.0, 0.0])
+        q1 = rpy_to_quaternion([math.pi, 0.0, math.pi / 2])
+        cur = np.concatenate(([0.0, 0.0, 1.0], q0))
+        wp = pose_waypoint(cur, [0.0, 0.0, 1.0], q1, max_step_m=0.04, rotation_radius_m=0.15)
+        rot_step = quaternion_distance(q0, wp[3:])
+        self.assertGreater(rot_step, 0.25)
+        self.assertLessEqual(2 * 0.15 * math.sin(rot_step / 2), 0.04 + 1e-9)
+
+        # Pure translation + rotation stays within total max_step_m displacement.
+        wp_both = pose_waypoint(cur, [0.2, 0.0, 1.0], q1, max_step_m=0.04, rotation_radius_m=0.15)
+        rot_both = 2 * 0.15 * math.sin(quaternion_distance(q0, wp_both[3:]) / 2)
+        trans_both = float(np.linalg.norm(wp_both[:3] - cur[:3]))
+        self.assertLessEqual(rot_both + trans_both, 0.04 + 1e-9)
+
+    def test_prune_stale_images_batches_and_preserves_text(self):
+        from evoab.agent.calls import prune_stale_images
+
+        def img_msg(tag: str) -> dict:
+            return {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"obs {tag}"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tag}"}},
+                ],
+            }
+
+        messages = [
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": [{"type": "text", "text": "pick pan"}, {"type": "image_url", "image_url": {"url": "data:0"}}]},
+            {"role": "assistant", "content": "ok"},
+            img_msg("1"),
+            img_msg("2"),
+            img_msg("3"),
+        ]
+        # 4 image messages == threshold: must NOT mutate yet (preserves KV prefix cache).
+        self.assertEqual(prune_stale_images(messages, keep_recent=2, prune_threshold=4), 0)
+
+        # 5th image message crosses threshold: prunes oldest 3 down to newest 2 while keeping len(messages) & text.
+        messages.append(img_msg("4"))
+        pruned = prune_stale_images(messages, keep_recent=2, prune_threshold=4)
+        self.assertEqual(pruned, 3)
+        self.assertEqual(len(messages), 7)
+        # Instruction text in message 1 preserved; image stripped.
+        self.assertTrue(any(p.get("text") == "pick pan" for p in messages[1]["content"]))
+        self.assertFalse(any(p.get("type") == "image_url" for p in messages[1]["content"]))
+        # Newest 2 image messages keep their images intact.
+        self.assertTrue(any(p.get("type") == "image_url" for p in messages[-2]["content"]))
+        self.assertTrue(any(p.get("type") == "image_url" for p in messages[-1]["content"]))
+
+    def test_libero_osc_closing_axis_local(self):
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+        from evoab.envs.libero.osc import LiberoOSC
+
+        osc = object.__new__(LiberoOSC)
+        rot = Rotation.from_euler("xyz", [np.pi, 0.0, 0.3])
+        # Pads separated along gripper's local X axis in world frame.
+        left_world = rot.apply(np.array([-0.04, 0.0, 0.0]))
+        right_world = rot.apply(np.array([0.04, 0.0, 0.0]))
+        osc.site = 0
+        osc.pads = [[0], [1]]
+        osc.data = SimpleNamespace(
+            geom_xpos=np.vstack([left_world, right_world]),
+            site_xmat=np.array([rot.as_matrix().ravel()]),
+        )
+        axis_name, vec = osc.closing_axis_local()
+        self.assertEqual(axis_name, "local X")
+        self.assertEqual(vec, [1.0, 0.0, 0.0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
