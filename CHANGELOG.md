@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Switch CodeRabbit to advisory-only pull request reviews (disabling automatic
+  approvals, failing commit status, and Triage auto-merge) and return `main`
+  merge control to repository maintainers while keeping the five package build
+  and installation CI checks required.
+
 - Unify all robot-agent paradigms (`tools`, `code`, `action`) under one
   everything-is-a-tool `agent` method (`evoab/methods/agent/method.yaml`),
   removing the separate `tools` / `code` / `action` methods, `Role.act`,

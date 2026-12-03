@@ -112,17 +112,8 @@ description (an After screenshot is sufficient for brand-new UI). Remove
 credentials, API keys, conversation content, and personal data from logs and
 screenshots before uploading.
 
-CodeRabbit reviews changes to `main` across all paths and change types.
-Resolve blocking findings and let it review the current commit. GitHub
-requires one approval, dismisses stale approvals on push, and enforces
-the CodeRabbit check, package build and four installation checks. For a PR
-that changes automatic approval settings, CodeRabbit uses the settings on
-the target branch to decide whether it can approve the change.
-
-Configure the hosted CodeRabbit Triage merge rule for EvoAB. Match open,
-reviewed pull requests. GitHub enforces the approving review on the current
-commit when the integration attempts the merge. Exclude
-the `do-not-merge` label, keep automatic repairs off, and use merge commits.
-When enabling the rule, use Review matches to select eligible existing PRs
-for processing as well as future matches. CodeRabbit's GitHub integration
-performs the merge under branch protection.
+CodeRabbit provides advisory automated reviews on pull requests to `main` for
+suggestions and reference only; it does not approve, block, or merge pull
+requests. GitHub enforces the package build and four installation checks,
+dismisses stale approvals on push, and restricts merging to repository
+maintainers. Apply the `do-not-merge` label when a pull request should be held.
