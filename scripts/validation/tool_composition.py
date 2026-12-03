@@ -29,8 +29,9 @@ from evoab.tools.toolkit import ToolOutput
 
 INTEGRATIONS = ("libero", "libero_pro", "calvin")
 HYBRID = ("calvin", "libero", "libero_pro")
-BASE_TOOLS = {"list_skills", "read_skill", "view_env_state", "capture_scene",
-              "locate", "move", "finish"}
+BASE_ROBOT_TOOLS = {"list_skills", "read_skill", "view_env_state", "capture_scene",
+                    "locate", "move", "move_chunk", "finish"}
+CODE_TOOLS = {"write_code", "run_code"}
 JOBS = set(TOOL_GROUPS["@jobs"])
 
 
@@ -77,7 +78,7 @@ class Resource:
 
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "recipes"
-PROFILE_METHODS = {"direct": "tools", "hybrid": str(EXAMPLES / "policy.yaml"), "clean": str(EXAMPLES / "clean.yaml")}
+PROFILE_METHODS = {"direct": "agent", "hybrid": str(EXAMPLES / "policy.yaml"), "clean": str(EXAMPLES / "clean.yaml")}
 OVERRIDES = {"tool_return_mode": "execution.return_mode", "observation_profile": "execution.observation_profile"}
 
 
@@ -206,14 +207,16 @@ class CompositionChecks(unittest.TestCase):
                         with self.subTest(integration=integration, profile=profile, mode=mode, command=command):
                             cfg = config(integration, profile, tool_return_mode=mode)
                             with assembled(cfg, self.directory, command=command) as (assembly, _, owned, actor):
-                                expected = BASE_TOOLS | ({"actor_act"} if profile == "hybrid" else set())
+                                expected = BASE_ROBOT_TOOLS | (
+                                    {"actor_act"} if profile == "hybrid" else CODE_TOOLS
+                                )
                                 expected |= JOBS if mode == "background" else set()
                                 self.assertEqual(surface(assembly), expected)
                                 self.assertEqual(actor.call_count, int(profile == "hybrid"))
                                 self.assertEqual(len(owned), 2 if profile == "hybrid" else 0)
                                 modules = assembly.integration_session.tool_providers
                                 self.assertEqual("hybrid" in {p.provider_id for p in modules}, profile == "hybrid")
-                                from evoab.agent.act.code.bridge import CodePolicyBridge
+                                from evoab.tools.code.bridge import CodePolicyBridge
                                 bridge = CodePolicyBridge(assembly.executor)
                                 self.assertEqual(bridge.get_tool_schemas(), assembly.executor.get_tool_schemas())
                                 bridge.close()
@@ -228,7 +231,8 @@ class CompositionChecks(unittest.TestCase):
 
     def test_method_validation(self):
         for integration in INTEGRATIONS:
-            self.assertEqual(config(integration).resolve().tool_modules, ("skills", "scene", "gripper", "episode"))
+            self.assertEqual(config(integration).resolve().tool_modules,
+                             ("skills", "scene", "gripper", "code", "episode"))
             with self.assertRaisesRegex(ValueError, "unknown method"):
                 config(integration, recipe="missing").resolve()
             if integration not in HYBRID:
@@ -289,11 +293,12 @@ class CompositionChecks(unittest.TestCase):
             config(overrides={"roles.main.capabilities": capabilities}).resolve()
 
     def test_recipe_narrows_visibility(self):
+        observation = patch("evoab.envs.prepared_episode.Episode.observation", return_value={})
         for mode, jobs in (("background", None), ("background", ["wait_for_tool"])):
             overrides = {"roles.main.capabilities": [{"id": "episode"}]}
             if jobs is not None:
                 overrides["roles.main.job_tools"] = jobs
-            with assembled(config(tool_return_mode=mode, overrides=overrides), self.directory) as (assembly, *_):
+            with observation, assembled(config(tool_return_mode=mode, overrides=overrides), self.directory) as (assembly, *_):
                 visible = {item["name"] for item in assembly.entry_executor.get_tool_schemas()}
                 self.assertEqual(visible - JOBS, {"finish"})
                 if jobs is not None:
@@ -452,28 +457,61 @@ class CompositionChecks(unittest.TestCase):
             admitted = getattr(admitted, "SUITE_BUDGETS", None) or admitted.SUITES
             self.assertEqual({s.name for s in load_integration(name).get_integration_spec().suites}, set(admitted))
 
-    def test_act_combinations(self):
-        """tools, code and action combine in one session: one chunk tool, both prompts, never partial chunks."""
-        chunk = "emit_eef_actions"
-        cases = {("tools",): (False, False, False), ("code",): (False, True, False),
-                 ("tools", "code"): (False, True, True), ("tools", "action"): (True, False, False),
-                 ("code", "action"): (True, True, False), ("tools", "code", "action"): (True, True, True)}
-        for act, (has_chunk, code_prompt, both) in cases.items():
-            with self.subTest(act=act), assembled(config(overrides={"roles.main.act": list(act)},
-                                                         tool_return_mode="immediate"), self.directory) as (assembly, *_):
-                self.assertEqual(chunk in surface(assembly), has_chunk)
-                self.assertTrue(BASE_TOOLS <= surface(assembly))
-                prompt = assembly.build_prompt("Fixture").flatten()
-                self.assertEqual("generated Robot API" in prompt, code_prompt)
-                self.assertEqual("You can act in both ways" in prompt, both)
-                self.assertEqual("ACTION CHUNKS" in prompt, has_chunk)
-                self.assertEqual("Use the structured tools" in prompt, "tools" in act or "code" not in act)
-                if has_chunk:
-                    rejected = assembly.executor.call(chunk, {"actions": [[0, 0, 0]] * 3, "note": "bad rows"}).output
-                    self.assertFalse(rejected.success)
-                    self.assertTrue(rejected.extra["no_execution"])
-        with self.assertRaisesRegex(ValueError, "require action in act"):
-            config(overrides={"roles.main.action": {"horizon": [1, 4]}}).resolve()
+    def test_unified_tool_modes_and_three_layer_prompt(self):
+        """Unified everything-is-a-tool session: direct move_chunk, continuous code, 3-layer prompt & startup order."""
+        # 1. Default unified agent exposes move, move_chunk, write_code, run_code, perception & finish.
+        # Startup order guarantees prompt_sections.json is assembled BEFORE initial_observation.json is captured.
+        with assembled(config(tool_return_mode="immediate"), self.directory) as (assembly, environment, *_):
+            sections_payload = json.loads((self.directory / "prompt_sections.json").read_text(encoding="utf-8"))
+            obs_payload = json.loads((self.directory / "initial_observation.json").read_text(encoding="utf-8"))
+            self.assertEqual([s["id"] for s in sections_payload["sections"][:3]], ["benchmark", "embodiment", "sensors"])
+            self.assertGreaterEqual(obs_payload["captured_at"], sections_payload["assembled_at"])
+
+            environment.info.environment.metadata["robot_prompt"] = "SHOULD_NOT_LEAK"
+            environment.info.environment.metadata["artifacts"] = {"sha256": "deadbeef"}
+            self.assertTrue({"move", "move_chunk", "write_code", "run_code", "capture_scene", "finish"} <= surface(assembly))
+            prompt = assembly.build_prompt("Pick up the red bowl")
+            self.assertEqual(prompt.user, "Pick up the red bowl")
+            flat = prompt.flatten()
+            for heading in ("## 1. Benchmark", "## 2. Embodiment", "## 3. Sensors"):
+                self.assertIn(heading, flat)
+            for forbidden in ("SHOULD_NOT_LEAK", "deadbeef", "actor_observation_state", "process_control", "storage_access"):
+                self.assertNotIn(forbidden, flat)
+            rejected = assembly.executor.call("move_chunk", {"actions": [[0, 0, 0]] * 3, "note": "bad rows"}).output
+            self.assertFalse(rejected.success)
+            self.assertTrue(rejected.extra["no_execution"])
+
+        # 2. Pure Direct Control recipe exposes only move_chunk and auto-requests Step 0 visual observation.
+        direct_dir = self.directory / "direct_run"
+        with patch("evoab.envs.prepared_episode.Episode.observation", return_value={}), \
+                assembled(config(recipe=str(EXAMPLES / "direct.yaml")), direct_dir) as (assembly, *_):
+            visible = {item["name"] for item in assembly.entry_executor.get_tool_schemas()}
+            self.assertEqual(visible, {"move_chunk"})
+            self.assertTrue(assembly.integration_session.args.initial_observation)
+            prompt = assembly.build_prompt("Open the drawer")
+            self.assertIn("move_chunk", prompt.flatten())
+            self.assertNotIn("write_code", prompt.flatten())
+            self.assertNotIn("locate", prompt.flatten())
+            self.assertIsNotNone(prompt.observation_text)
+
+        # 3. Pure Continuous Code recipe exposes write_code + run_code (+ finish), while robot bridge still works.
+        code_dir = self.directory / "code_run"
+        with assembled(config(recipe=str(EXAMPLES / "code.yaml")), code_dir) as (assembly, *_):
+            visible = {item["name"] for item in assembly.entry_executor.get_tool_schemas()}
+            self.assertEqual(visible, {"write_code", "run_code", "finish"})
+            prompt = assembly.build_prompt("Write a helper")
+            self.assertIn("write_code", prompt.flatten())
+            self.assertIn("run_code", prompt.flatten())
+            # Code worker can still call underlying robot tools through the private bridge.
+            written = assembly.entry_executor.call("write_code", {
+                "path": "main.py",
+                "mode": "write",
+                "code": "res = robot.tools.move(steps=1)\nprint('MOVED', res.call_ok)\n",
+            }).output
+            self.assertTrue(written.success, written.error)
+            ran = assembly.entry_executor.call("run_code", {"path": "main.py"}).output
+            self.assertTrue(ran.success, ran.error or ran.extra)
+            self.assertIn("MOVED True", ran.extra.get("stdout", ""))
 
     def test_clean_method_is_the_compact_three_tool_contract(self):
         observation = patch("evoab.envs.prepared_episode.Episode.observation", return_value={})
@@ -483,7 +521,7 @@ class CompositionChecks(unittest.TestCase):
                 assembled(config(profile="clean"), self.directory, calibrated=False) as (assembly, *_):
             self.assertEqual(surface(assembly), {"move", "capture_scene", "finish"})
             prompt = assembly.build_prompt("Fixture").flatten()
-            self.assertIn("Clean result format", prompt)
+            self.assertIn("## 1. Benchmark", prompt)
             self.assertTrue((self.directory / "initial_observation.json").is_file())
 
 

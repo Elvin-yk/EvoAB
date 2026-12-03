@@ -1,4 +1,5 @@
-"""Adapt the existing executor to blocking program calls without owning it."""
+"""Adapt the session executor to blocking code-tool calls without owning it."""
+
 from __future__ import annotations
 
 from threading import Event, Lock
@@ -9,7 +10,7 @@ from evoab.tools.client import ToolClient
 
 
 class CodePolicyBridge(ToolExecutor):
-    """Serialize program calls and retain only an executed finish receipt."""
+    """Serialize program calls against the underlying robot tools."""
 
     def __init__(self, executor: ToolExecutor, *, event_bus=None):
         self._executor = executor
@@ -22,13 +23,16 @@ class CodePolicyBridge(ToolExecutor):
     def start(self) -> str:
         return self._server.start()
 
+    def set_event_bus(self, event_bus) -> None:
+        self._server._event_bus = event_bus
+
     def revoke(self) -> None:
         # Never wait behind a physical action to revoke subsequent admissions.
         self._closed.set()
 
     def _require_active(self) -> None:
         if self._closed.is_set():
-            raise RuntimeError("Code-as-policy session no longer accepts calls")
+            raise RuntimeError("Code execution session no longer accepts calls")
 
     def get_tool_schemas(self):
         return self._executor.get_tool_schemas()
@@ -57,4 +61,3 @@ class CodePolicyBridge(ToolExecutor):
     def close(self) -> None:
         self.revoke()
         self._server.stop()
-        # Session owns executor draining and environment interruption/cleanup.

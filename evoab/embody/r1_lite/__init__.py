@@ -8,16 +8,19 @@ BACKENDS = (MUJOCO, HARDWARE)
 
 
 def get_integration_spec():
-    from evoab.agent.context.prompt import environment_for_model, get_prompt_builder, register_prompt_builder
+    from evoab.agent.context.prompt import Prompt, register_prompt_builder
     from evoab.envs.gripper import DIRECT_IK_TOOL_MODULES, build_gripper_spec, validate_gripper_cli
     from evoab.envs.prepared_episode import PreparedEpisodeSession
 
     @register_prompt_builder(HARDWARE.integration)
     def prompt(context):
-        result = get_prompt_builder("*")(context)
-        if context.episode is not None:
-            result = result.append(system=environment_for_model(context.episode.description.environment))
-        return result
+        return Prompt(
+            user=context.task or (context.episode.instruction if context.episode else ""),
+            system=(
+                f"You control the `{HARDWARE.integration}` physical robot through the declared tools. "
+                "Follow safety bounds, verify effects from live observations, and never replay uncertain motion."
+            ),
+        )
 
     def validate(args):
         validate_gripper_cli(args)

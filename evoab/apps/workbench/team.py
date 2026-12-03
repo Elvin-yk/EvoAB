@@ -21,9 +21,12 @@ class AgentCard(BaseModel):
 
 
 def team_catalog(integration: str) -> dict[str, list[str]]:
+    from evoab.tools.code.provider import NAMES as CODE_NAMES
+
     spec = load_integration(integration).get_integration_spec()
     groups = {module.name: [name for name in module.tools if name != "write_skill"]
               for module in spec.tool_modules if module.tools and module.name != "hybrid"}
+    groups["code"] = list(CODE_NAMES)
     groups["jobs"] = list(TOOL_GROUPS["@jobs"])
     return groups
 

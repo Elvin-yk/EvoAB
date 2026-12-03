@@ -49,16 +49,6 @@ class LLMCallScope:
 
 _LLM_CALL_SCOPE: ContextVar[LLMCallScope | None] = ContextVar("evoab_llm_call_scope", default=None)
 logger = logging.getLogger(__name__)
-_DIRECT_ATTEMPT: ContextVar[tuple[int, int] | None] = ContextVar("evoab_direct_attempt", default=None)
-
-
-@contextmanager
-def direct_attempt(inference: int, attempt: int):
-    token = _DIRECT_ATTEMPT.set((inference, attempt))
-    try:
-        yield
-    finally:
-        _DIRECT_ATTEMPT.reset(token)
 
 
 def empty_usage() -> dict[str, int]:
@@ -360,8 +350,6 @@ def record_run_llm_call(call: Any, *, preset: str | None = None) -> dict[str, An
             row["accounting_complete"] = False
         if receipt:
             row["attempt_id"] = receipt
-        if attempt := _DIRECT_ATTEMPT.get():
-            row["inference"], row["attempt"] = attempt
         flush_run_calls(scope.run_dir, row)
         return row
     except OSError:
@@ -627,7 +615,7 @@ def collect_run_timing(
     tool_intervals: list[tuple[float, float]] = []
     queue_wait_s = 0.0
 
-    # Include non-executor harness tools (e.g. run_program in code channel) from rounds.jsonl.
+    # Include non-executor harness tools (e.g. write_code/run_code) from rounds.jsonl.
     round_paths = [run_dir / "agent" / "rounds.jsonl"]
     roles_dir = run_dir / "roles"
     if roles_dir.is_dir():
@@ -686,16 +674,6 @@ def collect_run_timing(
         add_tool_timing(tools_by_name, name, 1, duration, q_wait)
         if duration and not name.startswith("delegate_"):
             tool_intervals.append((s_at, f_at))
-
-    direct_paths = [run_dir / "direct" / "calls.jsonl"]
-    if roles_dir.is_dir():
-        direct_paths.extend(sorted(roles_dir.glob("*/direct/calls.jsonl")))
-    for path in direct_paths:
-        for row in _read_jsonl(path):
-            begin = _first_float(row.get("execution_started_at"))
-            end = _first_float(row.get("execution_finished_at"))
-            if begin is not None and end is not None and end > begin:
-                tool_intervals.append((begin, end))
 
     tools_s = interval_duration(tool_intervals) + unanchored_tool_s
 

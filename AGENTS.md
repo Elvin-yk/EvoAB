@@ -24,9 +24,9 @@ families are examples of this architecture, not a closed list of allowed tools.
 | Layer | Responsibility |
 |---|---|
 | `cli.py`, `config.py`, `session.py` | Resolve configuration and assemble/own the run lifecycle |
-| `recipe/`, `methods/` | Recipes (roles, `act`, capabilities, loops), their compilation, the method library (tools, code, action) and graphs |
-| `agent/` | The built-in agent: `loop.py` runs the model over a role's calls; `act/` the three ways of acting (`code/`: run_program and bridge, `action/`: chunk representations, the action tool and the stateless loop); `context/` prompts; `models/` presets; `memory/` experience; `team/` roles and delegation |
-| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements |
+| `recipe/`, `methods/` | Recipes (roles, capabilities, loops), their compilation, the unified built-in method (`agent`) and graphs |
+| `agent/` | The built-in agent: `loop.py` runs the model over a role's tools; `context/` three-layer static prompt assembly; `models/` presets; `memory/` experience; `team/` roles and delegation |
+| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements (`gripper/` including `move` & `move_chunk`, `code/` continuous `write_code` & persistent `run_code`, `scene/`, `skills/`, `episode/`, `hybrid/`, `@tool`) |
 | `runtime/` | Schedule tool work, enforce resource exclusion and manage background jobs |
 | `envs/` | Adapt native environments (one package per benchmark) and compose tool families; `protocol/` the environment service contract and client, `observation/` observation collection, `docker/` container setup and start |
 | `servers/` | User-run actor, perception and session verification services, including their contracts, clients and hosts |
@@ -34,10 +34,10 @@ families are examples of this architecture, not a closed list of allowed tools.
 | `apps/` | Console, Studio, replay and workbench commands: present state and route user intent through session interfaces |
 | `resources/` | Package robot-facing prompts and runtime skills |
 
-- To add or reproduce a method, write a recipe over the three ways of acting and
-  the capabilities; follow [the add-method skill](docs/agent_skills/add-evoab-method/SKILL.md).
-  `evoab/methods/` holds only `tools`, `code` and `action`. Never branch on a
-  method id in code; extend recipe contracts instead.
+- To add or reproduce a method, write a recipe selecting the required
+  capabilities and tools; follow [the add-method skill](docs/agent_skills/add-evoab-method/SKILL.md).
+  `evoab/methods/` holds only the unified built-in `agent` method. Never branch
+  on a method id in code; extend recipe contracts and tool modules instead.
 - To change robot behavior, modify or add tools in an existing tool set, or
   create `tools/<family>/` for a new tool set. Keep reusable behavior there even
   when the first user is one environment. Avoid concrete integration imports;
@@ -89,7 +89,7 @@ families are examples of this architecture, not a closed list of allowed tools.
 ## Code Review Rules
 
 Flag integration-local model tools, generic `execute_tool(name, args)` service
-routes, a fourth way of acting, tool-family imports of native integrations, duplicated episode state,
+routes, separate non-tool acting loops, tool-family imports of native integrations, duplicated episode state,
 unsupported capabilities advertised to the planner, agent-specific decisions in
 generic scheduling, and robot control implemented in UI/telemetry. Review changes
 to shared contracts for affected callers and migration, not for conformity to

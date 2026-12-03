@@ -193,7 +193,7 @@ def public_config(args) -> dict:
     from urllib.parse import urlsplit, urlunsplit
 
     # Compiled objects are summarized; the full recipe is saved as recipe.json in the run directory.
-    hidden = {"print_config", "validate_config", "recipe", "compiled_recipe", "selected_modules", "direct_config"}
+    hidden = {"print_config", "validate_config", "recipe", "compiled_recipe", "selected_modules"}
     result = {
         k: str(v) if isinstance(v, Path) else v
         for k, v in vars(args).items()
@@ -202,9 +202,6 @@ def public_config(args) -> dict:
     if getattr(args, "recipe_id", None):
         result["recipe"] = args.recipe_id
         result["roles"] = sorted(args.compiled_recipe.roles)
-    if getattr(args, "direct_config", None) is not None:
-        from dataclasses import asdict
-        result["direct_config"] = asdict(args.direct_config)
     for name in ("tool_modules", "selected_tools", "delegates"):
         if name in result:
             result[name] = list(result[name])

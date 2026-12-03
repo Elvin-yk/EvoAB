@@ -1,4 +1,4 @@
-"""CPU checks for recipes: validation, multi-role delegation, joint control, experience and graphs.
+"""CPU checks for recipes: validation, multi-role delegation, move_chunk, continuous code, experience and graphs.
 
 Run from a checkout with PYTHONPATH=. python scripts/validation/recipe_composition.py.
 No robot, model or perception services are started; environments and models are fixtures.
@@ -35,12 +35,19 @@ def recipe(**roles) -> dict:
 def delegation_recipe() -> Recipe:
     data = recipe(
         planner={
-            "act": ["tools"],
-            "capabilities": ["skills", {"id": "scene", "tools": ["view_env_state", "capture_scene"]}, "episode",
-                             {"id": "delegate", "options": {"roles": ["controller"]}}],
+            "capabilities": [
+                "skills",
+                {"id": "scene", "tools": ["view_env_state", "capture_scene"]},
+                "episode",
+                {"id": "delegate", "options": {"roles": ["controller"]}},
+            ],
             "prompt": {"append": "Split the task into sub-goals and hand them to the controller."},
         },
-        controller={"act": ["action"], "action": {"max_calls": 6}},
+        controller={
+            "capabilities": [{"id": "gripper", "tools": ["move_chunk"]}],
+            "initial_observation": True,
+            "max_turns": 6,
+        },
     )
     data["execution"] = {"return_mode": "immediate"}
     return Recipe.model_validate(data)
@@ -51,51 +58,50 @@ class RecipeValidation(unittest.TestCase):
         cases = {
             "not reachable": recipe(main={"capabilities": ["scene"]}, spare={}),
             "unknown role": recipe(main={"capabilities": [{"id": "delegate", "options": {"roles": ["ghost"]}}]}),
-            "back to the loop entry": recipe(main={"capabilities": [{"id": "delegate", "options": {"roles": ["sub"]}}]},
-                                             sub={"capabilities": [{"id": "delegate", "options": {"roles": ["main"]}}]}),
-            "only through action has no tools": recipe(main={"act": ["action"], "capabilities": ["scene"]}),
-            "require action in act": recipe(main={"action": {}}),
+            "back to the loop entry": recipe(
+                main={"capabilities": [{"id": "delegate", "options": {"roles": ["sub"]}}]},
+                sub={"capabilities": [{"id": "delegate", "options": {"roles": ["main"]}}]},
+            ),
             "at most once": recipe(main={"capabilities": ["scene", "scene"]}),
         }
         for message, data in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 Recipe.model_validate(data)
-        data = recipe(main={"act": ["tools"], "capabilities": ["scene"]})
+        data = recipe(main={"capabilities": ["scene"]})
         data["loop"]["episodes"] = {"carry": ["programs"]}
-        with self.assertRaisesRegex(ValueError, "code in the entry role"):
+        with self.assertRaisesRegex(ValueError, "entry role's code capability"):
             Recipe.model_validate(data)
         data["loop"]["episodes"] = {"carry": ["skills"]}
         with self.assertRaisesRegex(ValueError, "write: true"):
             Recipe.model_validate(data)
 
     def test_overrides_by_path(self):
-        method = get_method("action").recipe
-        changed = with_overrides(method, {"roles.main.action.horizon": "[2, 9]",
-                                          "roles.main.action.representation": "joint_abs",
-                                          "roles.main.action.history": [5, 2]})
-        self.assertEqual(changed.entry.action.horizon, (2, 9))
-        self.assertEqual(changed.entry.action.representation, "joint_abs")
-        self.assertEqual(changed.entry.action.history, (5, 2))
+        method = get_method("agent").recipe
+        changed = with_overrides(method, {
+            "roles.main.capabilities.gripper.options.chunk_horizon": "[2, 9]",
+            "roles.main.capabilities.gripper.options.chunk_representation": "joint_abs",
+            "roles.main.capabilities.gripper.tools": ["move_chunk"],
+        })
+        gripper = changed.entry.capability("gripper")
+        self.assertEqual(gripper.tools, ["move_chunk"])
+        self.assertEqual(gripper.options["chunk_horizon"], [2, 9])
+        self.assertEqual(gripper.options["chunk_representation"], "joint_abs")
         with self.assertRaisesRegex(ValueError, "Extra inputs"):
-            with_overrides(method, {"horizon": "[2, 9]"})  # short parameter names no longer exist
-        with self.assertRaisesRegex(ValueError, "horizon"):
-            with_overrides(method, {"roles.main.action.horizon": "[9, 2]"})
-        tools = get_method("tools").recipe
-        narrowed = with_overrides(tools, {"roles.main.capabilities.gripper.tools": ["move"]})
-        self.assertEqual(narrowed.entry.capability("gripper").tools, ["move"])
+            with_overrides(method, {"horizon": "[2, 9]"})
+        with self.assertRaisesRegex(ValueError, "Extra inputs"):
+            with_overrides(method, {"roles.main.act": ["tools"]})
 
     def test_every_method_runs_on_the_built_in_agent(self):
-        from types import SimpleNamespace
         from evoab.recipe.compiler import apply_to_args
         spec = load_integration("calvin").get_integration_spec()
-        recipes = [get_method(method).recipe for method in ("tools", "code", "action")]
+        recipes = [get_method("agent").recipe]
         recipes += [read_recipe_file(path) for path in sorted(EXAMPLES.glob("*.yaml"))]
         for item in recipes:
             args = SimpleNamespace(model="preset")
             apply_to_args(args, compile_recipe(item, spec))
             self.assertEqual(args.agent_backend, "native", item.id)
         with self.assertRaisesRegex(ValueError, "Extra inputs"):
-            with_overrides(get_method("tools").recipe, {"roles.main.brain.agent": "codex"})
+            with_overrides(get_method("agent").recipe, {"roles.main.brain.agent": "codex"})
 
     def test_agent_settings_live_in_the_recipe(self):
         from evoab.recipe.compiler import check_inputs
@@ -111,7 +117,6 @@ class RecipeValidation(unittest.TestCase):
         self.assertEqual(SessionConfig(**base, recipe_overrides=segmented,
                                        sam3_url="http://127.0.0.1:18762").resolve().sam3_url,
                          "http://127.0.0.1:18762")
-        # Without segmentation the SAM3 address is ignored: the recipe, not the command line, decides.
         self.assertIsNone(SessionConfig(**base, sam3_url="http://127.0.0.1:18762").resolve().sam3_url)
         policy = SessionConfig(benchmark="calvin", env_url=base["env_url"], recipe=str(EXAMPLES / "policy.yaml"),
                                action_model_url="http://127.0.0.1:18761",
@@ -122,56 +127,143 @@ class RecipeValidation(unittest.TestCase):
         def described(depth):
             camera = SimpleNamespace(has_depth=depth)
             return SimpleNamespace(environment=SimpleNamespace(cameras=[camera]))
-        inputs = get_method("tools").recipe.inputs
-        check_inputs(inputs, described(True))  # None keeps whatever the environment provides
+        inputs = get_method("agent").recipe.inputs
+        check_inputs(inputs, described(True))
         check_inputs(inputs.model_copy(update={"depth": False}), described(False))
         with self.assertRaisesRegex(ValueError, "provides depth"):
             check_inputs(inputs.model_copy(update={"depth": False}), described(True))
 
     def test_studio_tool_picker_writes_the_recipe(self):
         from evoab.apps.workbench.launcher import LaunchRequest, resolve_run_recipe
-        request = LaunchRequest("libero", "", "m", "medium", method="tools",
-                                visible_tools=["move", "capture_scene", "finish", "wait_for_tool"])
-        role = resolve_run_recipe(request, {"id": "tools"}).entry
-        self.assertEqual({item.id: item.tools for item in role.capabilities},
-                         {"scene": ["capture_scene"], "gripper": ["move"], "episode": ["finish"]})
-        self.assertEqual(role.job_tools, ["wait_for_tool"])
 
-    def test_run_program_tool(self):
-        from evoab.agent.act.code.runner import ProgramTools
+        # Narrowed tool subset with job tool keeps background return mode.
+        request = LaunchRequest("libero", "", "t", "preset", method="agent",
+                                visible_tools=["move", "capture_scene", "finish", "wait_for_tool"])
+        resolved = resolve_run_recipe(request, {"id": "agent"})
+        self.assertEqual({item.id: item.tools for item in resolved.entry.capabilities},
+                         {"scene": ["capture_scene"], "gripper": ["move"], "episode": ["finish"]})
+        self.assertEqual(resolved.entry.job_tools, ["wait_for_tool"])
+        self.assertEqual(resolved.execution.return_mode, "background")
+        self.assertFalse(resolved.entry.initial_observation)
+
+        # Turning off all tools except move_chunk yields Direct Control automatically:
+        # return_mode becomes immediate and initial_observation becomes True.
+        direct_req = LaunchRequest("libero", "", "t", "preset", method="agent",
+                                   visible_tools=["move_chunk"])
+        direct = resolve_run_recipe(direct_req, {"id": "agent"})
+        self.assertEqual({item.id: item.tools for item in direct.entry.capabilities},
+                         {"gripper": ["move_chunk"]})
+        self.assertEqual(direct.execution.return_mode, "immediate")
+        self.assertTrue(direct.entry.initial_observation)
+
+        # Continuous code selection keeps write_code + run_code + finish without forcing initial_observation.
+        code_req = LaunchRequest("libero", "", "t", "preset", method="agent",
+                                 visible_tools=["write_code", "run_code", "finish"])
+        code_rec = resolve_run_recipe(code_req, {"id": "agent"})
+        self.assertEqual({item.id: item.tools for item in code_rec.entry.capabilities},
+                         {"code": ["write_code", "run_code"], "episode": ["finish"]})
+        self.assertEqual(code_rec.execution.return_mode, "immediate")
+        self.assertFalse(code_rec.entry.initial_observation)
+
+    def test_continuous_write_code_and_persistent_run_code(self):
         from evoab.runtime.serial import SerialToolExecutor
+        from evoab.tools.code import CodeTools
         from evoab.tools.toolkit import Toolkit
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            images = root / "images"
-            images.mkdir()
-            tools = ProgramTools(SerialToolExecutor(Toolkit()), cwd=root, env={"MARK": "ok"}, image_dir=images)
-            self.assertIn("run_program", [spec["name"] for spec in tools.get_tool_schemas()])
-            code = ("import os, pathlib\n"
-                    "pathlib.Path(os.environ['IMG']).write_bytes(b'\\x89PNG')\nprint(os.environ['MARK'])")
-            tools._env["IMG"] = str(images / "view.png")
-            output = tools.call("run_program", {"code": code}).output
-            self.assertTrue(output.success, output.extra)
-            self.assertEqual(output.extra["stdout"].strip(), "ok")
-            self.assertEqual([image.name for image in output.images], ["view.png"])
-            failed = tools.call("run_program", {"code": "raise SystemExit(3)"}).output
-            self.assertFalse(failed.success)
-            self.assertEqual(failed.extra["exit_code"], 3)
-            self.assertTrue((root / "program_002.py").is_file())
+            workspace = root / "scratch"
+            images = root / "images" / "code"
+            provider = CodeTools(workspace, images, extra_env={"MARK": "ok"})
+            provider.bind_executor(SerialToolExecutor(Toolkit()))
+            try:
+                toolkit = Toolkit()
+                toolkit.register_tools(provider.get_tools())
+                executor = SerialToolExecutor(toolkit)
+                self.assertEqual({s["name"] for s in executor.get_tool_schemas()}, {"write_code", "run_code"})
+
+                # 1. Write initial helper module to main.py
+                w1 = executor.call("write_code", {
+                    "path": "main.py",
+                    "mode": "write",
+                    "code": "COUNTER = 10\ndef bump(delta=1):\n    global COUNTER\n    COUNTER += delta\n    return COUNTER\n",
+                }).output
+                self.assertTrue(w1.success, w1.error)
+                self.assertEqual(w1.extra["path"], "main.py")
+
+                # 2. Invalid syntax edit is rejected and previous main.py is untouched.
+                bad = executor.call("write_code", {
+                    "path": "main.py",
+                    "mode": "append",
+                    "code": "def broken(:\n",
+                }).output
+                self.assertFalse(bad.success)
+                self.assertIn("syntax error", bad.error.lower())
+                self.assertNotIn("broken", (workspace / "main.py").read_text(encoding="utf-8"))
+
+                # 3. Append & surgical edit evolve the same file continuously, archiving snapshots in .history/.
+                w2 = executor.call("write_code", {
+                    "path": "main.py",
+                    "mode": "append",
+                    "code": "def report():\n    print('COUNT', bump(5))\n",
+                }).output
+                self.assertTrue(w2.success, w2.error)
+                w3 = executor.call("write_code", {
+                    "path": "main.py",
+                    "mode": "edit",
+                    "old_text": "bump(5)",
+                    "new_text": "bump(7)",
+                }).output
+                self.assertTrue(w3.success, w3.error)
+                self.assertEqual(sorted(p.name for p in (workspace / ".history").glob("main.v*.py")),
+                                 ["main.v001.py", "main.v002.py", "main.v003.py"])
+
+                # 4. Run main.py + entry='report' and verify state persists across run_code calls!
+                r1 = executor.call("run_code", {"path": "main.py", "entry": "report"}).output
+                self.assertTrue(r1.success, r1.error or r1.extra)
+                self.assertIn("COUNT 17", r1.extra["stdout"])
+
+                # Second call reuses the live persistent namespace (COUNTER is still 17, bump is still defined).
+                r2 = executor.call("run_code", {
+                    "code": (
+                        "import os, pathlib\n"
+                        "val = bump(3)\n"
+                        "pathlib.Path(os.environ['EVOAB_CODE_IMAGES'], 'view.png').write_bytes(b'\\x89PNG')\n"
+                        "print('PERSISTED', val, os.environ['MARK'])\n"
+                    ),
+                }).output
+                self.assertTrue(r2.success, r2.error or r2.extra)
+                self.assertIn("PERSISTED 20 ok", r2.extra["stdout"])
+                self.assertEqual([img.name for img in r2.images], ["view.png"])
+
+                # 5. reset=True clears in-memory namespace while keeping scratch/main.py on disk.
+                r3 = executor.call("run_code", {
+                    "reset": True,
+                    "code": "print('HAS_COUNTER', 'COUNTER' in globals())\n",
+                }).output
+                self.assertTrue(r3.success, r3.error or r3.extra)
+                self.assertIn("HAS_COUNTER False", r3.extra["stdout"])
+                self.assertTrue((workspace / "main.py").is_file())
+
+                # 6. Runtime exception reports traceback cleanly without crashing the persistent worker.
+                failed = executor.call("run_code", {"code": "raise ValueError('boom')"}).output
+                self.assertFalse(failed.success)
+                self.assertIn("boom", failed.error or failed.extra.get("traceback", ""))
+            finally:
+                provider.close()
 
     def test_method_library(self):
         ids = {method.id for method in list_methods()}
-        self.assertEqual({"tools", "code", "action"}, ids)
-        self.assertNotIn("planner_direct", ids)
+        self.assertEqual({"agent"}, ids)
         for method in list_methods():
             self.assertTrue(method.card.startswith("# "), method.id)
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "tools"
+            root = Path(directory) / "agent"
             root.mkdir()
             (root / "method.yaml").write_text(
-                "id: tools\nlabel: Replaced\nroles: {main: {capabilities: [scene]}}\n")
+                "id: agent\nlabel: Replaced\nroles: {main: {capabilities: [scene]}}\n")
             with patch.dict(os.environ, {"EVOAB_METHODS_DIR": directory}):
-                method = get_method("tools")
+                method = get_method("agent")
                 self.assertEqual((method.recipe.label, method.source), ("Replaced", "user"))
             (root / "method.yaml").write_text("id: other\nlabel: X\nroles: {main: {}}\n")
             with patch.dict(os.environ, {"EVOAB_METHODS_DIR": directory}), \
@@ -180,30 +272,30 @@ class RecipeValidation(unittest.TestCase):
 
     def test_review_regressions(self):
         spec = load_integration("calvin").get_integration_spec()
-        serial = with_overrides(delegation_recipe(),
-                                {"execution.resource_scheduling": "global-serial"})
-        compile_recipe(serial, spec)  # an action delegate steps the environment itself
         data = delegation_recipe().model_dump(mode="json")
-        data["roles"]["controller"] = {"act": ["tools"], "capabilities": ["scene"]}
         data["execution"]["resource_scheduling"] = "global-serial"
         with self.assertRaisesRegex(ValueError, "global-serial"):
             compile_recipe(Recipe.model_validate(data), spec)
         with tempfile.TemporaryDirectory() as directory:
-            Path(directory, "tools").mkdir()
+            Path(directory, "agent").mkdir()
             cwd = os.getcwd()
             os.chdir(directory)
             try:
-                self.assertEqual(get_method("tools").source, "builtin")
+                self.assertEqual(get_method("agent").source, "builtin")
             finally:
                 os.chdir(cwd)
-        text = with_overrides(get_method("action").recipe, {"roles.main.action.custom_prompt": '"Red" cup first'})
-        self.assertEqual(text.entry.action.custom_prompt, '"Red" cup first')
+        # Disabling all tools except move_chunk via --set keeps valid gripper chunk options.
+        direct = with_overrides(get_method("agent").recipe, {
+            "roles.main.capabilities": [{"id": "gripper", "tools": ["move_chunk"],
+                                         "options": {"chunk_representation": "delta_eef", "chunk_horizon": [4, 8]}}],
+        })
+        compile_recipe(direct, spec)
 
     def test_graph(self):
         graph = recipe_graph(delegation_recipe())
         kinds = {(edge["from"], edge["to"], edge["kind"]) for edge in graph["edges"]}
         self.assertIn(("planner:channel", "role:controller", "delegates"), kinds)
-        self.assertIn(("controller:channel", "body", "action chunks"), kinds)
+        self.assertIn(("controller:cap:gripper", "body", "operates"), kinds)
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "trajectory.jsonl").write_text("\n".join(json.dumps(item) for item in (
                 {"type": "ToolExecution", "phase": "started", "tool_name": "capture_scene"},
@@ -229,11 +321,10 @@ class MultiRoleAssembly(unittest.TestCase):
             path.write_text(delegation_recipe().model_dump_json())
             cfg = config(recipe=str(path))
             with assembled(cfg, self.directory) as (assembly, *_):
-                self.assertEqual(surface(assembly) & {"move", "grasp"}, set())
                 visible = {spec["name"] for spec in assembly.entry_executor.get_tool_schemas()}
                 self.assertEqual(visible, {"list_skills", "read_skill", "view_env_state", "capture_scene",
                                            "finish", "delegate_controller"})
-                self.assertEqual(assembly.role_tools["controller"], frozenset())
+                self.assertEqual(assembly.role_tools["controller"], frozenset({"move_chunk"}))
                 # Unbound dispatch reports instead of raising.
                 result = assembly.entry_executor.call("delegate_controller", {"instruction": "reach"})
                 self.assertFalse(result.output.success)
@@ -243,7 +334,7 @@ class MultiRoleAssembly(unittest.TestCase):
                 self.assertTrue(result.output.success)
                 self.assertEqual(result.output.extra["report"]["steps"], 3)
                 self.assertEqual(calls, [("controller", "reach the cup")])
-                denied = assembly.entry_executor.call("move", {})
+                denied = assembly.entry_executor.call("move_chunk", {})
                 self.assertFalse(denied.output.success)
                 prompt = assembly.build_prompt("Stack the cups").flatten()
                 self.assertIn("Split the task into sub-goals", prompt)
@@ -254,7 +345,7 @@ class MultiRoleAssembly(unittest.TestCase):
     def test_sub_role_prompt_is_separate(self):
         data = delegation_recipe().model_dump(mode="json")
         data["roles"]["helper"] = {"description": "Moves only.",
-                                   "act": ["tools"], "capabilities": [{"id": "gripper", "tools": ["move"]}]}
+                                   "capabilities": [{"id": "gripper", "tools": ["move"]}]}
         data["roles"]["planner"]["capabilities"][-1]["options"]["roles"].append("helper")
         path = self.directory.parent / "custom.yaml"
         path.write_text(json.dumps(data))
@@ -271,46 +362,41 @@ class MultiRoleAssembly(unittest.TestCase):
                 effective = (self.directory / "effective_prompt.md").read_text()
                 self.assertNotIn("Move up", effective)
 
-
     def test_session_runs_delegated_roles(self):
         from evoab.agent.contracts import AgentResult
         from evoab.session import Session
-        seen = {}
+        seen = []
 
         def run(agent, *, prompt, task, toolkit, executor, **kwargs):
-            seen["tools"] = sorted(spec["name"] for spec in executor.get_tool_schemas())
-            seen["prompt"] = prompt.flatten()
-            return AgentResult(success=True, message="helped")
+            seen.append((sorted(spec["name"] for spec in executor.get_tool_schemas()), prompt.flatten(),
+                         Path(kwargs["session_dir"]).name, agent.preset))
+            return AgentResult(success=True, message="helped", steps_used=4, turns_used=2)
 
         data = delegation_recipe().model_dump(mode="json")
-        data["roles"]["helper"] = {"act": ["tools"],
-                                   "capabilities": [{"id": "gripper", "tools": ["move"]}]}
+        data["roles"]["helper"] = {"capabilities": [{"id": "gripper", "tools": ["move"]}]}
         data["roles"]["planner"]["capabilities"][-1]["options"]["roles"].append("helper")
         path = self.directory.parent / "fixture.yaml"
         path.write_text(json.dumps(data))
         from unittest import mock
         from evoab.agent.loop import NativeAgent
 
-        def run_direct(agent, *, episode, integration, instruction, session_dir):
-            seen["direct"] = (instruction, agent.direct_config.max_calls, Path(session_dir).name, agent.preset)
-            return AgentResult(success=True, message="chunks executed", steps_used=4, turns_used=2)
-
         with assembled(config(recipe=str(path)), self.directory) as (assembly, *_), \
-                mock.patch.object(NativeAgent, "run_direct", run_direct), mock.patch.object(NativeAgent, "run", run), \
+                mock.patch.object(NativeAgent, "run", run), \
                 mock.patch.object(NativeAgent, "validate_config", classmethod(lambda cls, args, explicit: None)):
             args = assembly.integration_session.args
             args.agent_backend, args.model = "native", "preset-a"
             session = Session._from_resolved(args)
             session._assembly = assembly
             report = session._run_role("controller", "reach the cup")
-            # The action role runs on the direct runner with the run's model preset.
-            self.assertEqual(seen["direct"], ("reach the cup", 6, "001_controller", "preset-a"))
+            self.assertEqual(seen[0][0], ["move_chunk"])
+            self.assertIn("reach the cup", seen[0][1])
+            self.assertEqual((seen[0][2], seen[0][3]), ("001_controller", "preset-a"))
             self.assertTrue(report["success"])
             self.assertEqual(report["steps"], 4)
             self.assertTrue((self.directory / "roles" / "001_controller" / "report.json").is_file())
             report = session._run_role("helper", "hold still")
-            self.assertEqual(seen["tools"], ["move"])
-            self.assertIn("hold still", seen["prompt"])
+            self.assertEqual(seen[1][0], ["move"])
+            self.assertIn("hold still", seen[1][1])
             self.assertEqual(report["message"], "helped")
 
 
@@ -331,7 +417,7 @@ class ToolViewChecks(unittest.TestCase):
         self.assertTrue(result.output.extra["no_execution"])
 
 
-class JointControl(unittest.TestCase):
+class MoveChunkChecks(unittest.TestCase):
     def description(self, commands=("pose", "joints")):
         from evoab.envs.protocol.contracts import (
             ArmControlCapabilities, ArmDescription, EnvironmentDescription)
@@ -341,72 +427,102 @@ class JointControl(unittest.TestCase):
             control_frequency_hz=10.0, max_episode_steps=8)
 
     def test_decode_and_clamp(self):
-        from evoab.agent.act.action.actions import REPRESENTATIONS, JointRow, Limits, OutputError
+        from evoab.tools.gripper.chunks import REPRESENTATIONS, JointRow, Limits, OutputError, Target
         joint = REPRESENTATIONS["joint_abs"].bind(self.description())
-        schema = joint.schema((1, 3), ("arm",))
-        self.assertEqual(schema["function"]["parameters"]["properties"]["actions"]["items"]["minItems"], 3)
-        rows = joint.decode_chunk({"actions": [[0.2, 0.0, 1.0], [0.21, 0.0, 1.0]], "note": "n"},
-                                  {"arm": JointRow((0.0, 0.0), 0.0)}, (1, 3), Limits(joint_rad=0.05))
+        spec = joint.tool_spec((1, 3), ("arm",), Limits(), 10.0)
+        self.assertEqual(spec.name, "move_chunk")
+        self.assertEqual(spec.input_schema["properties"]["actions"]["items"]["minItems"], 3)
+        rows = joint.decode_chunk({"actions": [[0.2, 0.0, 0.0], [0.21, 0.0, 1.0]], "note": "n"},
+                                  {"arm": JointRow((0.0, 0.0), 1.0)}, (1, 3), Limits(joint_rad=0.05))
         self.assertEqual(rows[0]["arm"].joints, (0.05, 0.0))
+        self.assertEqual(rows[0]["arm"].opening, 0.0)  # unified 0=closed, 1=open
         self.assertTrue(rows[0]["arm"].clamped)
         self.assertAlmostEqual(rows[1]["arm"].joints[0], 0.1)
+        self.assertEqual(rows[1]["arm"].opening, 1.0)
         with self.assertRaises(OutputError):
             joint.decode_chunk({"actions": [[0.2, 1.0]], "note": "n"},
-                               {"arm": JointRow((0.0, 0.0), 0.0)}, (1, 3), Limits())
+                               {"arm": JointRow((0.0, 0.0), 1.0)}, (1, 3), Limits())
         with self.assertRaisesRegex(ValueError, "does not accept joint commands"):
             REPRESENTATIONS["joint_abs"].bind(self.description(commands=("pose",)))
 
-    def test_direct_runner_sends_joint_commands(self):
-        from PIL import Image
-        from evoab.agent.act.action.runner import DirectConfig, DirectPolicy
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            image = root / "front.png"
-            Image.new("RGB", (8, 8)).save(image)
-            sent = []
+        # Delta EEF decoding clamps per-row translation and keeps unified gripper convention.
+        delta = REPRESENTATIONS["delta_eef"].bind(self.description())
+        drows = delta.decode_chunk(
+            {"actions": [[0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], "note": "reach"},
+            {"arm": Target((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), 1.0)},
+            (1, 3),
+            Limits(translation_m=0.04),
+        )
+        self.assertAlmostEqual(drows[0]["arm"].position[0], 0.04)
+        self.assertTrue(drows[0]["arm"].clamped)
+        self.assertEqual(drows[0]["arm"].opening, 0.0)
 
-            class Env:
-                def __init__(self):
-                    self.step_count = 0
+    def test_execute_chunk_sends_joint_commands_with_unified_gripper(self):
+        from evoab.envs.protocol.contracts import ArmState, CameraDescription, EnvironmentState, Pose
+        from evoab.tools.gripper.chunks import ChunkConfig, REPRESENTATIONS, execute_chunk
 
-                def snapshot(self):
-                    return {"state": {"native_steps": self.step_count, "arms": {"arm": {
-                        "control_pose": {"position": [0, 0, 0], "quaternion": [1, 0, 0, 0]},
-                        "joints": [0.0, 0.0], "gripper": 1.0, "gripper_command": 1.0}}},
-                        "state_version": self.step_count, "captured_at": 0.0, "cameras": {}}
+        sent = []
 
-                def capture(self, request):
-                    return self.snapshot()
+        class Env:
+            def __init__(self):
+                self.step_count = 0
+                self.uncertain = False
 
-                def step(self, request):
-                    sent.append(request.command)
-                    self.step_count += 1
-                    return SimpleNamespace(execution_status="completed", feedback={})
+            def step(self, request):
+                sent.append(request.command)
+                self.step_count += 1
+                return SimpleNamespace(execution_status="completed", feedback={})
 
-            env = Env()
-            episode = SimpleNamespace(
-                env=env, description=SimpleNamespace(environment=self.description()),
-                state=SimpleNamespace(ended=False, state_version=0), latest_snapshot=None,
-                image_paths=lambda snapshot: {"front": str(image)}, accept_primitive=lambda reply: None)
-            episode.description.environment.cameras.append(
-                __import__("evoab.envs.protocol.contracts", fromlist=["CameraDescription"])
-                .CameraDescription(name="front"))
-            completion = SimpleNamespace(error=None, finish_reason="tool_calls", usage={}, content="",
-                                         reasoning=None, started_at=0.0, latency_s=0.1, tool_calls=[{
-                                             "name": "emit_joint_actions",
-                                             "arguments": {"actions": [[0.01, 0.02, 1.0]], "note": "go"}}])
-            model = SimpleNamespace(complete=lambda *a, **k: completion, describe=lambda: {"model": "fixture"})
-            policy = DirectPolicy(episode, model, integration="fixture", instruction="reach", output_dir=root,
-                                  config=DirectConfig(representation="joint_abs", min_horizon=1, max_horizon=3,
-                                                      max_calls=2))
-            result = policy.run()
-            self.assertEqual(result.stop_reason, "call_limit")
-            self.assertEqual(len(sent), 2)
-            self.assertEqual(sent[0].kind, "joints")
-            self.assertEqual(sent[0].arms["arm"].joints, [0.01, 0.02])
-            self.assertEqual(sent[0].arms["arm"].gripper, 0.0)
-            prompt = (root / "direct" / "prompt.md").read_text()
-            self.assertIn("arm: [j1, j2, gripper]", prompt)
+        env = Env()
+        desc = self.description()
+        desc.cameras.append(CameraDescription(name="front"))
+        state = EnvironmentState(
+            arms={"arm": ArmState(
+                control_pose=Pose(position=[0.0, 0.0, 0.0], quaternion=[1.0, 0.0, 0.0, 0.0]),
+                joints=[0.0, 0.0], gripper=1.0, gripper_command=1.0,
+            )},
+            state_version=0, native_steps=0, ended=False,
+        )
+
+        class FakeEpisode:
+            def __init__(self):
+                self.env = env
+                self.description = SimpleNamespace(environment=desc)
+                self.state = state
+                self.latest_snapshot = None
+                self.artifact_mirror = None
+                self.latest_feedback = None
+                self.recent_observations = []
+
+            def require_active(self):
+                pass
+
+            def accept_primitive(self, reply):
+                self.state = self.state.model_copy(update={
+                    "state_version": self.state.state_version + 1,
+                    "native_steps": self.state.native_steps + 1,
+                })
+
+            def observation(self, cameras):
+                return {"snapshot_id": "s1", "cameras": {}}
+
+        ep = FakeEpisode()
+        rep = REPRESENTATIONS["joint_abs"].bind(desc)
+        with patch("evoab.tools.gripper.chunks.snapshot_images", return_value=[]):
+            out = execute_chunk(
+                ep,
+                rep,
+                ChunkConfig(representation="joint_abs", min_horizon=1, max_horizon=3),
+                {"actions": [[0.01, 0.02, 0.0], [0.02, 0.03, 1.0]], "note": "close then open"},
+                stopped_fn=lambda _: True,
+            )
+        self.assertTrue(out.success, out.error)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0].kind, "joints")
+        self.assertEqual(sent[0].arms["arm"].joints, [0.01, 0.02])
+        self.assertEqual(sent[0].arms["arm"].gripper, 0.0)
+        self.assertEqual(sent[1].arms["arm"].gripper, 1.0)
+        self.assertEqual(out.extra["executed_rows"], 2)
 
 
 class Experience(unittest.TestCase):
@@ -424,14 +540,13 @@ class Experience(unittest.TestCase):
                 (programs / f"attempt{index}.py").write_text("print(1)\n")
                 experience.persist(args, run, success)
             kept = sorted(p.name for p in (root / "exp" / "programs").iterdir())
-            # Run 1 started from nothing (run 0 failed) and succeeded; run 2 is not kept.
             self.assertEqual(kept, ["attempt1.py"])
             log = [json.loads(line) for line in (root / "exp" / "episodes.jsonl").read_text().splitlines()]
             self.assertEqual([entry["kept"] for entry in log], [[], ["programs"], []])
 
     def test_skills_are_staged_and_seeded(self):
         from evoab.agent.memory import experience
-        data = get_method("tools").recipe.model_dump(mode="json")
+        data = get_method("agent").recipe.model_dump(mode="json")
         data["roles"]["main"]["capabilities"][0] = {"id": "skills", "options": {"write": True}}
         data["loop"]["episodes"] = {"carry": ["skills"], "keep": "always"}
         method = Recipe.model_validate(data)

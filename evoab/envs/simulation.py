@@ -8,7 +8,7 @@ from evoab.envs.protocol.hosting import serve_episode as serve_episode
 
 
 def build_simulation_spec(name, *, binding_factory=None):
-    from evoab.agent.context.prompt import environment_for_model, state_json_for_model, Prompt, register_prompt_builder
+    from evoab.agent.context.prompt import Prompt, register_prompt_builder
     from evoab.envs.gripper import (
         DIRECT_TOOL_MODULES, HYBRID_TOOL_MODULES, build_gripper_spec, create_session, validate_gripper_cli,
     )
@@ -21,16 +21,13 @@ def build_simulation_spec(name, *, binding_factory=None):
     @register_prompt_builder(name)
     def prompt(context):
         episode = context.episode
-        result = Prompt(user=context.task or (episode.instruction if episode else ""), system=(
-            "Use the registered robot tools. Do not inspect simulator source, processes, "
-            "files or hidden state. Positions are world metres and internal quaternions "
-            "are wxyz at the registered grasp site. Follow each tool's argument schema. "
-            "Observe the effects of actions; submitting finish does not determine task success."
-        ))
-        if episode:
-            result = result.append(system="Environment description:\n" + environment_for_model(episode.description.environment),
-                                   user=None if context.initial_observation else "Initial measured state:\n" + state_json_for_model(episode.state))
-        return result
+        return Prompt(
+            user=context.task or (episode.instruction if episode else ""),
+            system=(
+                f"You control a robot in the `{name}` simulation benchmark strictly through the declared tools. "
+                "Do not inspect simulator source, processes, files, or hidden state."
+            ),
+        )
 
     def session(context):
         return create_session(context, binding_factory=binding_factory)

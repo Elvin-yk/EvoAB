@@ -1,4 +1,4 @@
-"""Offline checks for relocated Studio launches and frame-only Direct recordings."""
+"""Offline checks for relocated Studio launches and frame-only recordings."""
 
 import json
 from pathlib import Path
@@ -76,23 +76,25 @@ class ArchiveTests(unittest.TestCase):
             current = {**launch, "run_dir": str(nested)}
             self.assertEqual(_match_launches(root, directories, [current]), ({nested: current}, []))
 
-    def test_play_a_finalized_direct_run_with_only_camera_frames(self):
+    def test_play_a_finalized_run_with_only_camera_frames(self):
         import av
 
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             run = root / "episode"
-            direct = run / "direct"
-            direct.mkdir(parents=True)
+            images = run / "images"
+            images.mkdir(parents=True)
             (run / "result.json").write_text('{"task_success":true}')
-            (direct / "policy.json").write_text('{"control_hz":10}')
-            with (direct / "frames.jsonl").open("w") as stream:
+            with (run / "monitor_frames.jsonl").open("w") as stream:
                 for step in range(3):
-                    path = direct / f"frame-{step}.png"
+                    path = images / f"frame-{step}.png"
                     Image.new("RGB", (32, 24), (step * 30, 0, 0)).save(path)
-                    stream.write(json.dumps({"step": step, "images": {"front": str(path.relative_to(run))}}) + "\n")
+                    stream.write(json.dumps({
+                        "captured_at": 100.0 + step * 0.1,
+                        "cameras": {"front": {"path": str(path.relative_to(run))}},
+                    }) + "\n")
             frames = sources(run, runs_root=root)["front"]
-            self.assertEqual([at for at, _ in frames], [0., .1, .2])
+            self.assertEqual([round(at, 2) for at, _ in frames], [100.0, 100.1, 100.2])
             output = video_path(frames, root / "cache")
             encode_video(frames, output)
             with av.open(str(output)) as movie:

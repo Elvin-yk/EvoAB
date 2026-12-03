@@ -1,0 +1,21 @@
+# Unified EvoAB Agent: everything is a composable tool.
+# Turn off other capabilities and leave only gripper/[move_chunk] (or [move]) for pure Direct Control,
+# or leave only code/[write_code, run_code] for continuous code-driven control.
+id: agent
+label: Agent
+summary: Unified embodied agent where observation, motion (pose and direct action chunks), continuous code and skills are composable tools.
+status: builtin
+inputs:
+  depth: null
+roles:
+  main:
+    description: Plans and acts using modular motion, direct action chunk, continuous code, perception, skill and episode tools.
+    capabilities: [skills, scene, gripper, code, episode]
+    style: full
+    initial_observation: false
+    prompt: {append: ""}
+    max_turns: 0
+loop:
+  entry: main
+  episodes: {repeat: 1, carry: [], keep: success}
+execution: {return_mode: background, resource_scheduling: per-resource}

@@ -67,8 +67,11 @@ tmux new-session -d -s evoab-studio "evoab studio --port 8770"
 
 Open `http://<host>:8770`. The sidebar header shows the commit Studio runs and
 turns amber when that build has local changes or was updated while the page was
-open. Under **新运行**, choose a deployed benchmark, scene, method (`tools`,
-`code`, `action`) and model preset with reasoning effort from the capsule
+open. Under **新运行**, choose a deployed benchmark, scene, tool configuration
+(unified **工具开关** capsule with quick presets for all tools, pure direct
+control `move_chunk`, pure pose control `move`, continuous code
+`write_code` + `run_code`, plus individual checkboxes and `move_chunk`
+representation selector) and model preset with reasoning effort from the capsule
 pickers, then enter any task instruction (or click **填入默认指令** to load the
 scene's native reference task). Opening the scene picker on wide viewports shows a two-column visual browser
 with cached initial-frame thumbnails, tabletop object summaries, suite filters
@@ -110,11 +113,13 @@ run folder name.
 Selecting a run opens the center scene stage (user task instruction banner,
 synchronized multi-camera live/replay viewport with physical end-effector
 telemetry, and outcome card, plus **同场景重跑** to relaunch in the same scene)
-paired with a full-height right execution inspector that projects `action`,
-`tools` and `code` traces into a continuous semantic step rail (with key-step
-filtering, per-step frame-sync chips, clickable VLM verification evidence
-frames, and a collapsible **详情** drawer unfolding above the timeline for
-token, verifier and environment telemetry). Clicking any step jumps the camera
+paired with a full-height right execution inspector that projects every unified
+agent run (deploy → 3-layer prompt & tools → Step 0 observation → model rounds,
+`move_chunk`, `write_code`, `run_code`, perception and motion tool calls) into a
+continuous semantic step rail (with key-step filtering, per-step frame-sync
+chips, clickable VLM verification evidence frames, and a collapsible **详情**
+drawer unfolding above the timeline for token, verifier and environment
+telemetry). Clicking any step jumps the camera
 stage to that frame; in the viewport header, switch between the frame timeline
 and any recorded MP4/WebM track. Runs with only a recording open directly in video mode.
 Studio plays MP4 or WebM files in the run directory or its `videos/` folder.
@@ -140,9 +145,10 @@ model usage overview). Every Studio action is also a command
 
 One `evoab run` is one episode. The split is strict:
 
-- **The recipe says how the agent works**: what it is given (`inputs`), how it
-  acts (`act`: tools, code, action), which tools and options it has, its context, budget
-  and loop. Change it in the YAML or for one run with `--set PATH=VALUE`.
+- **The recipe says how the agent works**: what it is given (`inputs`), which
+  capabilities and tools are enabled (including `move_chunk` for direct control
+  and `write_code` + `run_code` for continuous code), their options, context,
+  budget and loop. Change it in the YAML or for one run with `--set PATH=VALUE`.
 - **The command line says which run**: benchmark, task and scene, where the
   environment and services run, which model, and where output goes.
 
@@ -152,11 +158,11 @@ An explicit `--env-url` selects a prepared benchmark episode.
 
 ```bash
 evoab run --benchmark calvin --task open_drawer \
-  --recipe tools --model my-model --monitor
+  --recipe agent --model my-model --monitor
 
-# the same method, RGB only, acting through tools and action chunks
-evoab run --benchmark calvin --task open_drawer --recipe tools --model my-model \
-  --set inputs.depth=false --set 'roles.main.act=[tools,action]'
+# Direct control (move_chunk only) with delta-EEF chunks and RGB-only observations
+evoab run --benchmark calvin --task open_drawer --recipe examples/recipes/direct.yaml --model my-model \
+  --set inputs.depth=false --set 'roles.main.capabilities.gripper.options.chunk_representation=delta_eef'
 ```
 
 | Flag | Selects |
@@ -257,7 +263,7 @@ Use a fresh episode ID and output directory for each run.
 
 ```bash
 evoab run --robot r1_lite --backend mujoco --env-url http://127.0.0.1:18790 \
-  --run-id r1-lite-seed-0 --task stack_blocks --recipe tools --model MODEL_PRESET
+  --run-id r1-lite-seed-0 --task stack_blocks --recipe agent --model MODEL_PRESET
 ```
 
 For acceptance, restart a fresh episode with the same seed and compare its
@@ -290,7 +296,7 @@ Leave the service running and start the client in a second terminal.
 
 ```bash
 evoab run --robot r1_lite --backend mujoco --env-url http://127.0.0.1:18791 \
-  --run-id r1-lite-ik --task kinematics_check --recipe tools --model MODEL_PRESET
+  --run-id r1-lite-ik --task kinematics_check --recipe agent --model MODEL_PRESET
 ```
 
 Give the session a pose target in world coordinates. Each check keeps the
@@ -403,7 +409,7 @@ Leave the service running and start the client in a second terminal.
 
 ```bash
 evoab run --robot r1_lite --backend hardware --env-url http://127.0.0.1:18790 \
-  --run-id r1-episode-1 --recipe tools --model MODEL_PRESET
+  --run-id r1-episode-1 --recipe agent --model MODEL_PRESET
 ```
 
 A successful step receipt confirms publication and fresh measured feedback.
@@ -416,20 +422,18 @@ leaves native task success unknown until an evaluator is provided.
 
 ## Methods and recipes
 
-An agent acts in three ways: it calls **tools**, writes **code** (programs that
-call the same tools through `run_program`), or emits **action** chunks. A role's
-`act` enables any combination. The built-in methods `tools`, `code` and `action`
-(`evoab/methods/<id>/`, each a commented `method.yaml` plus `CARD.md`) are the
-three alone; everything else is a recipe over them, such as those in
-[`examples/recipes/`](../examples/recipes/).
+Everything in EvoAB is a tool inside one unified agent session. The single
+built-in method `agent` (`evoab/methods/agent/method.yaml` + `CARD.md`) enables
+all default capabilities (`skills`, `scene`, `gripper`, `code`, `episode`).
+Narrowing its tools produces every classic robotics paradigm directly, as shown
+in [`examples/recipes/`](../examples/recipes/):
 
-| `act` | The agent session |
-|---|---|
-| `[tools]` | Calls tools and reads each result |
-| `[code]` | Runs programs with `run_program`; only skill reading stays a direct call |
-| `[action]` | No session: each inference is one stateless request that must return an action chunk (Astranomy's Direct form) |
-| `[tools, code]` | Calls tools directly or runs programs that call them |
-| `[tools, action]`, `[code, action]`, `[tools, code, action]` | The chunk tool (`emit_eef_actions` and similar) is one more call; its result has the measured state and current images |
+| Pattern | Enabled tools | What the model does |
+|---|---|---|
+| Unified agent (`agent`) | `skills`, `scene`, `gripper` (`move`, `move_chunk`), `code` (`write_code`, `run_code`), `episode` (`finish`) | Freely mixes visual perception, pose targets, action chunks and persistent Python programs |
+| Direct control (`examples/recipes/direct.yaml`) | `move_chunk` only (or `move` only) | Emits action chunks directly; Step 0 camera images are auto-attached and the episode stops cleanly on `state.ended` |
+| Continuous code (`examples/recipes/code.yaml`) | `write_code`, `run_code`, `finish` | Incrementally writes/edits scripts in `<run_dir>/scratch/` (`main.py`) and runs them in one persistent Python session connected to `robot.tools.*` |
+| Policy (`examples/recipes/policy.yaml`) | `skills`, `scene`, `hybrid` (`actor_act`), `episode` | Delegates subtasks to a VLA/WAM actor service as a tool |
 
 A recipe has **inputs**, one or more **roles** and the **loop** connecting them.
 
@@ -439,7 +443,6 @@ label: Tools and a VLA policy
 inputs: {depth: false}                 # optional; null keeps the environment's default
 roles:
   main:
-    act: [tools]
     capabilities:
       - skills
       - {id: scene, tools: [view_env_state, capture_scene], options: {segmentation: false}}
@@ -453,28 +456,25 @@ execution: {return_mode: immediate}
 | Part | Settings |
 |---|---|
 | `inputs` | `depth` (applied when EvoAB starts the environment) |
-| Role `act` | Any of `tools`, `code`, `action`; `action` settings (`representation`: `abs_eef`, `delta_eef`, `joint_abs`; `horizon`, `step_limits`, and `history` when acting only through action) |
-| Role `capabilities` | Tool modules, optionally narrowed (`tools`) and configured (`options`); `{id: X, optional: true}` is skipped where missing. `scene` has `segmentation` (SAM3 for `locate`); `hybrid`, the policy tool, has `binding` and `review` |
-| Role `prompt`, `max_turns`, `brain` | Method instructions, turn budget, an optional model preset or effort for this role |
+| Role `capabilities` | Tool modules, optionally narrowed (`tools`) and configured (`options`); `{id: X, optional: true}` is skipped where missing. `gripper` provides `move`, `move_chunk` (`chunk_representation`: `abs_eef`\|`delta_eef`\|`joint_abs`, `chunk_horizon`, `chunk_step_limits`) and optional `check_move_feasibility`; `code` provides `write_code` and `run_code`; `scene` has `segmentation` (SAM3 for `locate`); `hybrid` has `binding` and `review` |
+| Role `prompt`, `max_turns`, `brain`, `initial_observation` | Method instructions, turn budget, optional model preset/effort, and whether Step 0 visual observation is injected into turn 1 (auto-enabled when no observation or code tool is exposed) |
 | `loop` | Entry role; `episodes.repeat`, `carry: [skills]` or `[programs]`, `keep: success\|always` |
 | `execution` | Return mode, resource scheduling, replanning ([architecture](architecture.md#scheduling)) |
 
-Every built-in `method.yaml` writes out its settings with a comment on each, so
-reading the file is the documentation. Change a value in a copy of the file, or
-for one run with `--set` and the value's dotted path; capabilities are addressed
-by id and values are read as YAML:
+Change any value in a copy of the YAML, or for one run with `--set` and the
+value's dotted path; capabilities are addressed by id and values are read as YAML:
 
 ```bash
---set 'roles.main.act=[tools,action]'
---set 'roles.main.action.horizon=[16,32]'
---set 'roles.main.capabilities.gripper.tools=[move,hold]'
+--set 'roles.main.capabilities.gripper.options.chunk_representation=delta_eef'
+--set 'roles.main.capabilities.gripper.options.chunk_horizon=[8,16]'
+--set 'roles.main.capabilities.gripper.tools=[move_chunk]'
 --set inputs.depth=false
 ```
 
 **Your own tools.** A Python function marked `@tool` is an agent tool: the
 docstring is the description the model sees, type hints are the arguments, and
 the first parameter, `robot`, calls the episode's other tools. Select the file
-with the `user_tools` capability; it works with any environment and way of acting.
+with the `user_tools` capability; it works with any environment and tool set.
 
 ```python
 from evoab import tool
@@ -497,7 +497,7 @@ A tool returns text, a dict, a PIL image or `(text, [images])`; a failing inner
 call reaches the model as this tool's error. See `examples/tools/lift.py`.
 
 `delegate` exposes other roles as `delegate_<role>(instruction)`: the role runs
-with its own brain, ways of acting and tools against the same episode and returns a
+with its own brain and tools against the same episode and returns a
 report. Validation is offline and strict: unknown fields, unreachable roles and
 missing capabilities fail before anything starts.
 
@@ -507,11 +507,12 @@ evoab methods components --benchmark calvin
 evoab methods validate ./my_method.yaml --benchmark calvin
 ```
 
-**Add a method**: copy the closest `method.yaml` or example recipe, choose `act`
-and capabilities, put instructions in `prompt.append`, record the paper in
-`references`, validate against every target benchmark, run one episode and
-check `recipe.json` and `effective_prompt.md`. Run it with `--recipe ./my_method.yaml`
-or add a root with `EVOAB_METHODS_DIR`. If it needs something missing, add a component
+**Add a method**: copy `evoab/methods/agent/method.yaml` or an example recipe,
+choose capabilities and tools, put instructions in `prompt.append`, record the
+paper in `references`, validate against every target benchmark, run one episode
+and check `recipe.json`, `effective_prompt.md`, and `prompt_sections.json`. Run
+it with `--recipe ./my_method.yaml` or add a root with `EVOAB_METHODS_DIR`. If
+it needs something missing, add a capability
 ([architecture](architecture.md#extend-evoab)), never special-case the method.
 
 For a prepared episode that supports live robot state, the `scene` capability
@@ -587,10 +588,14 @@ English `label`, such as `Tool · move · Receipt` or `Verification Result`.
 The `type` field identifies the event schema. For `AgentActivity`, the original
 activity title is stored as `activity_label` in new records. Older runs may
 store it in `label`. The directory also contains `recipe.json`,
-`effective_prompt.md` and `tools.json` (the agent's prompt and tools), content-addressed `images/` and
-`artifacts/` when the harness persists artifacts (managed simulation camera samples live under
-`environment/images/` and `environment/artifacts/`), `roles/NNN_<role>/` for delegations and `direct/` for action-chunk
-requests. `evoab replay "${EVOAB_RUNS_ROOT:-$HOME/evoab-runs}"` replays saved runs in the browser without a model.
+`effective_prompt.md`, `prompt_sections.json`, `tools.json`, and
+`initial_observation.json` (the three-layer static prompt, registered tools,
+and Step 0 observation), `scratch/` for continuous `write_code`/`run_code`
+workspace scripts, content-addressed `images/` and
+`artifacts/` when the harness persists artifacts (managed simulation camera
+samples live under `environment/images/` and `environment/artifacts/`), and
+`roles/NNN_<role>/` for delegations. `evoab replay "${EVOAB_RUNS_ROOT:-$HOME/evoab-runs}"`
+replays saved runs in the browser without a model.
 
 To exercise the verifier transport, start the stub in a separate terminal with
 a shared directory containing the session files and environment image archive.
@@ -648,7 +653,8 @@ from evoab import AgentConfig, SessionConfig, run
 
 result = run(SessionConfig(
     benchmark="calvin", env_url="http://127.0.0.1:18760",
-    recipe="code", recipe_overrides={"roles.main.act": ["tools", "code"]},
+    recipe="agent",
+    recipe_overrides={"roles.main.capabilities.gripper.options.chunk_representation": "delta_eef"},
     agent=AgentConfig(model="my-model"),
 ))
 print(result.task_success, result.usage, result.timing)

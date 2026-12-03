@@ -12,7 +12,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from evoab.apps.workbench import cli as wb_cli
-from evoab.apps.workbench import direct_trace, launcher, runs, service, trace
+from evoab.apps.workbench import launcher, runs, service, trace
 
 
 class StudioWorkbenchTests(unittest.TestCase):
@@ -25,13 +25,11 @@ class StudioWorkbenchTests(unittest.TestCase):
             "max_steps": 220,
         }
         fake_method = {
-            "id": "tools",
-            "label": "Tools",
+            "id": "agent",
+            "label": "Unified Agent",
             "agent": "native",
             "fixed_effort": None,
-            "act": ["tools"],
             "roles": ["main"],
-            "stateless": False,
             "agents": [{"id": "native"}],
         }
         fake_agent = SimpleNamespace(
@@ -162,55 +160,10 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertEqual(summary["default_instruction"], "Pick up the black bowl and place it on the plate")
             self.assertEqual(summary["instruction"], "Move the black bowl right of the plate")
 
-    def test_sampled_images_and_telemetry_in_direct_and_agent_traces(self):
+    def test_sampled_images_and_telemetry_in_agent_trace(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            # 1) Direct run with stride-sampled images (direct/frames.jsonl has empty images).
-            d_run = root / "libero_pro_1796000001_11112222"
-            (d_run / "direct").mkdir(parents=True)
-            (d_run / "environment" / "images").mkdir(parents=True)
-            img_a = d_run / "environment" / "images" / "agentview_0.png"
-            img_w = d_run / "environment" / "images" / "wrist_0.png"
-            Image.new("RGB", (32, 32), (20, 40, 60)).save(img_a)
-            Image.new("RGB", (32, 32), (60, 40, 20)).save(img_w)
-            (d_run / "direct" / "policy.json").write_text(json.dumps({
-                "instruction": "Custom direct task",
-                "control_hz": 20.0,
-                "max_episode_steps": 220,
-                "cameras": ["agentview", "wrist"],
-            }), encoding="utf-8")
-            (d_run / "deployment.json").write_text(json.dumps({
-                "image": "evoab/libero-pro:env-abc123",
-                "runtime": "libero_pro",
-            }), encoding="utf-8")
-            (d_run / "direct" / "frames.jsonl").write_text(
-                json.dumps({"step": 0, "captured_at": 100.0, "proprio": {"ee_pos": [0.1, 0.2, 0.3], "gripper_closure": 0.0}, "images": {}}) + "\n"
-                + json.dumps({"step": 1, "captured_at": 100.05, "proprio": {"ee_pos": [0.11, 0.2, 0.3], "gripper_closure": 0.1}, "images": {}}) + "\n",
-                encoding="utf-8",
-            )
-            (d_run / "trajectory.jsonl").write_text(json.dumps({
-                "type": "observation_sampled",
-                "native_step": 0,
-                "captured_at": 100.0,
-                "snapshot_ref": str(d_run / "environment" / "artifacts" / "snap_0.json"),
-                "image_paths": {
-                    # Real managed runs record absolute paths in observation_sampled; trace must normalize them.
-                    "agentview": str(img_a),
-                    "wrist": "environment/images/wrist_0.png",
-                },
-            }) + "\n", encoding="utf-8")
-
-            d_trace = direct_trace.build(d_run)
-            self.assertEqual(d_trace["frames"][0]["images"]["agentview"], "environment/images/agentview_0.png")
-            self.assertEqual(d_trace["frames"][1]["images"], {})
-            self.assertEqual(d_trace["deployment"]["image"], "evoab/libero-pro:env-abc123")
-            self.assertIn("reasoning_tokens", d_trace["totals"])
-            self.assertIn("cached_input_tokens", d_trace["totals"])
-            self.assertEqual(trace.run_file(d_run, "environment/images/agentview_0.png"), img_a)
-            with self.assertRaises(PermissionError):
-                trace.run_file(d_run, "../secret.png")
-
-            # 2) Agent run with sampled frames & snapshot proprioception (no monitor_frames.jsonl).
+            # Agent run with sampled frames, snapshot proprioception & path containment (no monitor_frames.jsonl).
             a_run = root / "libero_1796000002_33334444"
             (a_run / "environment" / "images").mkdir(parents=True)
             (a_run / "environment" / "artifacts").mkdir(parents=True)
@@ -218,6 +171,10 @@ class StudioWorkbenchTests(unittest.TestCase):
             Image.new("RGB", (32, 32), (10, 90, 20)).save(a_img)
             (a_run / "environment" / "artifacts" / "snap_0.json").write_text(json.dumps({
                 "state": {"arms": {"default": {"control_pose": {"position": [0.2, -0.1, 0.85]}, "gripper": 0.9}}},
+            }), encoding="utf-8")
+            (a_run / "deployment.json").write_text(json.dumps({
+                "image": "evoab/libero:env-abc123",
+                "runtime": "libero",
             }), encoding="utf-8")
             (a_run / "result.json").write_text(json.dumps({
                 "instruction": "Custom agent task",
@@ -236,16 +193,20 @@ class StudioWorkbenchTests(unittest.TestCase):
                 "native_step": 0,
                 "captured_at": 201.0,
                 "snapshot_ref": "environment/artifacts/snap_0.json",
-                "image_paths": {"agentview": "environment/images/cam_0.png"},
+                "image_paths": {"agentview": str(a_img)},
             }) + "\n", encoding="utf-8")
 
             a_trace = trace.build_trace(a_run)
             self.assertEqual(a_trace["instruction"], "Custom agent task")
             self.assertEqual(a_trace["default_instruction"], "Default agent task")
             self.assertEqual(a_trace["control_hz"], 20.0)
+            self.assertEqual(a_trace["deployment"]["image"], "evoab/libero:env-abc123")
             self.assertEqual(len(a_trace["frames"]), 1)
             self.assertEqual(a_trace["frames"][0]["cameras"]["agentview"], "environment/images/cam_0.png")
             self.assertEqual(a_trace["frames"][0]["arms"]["default"]["position"], [0.2, -0.1, 0.85])
+            self.assertEqual(trace.run_file(a_run, "environment/images/cam_0.png"), a_img)
+            with self.assertRaises(PermissionError):
+                trace.run_file(a_run, "../secret.png")
 
     def test_workbench_runs_memoizes_and_tolerates_catalog_errors(self):
         with TemporaryDirectory() as tmp:
@@ -509,7 +470,7 @@ class StudioWorkbenchTests(unittest.TestCase):
                 "put the yellow and white mug in the microwave and close it",
             )
 
-            # 4) Nested finish inside run_program formats the inner finish status/summary instead of script args.
+            # 4) Nested finish inside run_code formats the inner finish status/summary instead of script args.
             ending = trace._ending(
                 l10_dir,
                 {"task_success": True},
@@ -517,8 +478,8 @@ class StudioWorkbenchTests(unittest.TestCase):
                 [{"index": 0, "calls": [], "complete": True}],
                 [{
                     "round": 0,
-                    "name": "run_program",
-                    "arguments": {"script": "finish(status='success', summary='Done')"},
+                    "name": "run_code",
+                    "arguments": {"path": "main.py"},
                     "nested": [{"name": "finish", "arguments": {"status": "success", "summary": "Placed bowl cleanly"}}],
                 }],
                 220,
@@ -1383,7 +1344,7 @@ class StudioWorkbenchTests(unittest.TestCase):
                 "started_at": 1000.0,
                 "ready_at": 1024.5,
             }), encoding="utf-8")
-            (run_dir / "recipe.json").write_text(json.dumps({"id": "tools"}), encoding="utf-8")
+            (run_dir / "recipe.json").write_text(json.dumps({"id": "agent"}), encoding="utf-8")
             (run_dir / "effective_prompt.md").write_text(
                 "Use the registered robot tools.\n\nGoal: Close microwave.\n",
                 encoding="utf-8",
@@ -1624,10 +1585,15 @@ class StudioWorkbenchTests(unittest.TestCase):
                 rd_done = wb.round(done_run.name, 0)
                 self.assertEqual(rd_done["index"], 0)
 
-    def test_direct_trace_live_call_and_stages(self):
+    def test_unified_trace_stages_order_prompt_sections_and_tools_endpoint(self):
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+
         with TemporaryDirectory() as tmp:
-            run_dir = Path(tmp).resolve() / "libero_1796200999_dirlive1"
-            (run_dir / "direct").mkdir(parents=True)
+            root = Path(tmp).resolve()
+            run_dir = root / "libero_1796200999_unified1"
+            (run_dir / "agent").mkdir(parents=True)
+            (run_dir / "scratch").mkdir(parents=True)
             (run_dir / "deployment.json").write_text(json.dumps({
                 "state": "ready",
                 "runtime": "libero",
@@ -1635,65 +1601,49 @@ class StudioWorkbenchTests(unittest.TestCase):
                 "started_at": 500.0,
                 "ready_at": 518.0,
             }), encoding="utf-8")
-            (run_dir / "direct" / "prompt.md").write_text("Direct control system prompt for Panda arm.\n", encoding="utf-8")
-            (run_dir / "direct" / "policy.json").write_text(json.dumps({
-                "instruction": "Push the button",
-                "control_hz": 20.0,
-                "max_episode_steps": 200,
-                "cameras": ["agentview"],
-                "tools": [{"type": "function", "function": {"name": "execute_eef_actions"}}],
-                "started_at": 518.5,
-            }), encoding="utf-8")
-            (run_dir / "direct" / "frames.jsonl").write_text(
-                json.dumps({"step": 0, "captured_at": 518.2, "proprio": {"ee_pos": [0.0, 0.0, 1.0]}, "images": {}}) + "\n",
+            (run_dir / "effective_prompt.md").write_text(
+                "## 1. Benchmark\n\nLIBERO\n\n## 2. Embodiment\n\nPanda\n\n## 3. Sensors\n\nagentview\n",
                 encoding="utf-8",
             )
-            (run_dir / "direct" / "live_state.json").write_text(json.dumps({
-                "index": 1,
-                "phase": "thinking",
-                "start_step": 0,
-                "observed_steps": [0],
-                "attempt": 1,
-                "max_attempts": 3,
-                "started_at": 519.0,
-                "attempt_started_at": 519.0,
-                "model": "gemini-3-8-flash",
-                "tool": "execute_eef_actions",
-                "updated_at": 525.0,
-                "unexpected_secret": "SHOULD_BE_STRIPPED",
+            (run_dir / "prompt_sections.json").write_text(json.dumps({
+                "assembled_at": 518.1,
+                "sections": [
+                    {"id": "benchmark", "title": "Benchmark", "chars": 24, "text": "Environment: libero."},
+                    {"id": "embodiment", "title": "Embodiment", "chars": 32, "text": "Panda 20 Hz, gripper 0..1."},
+                    {"id": "sensors", "title": "Sensors", "chars": 28, "text": "agentview + wrist cameras."},
+                ],
             }), encoding="utf-8")
+            (run_dir / "initial_observation.json").write_text(json.dumps({
+                "captured_at": 518.4,
+                "image_cameras": ["agentview", "robot0_eye_in_hand"],
+            }), encoding="utf-8")
+            (run_dir / "tools.json").write_text(json.dumps([
+                {"name": "move_chunk"},
+                {"name": "write_code"},
+                {"name": "run_code"},
+            ]), encoding="utf-8")
+            script = run_dir / "scratch" / "main.py"
+            script.write_text("print('continuous workspace')\n", encoding="utf-8")
 
-            tr = direct_trace.build(run_dir)
-            self.assertTrue(tr["live"])
-            self.assertIsInstance(tr["server_now"], float)
-            self.assertIsNotNone(tr["live_call"])
-            self.assertEqual(tr["live_call"]["index"], 1)
-            self.assertEqual(tr["live_call"]["phase"], "thinking")
-            self.assertNotIn("unexpected_secret", tr["live_call"])
+            tr = trace.build_trace(run_dir)
+            stage_ids = [s["id"] for s in tr["stages"]]
+            self.assertEqual(stage_ids, ["launch", "deploy", "prompt", "observe", "agent"])
             stages = {s["id"]: s for s in tr["stages"]}
-            self.assertEqual(stages["deploy"]["status"], "done")
-            self.assertEqual(stages["prompt"]["status"], "done")
-            self.assertEqual(stages["prompt"]["detail"]["prompt_file"], "direct/prompt.md")
-            self.assertIn("Panda arm", stages["prompt"]["detail"]["prompt_preview"])
+            self.assertEqual(stages["prompt"]["at"], 518.1)
+            self.assertEqual(stages["observe"]["at"], 518.4)
+            self.assertEqual([s["id"] for s in stages["prompt"]["detail"]["sections"]],
+                             ["benchmark", "embodiment", "sensors"])
+            self.assertEqual(trace.run_file(run_dir, "scratch/main.py"), script)
+            with self.assertRaises(PermissionError):
+                trace.run_file(run_dir, "direct/prompt.md")
 
-            # External symlink for direct/live_state.json must be refused.
-            outside_direct = Path(tmp).resolve() / "outside_direct_live.json"
-            outside_direct.write_text(json.dumps({"index": 1, "phase": "thinking", "note": "OUTSIDE"}), encoding="utf-8")
-            (run_dir / "direct" / "live_state.json").unlink()
-            (run_dir / "direct" / "live_state.json").symlink_to(outside_direct)
-            tr_sym_direct = direct_trace.build(run_dir)
-            self.assertIsNone(tr_sym_direct["live_call"])
-            (run_dir / "direct" / "live_state.json").unlink()
-            (run_dir / "direct" / "live_state.json").write_text(json.dumps({"index": 1, "phase": "thinking"}), encoding="utf-8")
-
-            # Once calls.jsonl contains inference #1, stale live_state for index 1 is ignored.
-            (run_dir / "direct" / "calls.jsonl").write_text(json.dumps({
-                "index": 1, "start_step": 0, "observed_steps": [0], "requested_at": 519.0,
-                "api_latency_s": 8.0, "execution_s": 0.5, "output_attempts": 1,
-                "horizon": 3, "executed": [{"row": 0, "step": 1}], "attempts": [],
-            }) + "\n", encoding="utf-8")
-            tr2 = direct_trace.build(run_dir)
-            self.assertIsNone(tr2["live_call"])
+            app = create_app(root)
+            with TestClient(app, base_url="http://127.0.0.1:8770") as client:
+                tools_res = client.get("/api/targets/libero/tools")
+                self.assertEqual(tools_res.status_code, 200)
+                groups = tools_res.json()
+                self.assertIn("move_chunk", groups.get("gripper", []))
+                self.assertEqual(groups.get("code"), ["write_code", "run_code"])
 
 
 if __name__ == "__main__":

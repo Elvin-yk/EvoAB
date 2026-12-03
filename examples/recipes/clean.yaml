@@ -4,7 +4,6 @@ label: Clean baseline
 summary: Three tools with compact results and an initial RGB observation.
 roles:
   main:
-    act: [tools]
     style: compact
     initial_observation: true
     capabilities:

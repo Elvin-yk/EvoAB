@@ -161,12 +161,6 @@ def _runs_trace(bench, args) -> None:
     if args.json:
         _print_json(trace)
         return
-    if trace.get("kind") == "direct":
-        from evoab.apps.workbench.direct_trace import summary_lines
-        print("\n".join(summary_lines(trace)))
-        for line in (trace.get("ending") or {}).get("chain", []):
-            print("  " + line)
-        return
     t0 = trace["t0"] or 0
     clock = lambda t: f"+{int((t or t0) - t0) // 60:02d}:{int((t or t0) - t0) % 60:02d}"  # noqa: E731
     for stage in trace["stages"]:
@@ -315,8 +309,8 @@ def _methods(bench, args) -> None:
         if args.json:
             _print_json(items)
             return
-        _table([[m["id"], "+".join(m["act"]), len(m["roles"]), m["label"], m["file"]] for m in items],
-               ["ID", "ACT", "ROLES", "LABEL", "RECIPE"])
+        _table([[m["id"], ",".join(m.get("capabilities") or ()), len(m["roles"]), m["label"], m["file"]] for m in items],
+               ["ID", "CAPABILITIES", "ROLES", "LABEL", "RECIPE"])
     elif action == "components":
         catalog = bench.components(args.integration)
         if args.json:
@@ -335,7 +329,7 @@ def _methods(bench, args) -> None:
         compiled = compile_recipe(method.recipe, load_integration(args.integration).get_integration_spec(),
                                   base_dir=method.root)
         for name, role in compiled.roles.items():
-            print(f"{name:12} {'+'.join(role.act):18} tools={', '.join(role.selected_tools) or '—'}"
+            print(f"{name:12} tools={', '.join(role.selected_tools) or '—'}"
                   + (f" delegates={', '.join(role.delegates)}" if role.delegates else ""))
         print(f"{method.id}: valid for {args.benchmark or args.integration}")
 
@@ -544,7 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--method", help="Method id from `evoab methods list` (default: the last one launched)")
     p.add_argument("--agent", help="Override the method's entry agent runtime (for example native or codex)")
     p.add_argument("--set", action="append", default=[], metavar="PATH=VALUE",
-                   help="Override a recipe value by dotted path, e.g. --set 'roles.main.action.horizon=[16,32]'")
+                   help="Override a recipe value by dotted path, e.g. --set 'roles.main.capabilities.gripper.options.chunk_horizon=[4,12]'")
     p.set_defaults(handler=_runs_launch)
 
     from evoab.cli import add_target_arguments

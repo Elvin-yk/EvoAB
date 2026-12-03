@@ -1,4 +1,5 @@
-"""Small synchronous client for the session's existing MCP transport."""
+"""Synchronous robot API client used inside continuous code execution sessions."""
+
 from __future__ import annotations
 
 import base64
@@ -58,7 +59,7 @@ class CodeResult:
         return self._fields.feedback
 
     def __str__(self) -> str:
-        """Serialize the complete receipt for printing or saving; open images separately."""
+        """Serialize the complete receipt for printing or saving."""
         return json.dumps({
             "data": self.data,
             "images": [str(path) for path in self.images],
@@ -75,11 +76,7 @@ class ToolCallError(RuntimeError):
 
 
 class Robot:
-    """Connect to the current episode; each call waits for completed feedback.
-
-    Use as a context manager. Variables belong to this Python process, while the
-    robot episode and scratch files belong to the outer session.
-    """
+    """Connect to the current episode; each call waits for completed feedback."""
 
     def __init__(self, url: str | None = None, *, image_dir: str | Path | None = None):
         self._url = url or os.environ["EVOAB_CODE_URL"]
@@ -111,9 +108,11 @@ class Robot:
             raise RuntimeError("Robot client is closed; do not replay an uncertain action")
         request_id = uuid4().hex
         try:
-            response = self._http.post(self._url, json={
-                "jsonrpc": "2.0", "id": request_id, "method": method, "params": params,
-            }, headers={"Accept": "application/json"})
+            response = self._http.post(
+                self._url,
+                json={"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+                headers={"Accept": "application/json"},
+            )
             response.raise_for_status()
             body = response.json()
             if body.get("id") != request_id or "result" not in body:
@@ -136,7 +135,8 @@ class Robot:
             if block["type"] == "image":
                 raw = base64.b64decode(block["data"], validate=True)
                 suffix = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(
-                    block["mimeType"], ".img")
+                    block["mimeType"], ".img"
+                )
                 self._image_dir.mkdir(parents=True, exist_ok=True)
                 path = self._image_dir / (hashlib.sha256(raw).hexdigest() + suffix)
                 path.write_bytes(raw)

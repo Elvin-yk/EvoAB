@@ -6,19 +6,21 @@
     "capture_scene", "view_env_state", "get_robot_status", "locate",
     "list_skills", "read_skill", "tool_status",
   ]);
-  const ACT_TOOLS = new Set(["move", "grasp", "release", "hold", "actor_act", "wait_for_tool", "cancel_tool"]);
-
-  function nearestDirectImages(trace, targetStep) {
-    const frames = trace.frames || [];
-    let best = null;
-    for (const f of frames) {
-      if (f.images && Object.keys(f.images).length) {
-        if (f.step <= targetStep) best = f;
-        else if (!best) { best = f; break; }
-      }
-    }
-    return best ? Object.values(best.images) : [];
-  }
+  const ACT_TOOLS = new Set([
+    "move", "move_chunk", "check_move_feasibility", "grasp", "release", "hold",
+    "actor_act", "wait_for_tool", "cancel_tool",
+  ]);
+  const PROMPT_SECTION_CN = {
+    benchmark: "1. Benchmark 提示词",
+    embodiment: "2. 本体提示词",
+    sensors: "3. 传感器提示词",
+    tools: "4. 已启用工具说明",
+  };
+  const CHUNK_REP_CN = {
+    abs_eef: "末端绝对位姿 (abs_eef)",
+    delta_eef: "末端增量 (delta_eef)",
+    joint_abs: "绝对关节角 (joint_abs)",
+  };
 
   function nearestAgentImages(trace, targetTime) {
     const frames = trace.frames || [];
@@ -36,19 +38,20 @@
     return `[${values.map((v) => (typeof v === "number" ? v.toFixed(digits) : String(v))).join(", ")}]`;
   }
 
-  function shortAttemptReason(attempt) {
-    if (attempt.error) {
-      const msg = String(attempt.error).replace(/\s+/g, " ").trim();
-      return msg.length > 76 ? `${msg.slice(0, 75)}…` : msg;
+  function codePathFromArgs(args) {
+    const raw = typeof args?.path === "string" && args.path.trim() ? args.path.trim() : "main.py";
+    return raw.replace(/^\/+/, "");
+  }
+
+  function writeCodePreview(args) {
+    const mode = args?.mode || "write";
+    if (mode === "edit" && (args?.old_text != null || args?.new_text != null || args?.code != null)) {
+      const oldLines = String(args.old_text || "").split("\n").map((l) => `- ${l}`);
+      const newLines = String(args.new_text ?? args.code ?? "").split("\n").map((l) => `+ ${l}`);
+      return [...oldLines, ...newLines].join("\n").trim() || null;
     }
-    const map = {
-      error: "接口请求出错",
-      tool_calls: "返回工具调用",
-      stop: "正常结束",
-      length: "输出被截断（length）",
-      content_filter: "内容过滤",
-    };
-    return map[attempt.finish_reason] || attempt.finish_reason || "完成";
+    const text = String(args?.code ?? args?.new_text ?? "").trim();
+    return text || null;
   }
 
   function toolSummaryLine(call) {
@@ -75,6 +78,14 @@
       if (Array.isArray(pos)) return `move · 移至 ${formatVec(pos, 3)}${g}`;
       return `move · 机械臂移动${g}`;
     }
+    if (name === "move_chunk") {
+      const rows = Array.isArray(args.actions) ? args.actions.length : (call.robot?.executed_rows ?? null);
+      const rep = call.robot?.representation;
+      const parts = [rows != null ? `${rows} 步动作块` : "动作块"];
+      if (rep) parts.push(rep);
+      return `move_chunk · ${parts.join(" · ")}`;
+    }
+    if (name === "check_move_feasibility") return "check_move_feasibility · 校验运动学可行性";
     if (name === "grasp") return "grasp · 闭合夹爪抓取";
     if (name === "release") return "release · 张开夹爪释放";
     if (name === "hold") return `hold · 保持当前位姿${args.steps ? ` (${args.steps} 步)` : ""}`;
@@ -83,9 +94,16 @@
       const sub = String(rawSub).trim();
       return sub ? `actor_act · ${sub.slice(0, 44)}` : "actor_act · 执行底层动作策略";
     }
-    if (name === "run_program") {
+    if (name === "write_code") {
+      const modeLabel = ({ write: "写入", append: "追加至", edit: "局部修改" })[args.mode || "write"] || "编辑";
+      return `write_code · ${modeLabel} ${codePathFromArgs(args)}`;
+    }
+    if (name === "run_code") {
+      const target = args.entry
+        ? `${args.entry}()`
+        : (args.path ? codePathFromArgs(args) : (args.code ? "内联片段" : "main.py"));
       const n = (call.nested || []).length;
-      return n ? `run_program · 运行控制脚本 · 含 ${n} 次机器人调用` : "run_program · 运行控制脚本";
+      return n ? `run_code · 运行 ${target} · 含 ${n} 次机器人调用` : `run_code · 运行 ${target}`;
     }
     if (name === "finish") {
       const status = args.status || (args.success === false ? "failed" : "success");
@@ -97,8 +115,20 @@
   function buildRobotFacts(robot) {
     if (!robot) return [];
     const facts = [];
-    if (robot.steps_executed != null) facts.push({ k: "执行步数", v: `${robot.steps_executed} 步` });
+    if (robot.representation) {
+      facts.push({ k: "动作表示", v: CHUNK_REP_CN[robot.representation] || String(robot.representation) });
+    }
+    if (robot.executed_rows != null && robot.requested_rows != null) {
+      facts.push({
+        k: "动作块",
+        v: `${robot.executed_rows}/${robot.requested_rows} 步`,
+        tone: robot.executed_rows < robot.requested_rows ? "warn" : "ok",
+      });
+    } else if (robot.steps_executed != null) {
+      facts.push({ k: "执行步数", v: `${robot.steps_executed} 步` });
+    }
     if (robot.native_steps != null) facts.push({ k: "累计步数", v: `${robot.native_steps}` });
+    if (robot.safety_clamped) facts.push({ k: "安全限幅", v: "触发步长限制", tone: "warn" });
     if (robot.pose_reached != null) {
       facts.push({ k: "到达目标", v: robot.pose_reached ? "是" : "否", tone: robot.pose_reached ? "ok" : "warn" });
     }
@@ -111,6 +141,22 @@
     const kv = [];
     const args = call.arguments && typeof call.arguments === "object" ? call.arguments : {};
     const robot = call.robot || {};
+    if (call.name === "move_chunk") {
+      if (args.note) kv.push(["动作意图", String(args.note)]);
+      if (Array.isArray(args.actions)) kv.push(["规划步数", `${args.actions.length} 步`]);
+    }
+    if (call.name === "write_code") {
+      kv.push(["工作区文件", `scratch/${codePathFromArgs(args)}`]);
+      const modeLabel = ({ write: "覆盖写入 (write)", append: "增量追加 (append)", edit: "局部替换 (edit)" })[args.mode || "write"] || String(args.mode || "write");
+      kv.push(["修改方式", modeLabel]);
+    }
+    if (call.name === "run_code") {
+      const target = args.entry
+        ? `${codePathFromArgs(args)} :: ${args.entry}()`
+        : (args.path ? `scratch/${codePathFromArgs(args)}` : (args.code ? "内联代码片段" : "scratch/main.py"));
+      kv.push(["执行目标", target]);
+      kv.push(["会话状态", args.reset ? "已重置命名空间" : "持续保留变量与连接"]);
+    }
     if (args.query || args.target || args.object) kv.push(["目标对象", String(args.query || args.target || args.object)]);
     if (Array.isArray(args.position || args.target_position)) {
       kv.push(["目标位姿", formatVec(args.position || args.target_position, 3)]);
@@ -132,7 +178,7 @@
     if (call.queue_wait_s != null && call.queue_wait_s > 0.01) {
       kv.push(["排队等待", secsShort(call.queue_wait_s)]);
     }
-    if (!kv.length && Object.keys(args).length && args.script == null) {
+    if (!kv.length && Object.keys(args).length && args.code == null && args.actions == null) {
       const compact = Object.entries(args).slice(0, 4).map(([k, v]) =>
         [k, typeof v === "string" ? (v.length > 100 ? `${v.slice(0, 99)}…` : v) : JSON.stringify(v)]);
       kv.push(...compact);
@@ -142,8 +188,6 @@
 
   function clockOffsetFor(trace) {
     if (!trace || typeof trace.server_now !== "number") return 0;
-    // Pin client-vs-server offset once per trace snapshot so 1s ticks keep advancing
-    // smoothly even between trace fetches or if a poll is slow.
     if (typeof trace._clockOffset !== "number") {
       trace._clockOffset = Date.now() / 1000 - trace.server_now;
     }
@@ -217,8 +261,8 @@
       };
     }
     const deploy = stageById(trace, "deploy");
-    const observe = stageById(trace, "observe");
     const prompt = stageById(trace, "prompt");
+    const observe = stageById(trace, "observe");
     if (deploy?.status === "running") {
       const img = deploy.detail?.image;
       return {
@@ -229,62 +273,22 @@
         prefix: "已耗时 ",
       };
     }
-    if (observe?.status === "running") {
+    if (prompt?.status === "running") {
       return {
-        short: "采集初始观测",
-        headline: `初始化中：正在复位 ${runTarget(run)} 场景并采集 Step 0 画面`,
-        detail: "环境服务已就绪，正在渲染并采集初始多视角图像与机械臂本体状态。",
+        short: "组装提示词与工具",
+        headline: "初始化中：正在组装三层系统提示词与工具清单",
+        detail: "正在按 Benchmark / 本体 / 传感器三层结构组装静态提示词，并绑定已启用的工具。",
         since: deploy?.end || run.started_at,
         prefix: "已耗时 ",
       };
     }
-    if (prompt?.status === "running") {
+    if (observe?.status === "running") {
       return {
-        short: "组装提示词与工具",
-        headline: "初始化中：正在组装系统提示词与工具清单",
-        detail: "正在注入任务指令、初始观测与可用机器人工具定义。",
-        since: observe?.at || run.started_at,
+        short: "采集 Step 0 初始观测",
+        headline: `初始化中：正在采集 ${runTarget(run)} Step 0 初始观测`,
+        detail: "提示词与工具已就绪，正在采集 Step 0 多视角相机画面与机械臂初始位姿。",
+        since: prompt?.at || deploy?.end || run.started_at,
         prefix: "已耗时 ",
-      };
-    }
-    if (trace?.kind === "direct") {
-      const lc = trace.live_call;
-      const doneCalls = (trace.calls || []).length;
-      if (lc) {
-        const model = lc.model || trace.policy?.model?.model || run.model || "模型";
-        if (lc.phase === "executing") {
-          return {
-            short: `推理 #${lc.index} · 执行 ${lc.executed_steps || 0}/${lc.horizon || "?"} 步`,
-            headline: `运行中：推理 #${lc.index} · 正在执行动作块（${lc.executed_steps || 0}/${lc.horizon || "?"} 步）`,
-            detail: lc.note ? `模型意图：${lc.note}` : "正在按控制频率向仿真器发送连续动作指令。",
-            since: lc.execution_started_at || lc.started_at,
-            prefix: "执行中 ",
-          };
-        }
-        if (lc.phase === "retrying") {
-          return {
-            short: `推理 #${lc.index} · 修复重试 ${lc.attempt}/${lc.max_attempts}`,
-            headline: `运行中：推理 #${lc.index} · 正在修复重试（第 ${lc.attempt}/${lc.max_attempts} 次）`,
-            detail: lc.last_error ? `上次输出未通过校验：${String(lc.last_error).slice(0, 140)}` : "正在重新请求合法动作块。",
-            since: lc.attempt_started_at || lc.started_at,
-            prefix: "已等待 ",
-          };
-        }
-        return {
-          short: `推理 #${lc.index} · 等待模型`,
-          headline: `运行中：推理 #${lc.index} · 正在等待 ${model} 预测动作块`,
-          detail: lc.observed_steps?.length
-            ? `已发送历史观测帧 [${lc.observed_steps.join(", ")}]，等待返回动作块。`
-            : "已发送当前多视角观测与本体状态，等待模型返回动作块。",
-          since: lc.attempt_started_at || lc.started_at,
-          prefix: "已等待 ",
-        };
-      }
-      return {
-        short: `已完成 ${doneCalls} 轮推理`,
-        headline: `运行中：已完成 ${doneCalls} 轮推理 · ${trace.totals?.steps || 0} 控制步`,
-        detail: "正在采集最新观测并准备下一轮视觉闭环推理。",
-        since: null,
       };
     }
 
@@ -355,7 +359,7 @@
         short: `第 ${n} 轮 · 等待模型响应`,
         headline: `运行中：第 ${n} 轮 · 正在等待 ${model} 响应`,
         detail: n === 1
-          ? "已将系统提示词、任务指令、初始多视角画面与工具清单发给模型，等待首字返回。"
+          ? "已将三层系统提示词、用户任务指令、工具清单与初始观测发给模型，等待首字返回。"
           : `已完成前 ${doneRounds} 轮调用，正在等待第 ${n} 轮模型决策。`,
         since: liveRound.model_started_at || liveRound.started_at,
         prefix: "已等待 ",
@@ -365,9 +369,9 @@
       short: doneRounds ? `已完成 ${doneRounds} 轮 · 准备下一轮` : "正在启动第 1 轮模型请求",
       headline: doneRounds
         ? `运行中：已完成 ${doneRounds} 轮模型调用，正在准备第 ${doneRounds + 1} 轮请求`
-        : `运行中：提示词与工具已就绪，正在发起第 1 轮模型请求`,
+        : "运行中：提示词、工具与初始观测已就绪，正在发起第 1 轮模型请求",
       detail: "页面每秒级自动同步最新画面、模型思考与工具调用状态。",
-      since: prompt?.at || trace?.t0 || run.started_at,
+      since: observe?.at || prompt?.at || trace?.t0 || run.started_at,
       prefix: "已耗时 ",
     };
   }
@@ -375,12 +379,10 @@
   function buildStartupTimelineItems(run, trace, isActuallyLive, completedCount, clockOffset, { toolsActive = false } = {}) {
     const items = [];
     const deploy = stageById(trace, "deploy");
-    const observe = stageById(trace, "observe");
     const prompt = stageById(trace, "prompt");
+    const observe = stageById(trace, "observe");
     const depDetail = deploy?.detail || {};
     const exp = depDetail.expected || {};
-    const isDirect = trace.kind === "direct";
-    const policy = trace.policy || {};
 
     // 1. Environment container / service startup
     const deployRunning = deploy?.status === "running" && isActuallyLive;
@@ -447,76 +449,27 @@
       },
     });
 
-    // 2. Initial observation capture (Step 0)
-    if (observe && (observe.status === "done" || (observe.status === "running" && isActuallyLive))) {
-      const obsRunning = observe.status === "running" && isActuallyLive;
-      const cams = observe.detail?.cameras || Object.keys(observe.frame?.cameras || observe.frame?.images || {});
-      const poseText = formatArmPoseSummary(observe.frame?.arms);
-      const thumbs = observe.frame?.cameras
-        ? Object.values(observe.frame.cameras).slice(0, 3)
-        : observe.frame?.images
-          ? Object.values(observe.frame.images).slice(0, 3)
-          : null;
-      const obsKV = [];
-      if (cams.length) obsKV.push(["相机视角", cams.join(" · ")]);
-      if (poseText) obsKV.push(["初始位姿", poseText]);
-      items.push({
-        id: "s-observe",
-        kind: "step",
-        work: !obsRunning && completedCount > 0,
-        live: obsRunning,
-        icon: obsRunning ? "spinner" : "eye",
-        gutterTone: obsRunning ? "accent" : "green",
-        timeAt: observe.at,
-        stepNum: 0,
-        summary: obsRunning ? "正在复位场景并采集 Step 0 初始观测…" : "采集 Step 0 初始观测",
-        meta: !obsRunning && cams.length ? `${cams.length} 路相机` : null,
-        liveSince: obsRunning ? (deploy?.end || trace.t0) : null,
-        livePrefix: "已耗时 ",
-        detail: !obsRunning ? {
-          kv: obsKV.length ? obsKV : null,
-          thumbs: thumbs?.length ? thumbs : null,
-          actions: observe.file ? [{ label: "查看初始观测 JSON", onClick: () => openFileModal(run, observe.file) }] : null,
-        } : null,
-      });
-    }
-
-    // 3. Prompt & Tools assembly — transparent immediately once on disk!
+    // 2. Three-layer static prompt & tools assembly (BEFORE Step 0 observation)
     if (prompt && (prompt.status === "done" || (prompt.status === "running" && isActuallyLive))) {
       const promptRunning = prompt.status === "running" && isActuallyLive;
       const pd = prompt.detail || {};
       const toolNames = pd.tool_names || [];
       const toolCount = pd.tool_count || (trace.rounds?.[0]?.context?.tools) || 0;
-      const promptFile = pd.prompt_file || (isDirect ? "direct/prompt.md" : "effective_prompt.md");
+      const sections = Array.isArray(pd.sections) ? pd.sections : [];
+      const promptFile = pd.prompt_file || "effective_prompt.md";
       const metaParts = [];
-      if (isDirect) {
-        if (policy.representation) metaParts.push(policy.representation);
-        if (policy.control_hz) metaParts.push(`${policy.control_hz} Hz`);
-      } else if (toolCount) {
-        metaParts.push(`${toolCount} 个工具`);
-      }
+      if (sections.length) metaParts.push(`${sections.length} 层提示词`);
+      if (toolCount) metaParts.push(`${toolCount} 个工具`);
       if (pd.prompt_chars) metaParts.push(fmtChars(pd.prompt_chars));
 
       const promptKV = [];
       const activeInstr = trace.instruction || run.instruction;
       if (activeInstr) {
-        promptKV.push([run.custom_instruction ? "自定义指令" : "任务指令", activeInstr]);
+        promptKV.push([run.custom_instruction ? "用户输入指令" : "任务指令", activeInstr]);
       }
-      if (run.custom_instruction && (trace.default_instruction || run.default_instruction)) {
-        promptKV.push(["场景原指令", trace.default_instruction || run.default_instruction]);
-      }
-      if (isDirect) {
-        promptKV.push(["动作表示", ({ abs_eef: "末端绝对位姿 (abs_eef)", delta_eef: "末端增量 (delta_eef)" })[policy.representation] || policy.representation_label || "Direct"]);
-        if (Array.isArray(policy.horizon)) promptKV.push(["动作块长度", `${policy.horizon.join("–")} 步`]);
-        if (policy.history_length) promptKV.push(["历史窗口", `${policy.history_length} 帧 · 步长 ${policy.history_stride || 1}`]);
-      } else {
-        const modelName = trace.model || run.model;
-        if (modelName) {
-          promptKV.push(["推理模型", `${modelName}${run.reasoning_effort ? ` · 思考 ${effortLabel(run.reasoning_effort)}` : ""}`]);
-        }
-        if (pd.initial_cameras?.length) {
-          promptKV.push(["首轮附图", pd.initial_cameras.join(" · ")]);
-        }
+      const modelName = trace.model || run.model;
+      if (modelName) {
+        promptKV.push(["推理模型", `${modelName}${run.reasoning_effort ? ` · 思考 ${effortLabel(run.reasoning_effort)}` : ""}`]);
       }
       if (pd.prompt_chars) {
         promptKV.push(["提示词规模", `${fmtInt(pd.prompt_chars)} 字符${pd.prompt_lines ? ` · ${fmtInt(pd.prompt_lines)} 行` : ""}`]);
@@ -524,14 +477,10 @@
 
       const fileLabels = {
         "effective_prompt.md": "查看完整 Prompt",
-        "direct/prompt.md": "查看完整 Prompt",
+        "prompt_sections.json": "三层结构 JSON",
         "tools.json": "查看工具定义",
-        "direct/policy.json": "策略配置",
-        "robot_resources.json": "机器人资源",
-        "initial_observation.json": "初始观测 JSON",
       };
       const fileList = (prompt.files || []).filter((f) => f !== "initial_observation.json");
-      if (isDirect && !fileList.length) fileList.push("direct/prompt.md", "direct/policy.json");
       const promptActions = fileList.slice(0, 4).map((f) => ({
         label: fileLabels[f] || f,
         onClick: () => openFileModal(run, f),
@@ -546,14 +495,47 @@
         icon: promptRunning ? "spinner" : "doc",
         gutterTone: promptRunning ? "accent" : "green",
         timeAt: prompt.at,
-        summary: promptRunning ? "正在组装系统提示词与工具清单…" : "组装提示词与工具",
+        summary: promptRunning ? "正在组装三层系统提示词与工具清单…" : "组装提示词与工具",
         meta: !promptRunning && metaParts.length ? metaParts.join(" · ") : null,
+        liveSince: promptRunning ? (deploy?.end || trace.t0) : null,
+        livePrefix: "已耗时 ",
         badge: run.custom_instruction ? { text: "自定义指令", tone: "accent" } : null,
         detail: !promptRunning ? {
           kv: promptKV.length ? promptKV : null,
-          promptPreview: pd.prompt_preview || null,
-          toolChips: !isDirect && toolNames.length ? toolNames : null,
+          promptSections: sections.length ? sections : null,
+          promptPreview: !sections.length ? (pd.prompt_preview || null) : null,
+          toolChips: toolNames.length ? toolNames : null,
           actions: promptActions.length ? promptActions : (promptFile ? [{ label: "查看完整 Prompt", onClick: () => openFileModal(run, promptFile) }] : null),
+        } : null,
+      });
+    }
+
+    // 3. Initial observation capture (Step 0, AFTER prompt & tools assembly)
+    if (observe && (observe.status === "done" || (observe.status === "running" && isActuallyLive))) {
+      const obsRunning = observe.status === "running" && isActuallyLive;
+      const cams = observe.detail?.cameras || Object.keys(observe.frame?.cameras || {});
+      const poseText = formatArmPoseSummary(observe.frame?.arms);
+      const thumbs = observe.frame?.cameras ? Object.values(observe.frame.cameras).slice(0, 3) : null;
+      const obsKV = [];
+      if (cams.length) obsKV.push(["相机视角", cams.join(" · ")]);
+      if (poseText) obsKV.push(["初始位姿", poseText]);
+      items.push({
+        id: "s-observe",
+        kind: "step",
+        work: !obsRunning && completedCount > 0,
+        live: obsRunning,
+        icon: obsRunning ? "spinner" : "eye",
+        gutterTone: obsRunning ? "accent" : "green",
+        timeAt: observe.at,
+        stepNum: 0,
+        summary: obsRunning ? "正在采集 Step 0 初始观测…" : "采集 Step 0 初始观测",
+        meta: !obsRunning && cams.length ? `${cams.length} 路相机` : null,
+        liveSince: obsRunning ? (prompt?.at || deploy?.end || trace.t0) : null,
+        livePrefix: "已耗时 ",
+        detail: !obsRunning ? {
+          kv: obsKV.length ? obsKV : null,
+          thumbs: thumbs?.length ? thumbs : null,
+          actions: observe.file ? [{ label: "查看初始观测 JSON", onClick: () => openFileModal(run, observe.file) }] : null,
         } : null,
       });
     }
@@ -561,233 +543,7 @@
     return items;
   }
 
-  // ── Direct Control projection ────────────────────────────────────────────
-  function projectDirectTimeline(run, trace, uiState) {
-    const items = [];
-    const policy = trace.policy || {};
-    const calls = trace.calls || [];
-    const firstArm = (policy.arms || []).length > 1 ? (Stage.arm || policy.arms[0]) : null;
-    const isJoint = policy.representation === "joint" || (policy.columns || [])[0]?.startsWith("j");
-    const isActuallyLive = isLive(run) && Boolean(trace.live);
-    const clockOffset = clockOffsetFor(trace);
-
-    // 1. Transparent startup milestones (container, Step 0 observation, Direct prompt)
-    if (trace.stages?.length) {
-      items.push(...buildStartupTimelineItems(run, trace, isActuallyLive, calls.length, clockOffset));
-    } else {
-      const startupKV = [
-        ["动作表示", ({ abs_eef: "末端绝对位姿 (abs_eef)", delta_eef: "末端增量 (delta_eef)" })[policy.representation] || policy.representation_label || "Direct"],
-        ["动作块长度", Array.isArray(policy.horizon) ? policy.horizon.join("–") + " 步" : "—"],
-        ["历史窗口", policy.history_length ? `${policy.history_length} 帧 · 步长 ${policy.history_stride || 1}` : "—"],
-        ["控制频率", policy.control_hz ? `${policy.control_hz} Hz` : "—"],
-      ];
-      if (run.custom_instruction) startupKV.unshift(["指令来源", "用户自定义（--instruction）"]);
-      items.push({
-        id: "d-start",
-        timeSep: trace.t0 ? fmtHourMin(trace.t0) : null,
-        kind: "step",
-        work: false,
-        icon: "bell",
-        stepNum: 0,
-        summary: `启动 ${runTarget(run)} 场景容器${run.custom_instruction ? "，注入自定义指令" : ""}`,
-        meta: policy.control_hz ? `${policy.control_hz} Hz` : null,
-        detail: {
-          kv: startupKV,
-          actions: [
-            { label: "查看完整提示词", onClick: () => openFileModal(run, "direct/prompt.md") },
-            { label: "策略配置", onClick: () => openFileModal(run, "direct/policy.json") },
-          ],
-        },
-      });
-    }
-
-    // 2. Each inference call
-    calls.forEach((c, idx) => {
-      const executed = c.executed || [];
-      const repairs = Math.max(0, (c.output_attempts || 1) - 1);
-      const badge = c.safe_hold
-        ? { text: "原地保持", tone: "red" }
-        : (!executed.length && c.error)
-          ? { text: "推理失败", tone: "red" }
-          : repairs > 0
-            ? { text: `自动修复 ${repairs} 次`, tone: "warn" }
-            : c.safety_clamped
-              ? { text: "安全限幅", tone: "warn" }
-              : null;
-
-      const facts = [
-        { k: "动作步数", v: executed.length ? `${executed.length} 步 (${c.start_step}→${c.end_step})` : "未执行", tone: executed.length ? "" : "err" },
-        { k: "API 耗时", v: secsShort(c.api_latency_s) },
-        { k: "物理执行", v: secsShort(c.execution_s) },
-      ];
-      if (c.usage?.total_tokens != null) facts.push({ k: "Tokens", v: fmtTokens(c.usage.total_tokens) });
-      if (c.safety_clamped) facts.push({ k: "安全限幅", v: "触发幅度限制", tone: "warn" });
-      if (c.safe_hold) facts.push({ k: "原地保持", v: "无合法动作块", tone: "err" });
-
-      const attempts = (c.attempts || []).map((a, aIdx) => {
-        const isLast = aIdx === (c.attempts || []).length - 1;
-        const ok = !a.error && a.finish_reason !== "error" && (isLast ? executed.length > 0 : false);
-        const text = a.error || a.finish_reason === "error"
-          ? `尝试 ${a.attempt} · ${shortAttemptReason(a)}`
-          : ok
-            ? `尝试 ${a.attempt} · 通过校验并执行 ${executed.length} 步动作块`
-            : `尝试 ${a.attempt} · ${shortAttemptReason(a)}`;
-        return { tone: (a.error || a.finish_reason === "error") ? "err" : ok ? "ok" : "", text, dur: secsShort(a.latency_s) };
-      });
-
-      const execByRow = new Map(executed.map((e) => [e.row, e]));
-      const targets = c.targets || [];
-      let table = null;
-      if (!isJoint && targets.length) {
-        const rows = targets.map((rawTarget, rIdx) => {
-          const t = firstArm ? rawTarget?.[firstArm] : rawTarget;
-          if (!Array.isArray(t) || t.length < 3) return null;
-          const e = execByRow.get(rIdx);
-          const m = (firstArm ? e?.measured?.arms?.[firstArm] : e?.measured)?.ee_pos;
-          const errMm = m ? Math.hypot(t[0] - m[0], t[1] - m[1], t[2] - m[2]) * 1000 : null;
-          return {
-            step: e ? e.step : `r${rIdx + 1}`,
-            x: Number(t[0]).toFixed(3),
-            y: Number(t[1]).toFixed(3),
-            z: Number(t[2]).toFixed(3),
-            g: t[7] != null ? Number(t[7]).toFixed(2) : "—",
-            err: errMm != null ? `${errMm.toFixed(1)}mm` : "—",
-            clamped: Boolean(c.clamped?.[rIdx]),
-          };
-        }).filter(Boolean);
-        if (rows.length) table = { headers: ["Step", "X (m)", "Y (m)", "Z (m)", "Grip", "误差"], rows };
-      }
-
-      const thumbs = nearestDirectImages(trace, c.end_step ?? c.start_step ?? 0);
-      items.push({
-        id: `d-call-${c.index}`,
-        kind: "step",
-        work: false,
-        icon: "bolt",
-        gutterTone: c.safe_hold || (!executed.length && c.error) ? "red" : "accent",
-        stepNum: c.end_step ?? c.start_step ?? 0,
-        lead: `推理 #${c.index}`,
-        tail: executed.length
-          ? ` · ${c.tool || "action"} · 执行 ${executed.length} 步 (${c.start_step}→${c.end_step})`
-          : ` · 推理未执行 (${c.error ? "异常" : "空动作"})`,
-        meta: secsShort(c.api_latency_s),
-        badge,
-        note: c.note ? `"${c.note}"` : (c.error ? String(c.error).slice(0, 96) : null),
-        detail: {
-          facts,
-          attempts: attempts.length ? attempts : null,
-          table,
-          thumbs: thumbs.slice(0, 3),
-          actions: [
-            { label: "完整请求与回复", onClick: () => openInferenceModal(run, trace, idx) },
-          ],
-        },
-      });
-
-      const next = calls[idx + 1];
-      if (next) {
-        const obs = (next.observed_steps || []).join(", ");
-        items.push({
-          id: `d-wait-${c.index}`,
-          kind: "step",
-          work: true,
-          icon: "clock",
-          stepNum: next.start_step ?? c.end_step ?? 0,
-          summary: obs ? `采集历史窗口帧 [${obs}] 并等待模型推理` : "等待下一轮视觉闭环推理",
-          meta: `物理 ${secsShort(c.execution_s)} · 等待 ${secsShort(next.api_latency_s)}`,
-        });
-      }
-    });
-
-    // 3. Ending milestone & VLM verification card
-    if (trace.ending) {
-      const chain = trace.ending.chain || [];
-      const v = trace.ending.verification;
-      if (v && ((v.status === "completed" && v.backend === "vlm") || v.status === "failed")) {
-        items.push({
-          id: "d-verdict",
-          kind: "verdict",
-          work: false,
-          icon: "shield",
-          gutterTone: v.result === "success" ? "green" : v.status === "failed" ? "red" : "amber",
-          stepNum: trace.totals?.steps ?? 0,
-          verification: v,
-        });
-      }
-      items.push({
-        id: "d-end",
-        timeSep: trace.t_end ? fmtHourMin(trace.t_end) : null,
-        kind: "post",
-        work: false,
-        icon: "flag",
-        gutterTone: run.status === "success" ? "green" : run.status === "error" ? "red" : "amber",
-        stepNum: trace.totals?.steps ?? 0,
-        dest: "运行摘要",
-        preview: chain.join("\n") || "运行已结束。",
-      });
-    } else if (isActuallyLive) {
-      const lc = trace.live_call;
-      const anyStartupActive = items.some((it) => it.live);
-      if (lc) {
-        const modelName = lc.model || policy.model?.model || run.model || "模型";
-        if (lc.phase === "executing") {
-          items.push({
-            id: `d-live-${lc.index}`,
-            kind: "live_activity",
-            work: false,
-            live: true,
-            icon: "spinner",
-            gutterTone: "accent",
-            stepNum: lc.current_step ?? lc.start_step ?? 0,
-            lead: `推理 #${lc.index}`,
-            tail: ` · 正在执行动作块（${lc.executed_steps || 0}/${lc.horizon || "?"} 步）`,
-            badge: lc.api_latency_s != null ? { text: `API ${secsShort(lc.api_latency_s)}`, tone: "ok" } : { text: "执行中", tone: "accent" },
-            liveSince: lc.execution_started_at || lc.started_at,
-            livePrefix: "执行中 ",
-            subtext: lc.note ? `模型意图：${lc.note}` : `从第 ${lc.start_step ?? 0} 步开始连续控制执行…`,
-          });
-        } else {
-          const retrying = lc.phase === "retrying";
-          items.push({
-            id: `d-live-${lc.index}`,
-            kind: "live_activity",
-            work: false,
-            live: true,
-            icon: "spinner",
-            gutterTone: retrying ? "amber" : "accent",
-            stepNum: lc.start_step ?? 0,
-            lead: `推理 #${lc.index}`,
-            tail: retrying
-              ? ` · 输出校验修复重试（第 ${lc.attempt}/${lc.max_attempts} 次）`
-              : ` · 正在等待 ${modelName} 预测动作块`,
-            badge: retrying ? { text: "重试中", tone: "warn" } : { text: "推理中", tone: "accent" },
-            liveSince: lc.attempt_started_at || lc.started_at,
-            livePrefix: "已等待 ",
-            retryText: retrying && lc.last_error ? `上次回复未通过校验：${String(lc.last_error).slice(0, 140)}` : null,
-            subtext: lc.observed_steps?.length
-              ? `已发送历史观测帧 [${lc.observed_steps.join(", ")}] 与本体状态，等待模型输出 ${lc.tool || "action"} 动作块…`
-              : "已发送当前多视角画面与本体状态，等待模型返回动作块…",
-          });
-        }
-      } else if (!anyStartupActive) {
-        items.push({
-          id: "d-live",
-          kind: "live_activity",
-          work: false,
-          live: true,
-          icon: "spinner",
-          gutterTone: "accent",
-          lead: calls.length ? `已完成 ${calls.length} 轮推理` : "准备第 1 轮视觉闭环推理",
-          tail: ` · 当前 ${trace.totals?.steps || 0} 控制步`,
-          liveSince: trace.t0,
-          livePrefix: "已耗时 ",
-        });
-      }
-    }
-    return items;
-  }
-
-  // ── Agent Runs projection (tools & code & teams) ─────────────────────────
+  // ── Unified Agent Timeline Projection ────────────────────────────────────
   function projectAgentTimeline(run, trace, uiState) {
     const items = [];
     const callsById = new Map((trace.calls || []).map((c) => [c.call_id, c]));
@@ -801,7 +557,6 @@
       toolsActive: liveRound?.phase === "executing_tools" && Boolean(liveRound.calls?.length),
     }));
 
-    // Flatten completed round items into raw semantic records, then group consecutive observe/act calls.
     const rawEntries = [];
     for (const r of completedRounds) {
       const textParts = (r.output || [])
@@ -857,8 +612,6 @@
         if (!c) continue;
         const callTime = c.finished_at || c.started_at || c.issued_at || r.finished_at;
         const thumbs = nearestAgentImages(trace, callTime).slice(0, 3);
-        const isScript = c.name === "run_program" || c.executor === "script"
-          || (c.nested && c.nested.length > 0) || c.arguments?.script != null || c.arguments?.code != null;
 
         if (c.name === "finish") {
           const reason = c.arguments?.summary || c.arguments?.reason || c.arguments?.message || "";
@@ -882,19 +635,58 @@
           continue;
         }
 
-        if (isScript) {
-          const code = c.arguments?.script || c.arguments?.code || (typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments, null, 2));
+        if (c.name === "write_code") {
+          const path = codePathFromArgs(c.arguments);
+          const mode = c.arguments?.mode || "write";
+          const modeLabel = ({ write: "写入", append: "追加至", edit: "局部修改" })[mode] || mode;
+          const code = writeCodePreview(c.arguments);
+          const kv = buildRobotKV(c);
+          rawEntries.push({
+            rawKind: "standalone",
+            item: {
+              id: `a-call-${cid}`,
+              kind: "step",
+              work: false,
+              icon: "code",
+              gutterTone: c.success === false ? "red" : "accent",
+              timeAt: callTime,
+              lead: "write_code",
+              tail: ` · ${modeLabel} ${path}`,
+              meta: secsShort(c.duration_s),
+              badge: c.success === false ? { text: "语法错误", tone: "red" } : { text: mode, tone: "step" },
+              detail: {
+                kv: kv.length ? kv : null,
+                code,
+                actions: [
+                  { label: `查看脚本 (scratch/${path})`, onClick: () => openFileModal(run, `scratch/${path}`) },
+                  { label: `查看第 ${r.index + 1} 轮完整记录`, onClick: () => openRoundModal(run, trace, r.index) },
+                ],
+              },
+            },
+          });
+          continue;
+        }
+
+        if (c.name === "run_code" || c.executor === "script" || (c.nested && c.nested.length > 0)) {
+          const args = c.arguments && typeof c.arguments === "object" ? c.arguments : {};
+          const code = args.code ? String(args.code).trim() : null;
+          const path = !args.code || args.path ? codePathFromArgs(args) : null;
           const nested = c.nested || [];
           const facts = [];
           if (nested.length) facts.push({ k: "子调用", v: nested.map((n) => n.name).join(" → ") });
           if (c.duration_s != null) facts.push({ k: "耗时", v: secsShort(c.duration_s) });
-          if (c.success === false) facts.push({ k: "状态", v: "脚本执行失败", tone: "err" });
+          if (args.reset) facts.push({ k: "会话", v: "已重置", tone: "warn" });
+          if (c.success === false) facts.push({ k: "状态", v: "代码执行失败", tone: "err" });
+          const kv = buildRobotKV(c);
           const attempts = nested.map((n, ni) => ({
             tone: n.success === false ? "err" : "ok",
             text: `${ni + 1}. ${n.name}${n.robot?.steps_executed != null ? ` (${n.robot.steps_executed} 步)` : ""}`,
             dur: secsShort(n.duration_s),
           }));
           const lastNestedStep = [...nested].reverse().find((n) => n.robot?.native_steps != null)?.robot?.native_steps ?? null;
+          const actions = [];
+          if (path) actions.push({ label: `查看脚本 (scratch/${path})`, onClick: () => openFileModal(run, `scratch/${path}`) });
+          actions.push({ label: `查看第 ${r.index + 1} 轮完整记录`, onClick: () => openRoundModal(run, trace, r.index) });
           rawEntries.push({
             rawKind: "standalone",
             item: {
@@ -906,13 +698,49 @@
               timeAt: callTime,
               stepNum: c.robot?.native_steps ?? lastNestedStep,
               lead: c.name,
-              tail: nested.length ? ` · 运行控制脚本 · 含 ${nested.length} 次机器人调用` : " · 运行控制脚本",
+              tail: nested.length
+                ? ` · 运行 ${args.entry ? `${args.entry}()` : (path || "片段")} · 含 ${nested.length} 次机器人调用`
+                : ` · 运行 ${args.entry ? `${args.entry}()` : (path || "片段")}`,
               meta: secsShort(c.duration_s),
               badge: c.success === false ? { text: "失败", tone: "red" } : null,
               detail: {
                 facts: facts.length ? facts : null,
-                code: String(code || "").trim() || null,
+                kv: kv.length ? kv : null,
+                code,
                 attempts: attempts.length ? attempts : null,
+                thumbs: thumbs.length ? thumbs : null,
+                actions,
+              },
+            },
+          });
+          continue;
+        }
+
+        if (c.name === "move_chunk") {
+          const facts = buildRobotFacts(c.robot);
+          const kv = buildRobotKV(c);
+          const badge = c.success === false
+            ? { text: "失败", tone: "red" }
+            : c.robot?.safety_clamped
+              ? { text: "安全限幅", tone: "warn" }
+              : null;
+          rawEntries.push({
+            rawKind: "standalone",
+            item: {
+              id: `a-call-${cid}`,
+              kind: "step",
+              work: false,
+              icon: "bolt",
+              gutterTone: c.success === false ? "red" : "accent",
+              timeAt: callTime,
+              stepNum: c.robot?.native_steps ?? null,
+              summary: toolSummaryLine(c),
+              meta: secsShort(c.duration_s),
+              badge,
+              note: c.arguments?.note ? `"${String(c.arguments.note).slice(0, 96)}"` : null,
+              detail: {
+                facts: facts.length ? facts : null,
+                kv: kv.length ? kv : null,
                 thumbs: thumbs.length ? thumbs : null,
                 actions: [{ label: `查看第 ${r.index + 1} 轮完整记录`, onClick: () => openRoundModal(run, trace, r.index) }],
               },
@@ -987,7 +815,6 @@
         idx++;
         continue;
       }
-      // Collect run of same bucket
       const bucket = cur.bucket;
       const runSteps = [cur.step];
       let j = idx + 1;
@@ -1034,7 +861,7 @@
       idx = j;
     }
 
-    // Live in-flight round (thinking / streaming / executing tools) — aligned in real time!
+    // Live in-flight round (thinking / streaming / executing tools)
     if (liveRound) {
       const roundNum = liveRound.index + 1;
       const modelName = liveRound.model || trace.model || run.model || "模型";
@@ -1082,21 +909,21 @@
           const isQueued = c.status === "queued";
           const isPending = c.status === "pending";
           const isFailed = c.status === "failed" || c.success === false;
-          const isScript = c.name === "run_program" || c.executor === "script"
-            || (c.nested && c.nested.length > 0) || c.arguments?.script != null || c.arguments?.code != null;
+          const isCode = c.name === "write_code" || c.name === "run_code" || c.executor === "script"
+            || (c.nested && c.nested.length > 0);
           const facts = buildRobotFacts(c.robot);
           const kv = buildRobotKV(c);
           const nested = c.nested || [];
-          const attempts = isScript && nested.length
+          const attempts = isCode && nested.length
             ? nested.map((n, ni) => ({
                 tone: n.success === false ? "err" : (n.status === "running" || n.live) ? "" : "ok",
                 text: `${ni + 1}. ${n.name}${n.live ? " · 执行中…" : (n.robot?.steps_executed != null ? ` (${n.robot.steps_executed} 步)` : "")}`,
                 dur: n.duration_s != null ? secsShort(n.duration_s) : (n.live ? "…" : ""),
               }))
             : null;
-          const code = isScript
-            ? String(c.arguments?.script || c.arguments?.code || "").trim() || null
-            : null;
+          const code = c.name === "write_code"
+            ? writeCodePreview(c.arguments)
+            : (c.name === "run_code" && c.arguments?.code ? String(c.arguments.code).trim() : null);
           const statusBadge = isRunning
             ? { text: "执行中", tone: "accent" }
             : isQueued
@@ -1113,8 +940,8 @@
             kind: "step",
             work: false,
             live: isRunning || isQueued,
-            autoExpand: isRunning && (isScript || kv.length > 0),
-            icon: isRunning ? "spinner" : isQueued || isPending ? "clock" : isFailed ? "bolt" : isScript ? "code" : "check",
+            autoExpand: isRunning && (isCode || kv.length > 0),
+            icon: isRunning ? "spinner" : isQueued || isPending ? "clock" : isFailed ? "bolt" : isCode ? "code" : "check",
             gutterTone: isFailed ? "red" : isRunning ? "accent" : isQueued ? "amber" : isPending ? "" : "green",
             timeAt: callTime,
             stepNum: c.robot?.native_steps ?? null,
@@ -1168,7 +995,7 @@
         let subtext = "";
         if (roundNum === 1) {
           const parts = [];
-          if (promptDetail.prompt_chars) parts.push(`系统提示词（${fmtChars(promptDetail.prompt_chars)}）`);
+          if (promptDetail.prompt_chars) parts.push(`三层系统提示词（${fmtChars(promptDetail.prompt_chars)}）`);
           if (promptDetail.initial_cameras?.length || inp.images) {
             parts.push(`初始 ${promptDetail.initial_cameras?.length || inp.images} 路画面`);
           }
@@ -1228,7 +1055,6 @@
       });
     }
 
-    // Final ending card (if not already emitted via finish, or when errors/verdicts exist)
     const hasFinishPost = items.some((it) => it.kind === "post");
     if (trace.ending && !hasFinishPost) {
       items.push({
@@ -1256,6 +1082,7 @@
         summary: `${RUN_STATUS[run.status] || "已结束"} · 总耗时 ${fmtDuration(run.elapsed_s)} · ${completedRounds.length} 轮模型${tok ? ` · ${fmtTokens(tok)} tokens` : ""}`,
       });
     } else if (isActuallyLive && !liveRound && !items.some((it) => it.live)) {
+      const obsStage = stageById(trace, "observe");
       const promptStage = stageById(trace, "prompt");
       items.push({
         id: "a-live-gap",
@@ -1270,11 +1097,11 @@
         tail: run.verifying
           ? " · 正在审阅采样画面与轨迹"
           : (completedRounds.length === 0 ? ` · ${trace.model || run.model || "模型"}` : ` · 已完成 ${completedRounds.length} 轮`),
-        liveSince: promptStage?.at || trace.t0 || run.started_at,
+        liveSince: obsStage?.at || promptStage?.at || trace.t0 || run.started_at,
         livePrefix: "已等待 ",
         subtext: run.verifying
           ? "轨迹已保存，VLM 验证器正在生成最终判定结果…"
-          : "提示词与工具已就绪，正在等待 Agent 运行时写入本轮实时状态…",
+          : "提示词、工具与初始观测已就绪，正在等待 Agent 运行时写入本轮实时状态…",
       });
     }
     return items;
@@ -1294,6 +1121,17 @@
         kvGrid.append(el("span", { class: "tp-kv-k", text: k }), el("span", { class: "tp-kv-v", text: String(v) }));
       }
       box.append(kvGrid);
+    }
+    if (detail.promptSections?.length) {
+      box.append(el("div", { class: "tp-sections" },
+        ...detail.promptSections.map((sec) => el("div", { class: "tp-section-card" },
+          el("div", { class: "tp-section-head" },
+            el("span", { class: "tp-section-title", text: PROMPT_SECTION_CN[sec.id] || sec.title || sec.id }),
+            el("span", { class: "tp-section-chars", text: fmtChars(sec.chars) }),
+          ),
+          sec.preview ? el("div", { class: "tp-section-preview", text: sec.preview }) : null,
+        )),
+      ));
     }
     if (detail.promptPreview) {
       box.append(el("pre", { class: "tp-prompt-preview", text: detail.promptPreview }));
@@ -1316,20 +1154,6 @@
     }
     if (detail.code) {
       box.append(el("pre", { class: "tp-code", text: detail.code }));
-    }
-    if (detail.table) {
-      const tbl = el("table", { class: "tp-table" },
-        el("thead", {}, el("tr", {}, ...detail.table.headers.map((hd) => el("th", { text: hd })))),
-        el("tbody", {}, ...detail.table.rows.map((r) => el("tr", { class: r.clamped ? "clamped" : "" },
-          el("td", { text: `#${r.step}${r.clamped ? " · 限幅" : ""}` }),
-          el("td", { text: r.x }),
-          el("td", { text: r.y }),
-          el("td", { text: r.z }),
-          el("td", { text: r.g }),
-          el("td", { text: r.err }),
-        ))),
-      );
-      box.append(el("div", { class: "tp-table-wrap" }, tbl));
     }
     if (detail.thumbs?.length) {
       box.append(el("div", { class: "tp-thumbs" },
@@ -1369,12 +1193,13 @@
     if (run.started_at) tl.append(el("div", { class: "tl-time-sep", text: fmtHourMin(run.started_at) }));
 
     const failed = run.status === "failed";
+    const toolsText = typeof runToolsBadge === "function" ? runToolsBadge(run) : (run.method_id || "统一工具");
     const kv = [
       ["目标场景", runSceneTag(run) || runTarget(run)],
       run.task ? ["场景任务", run.task] : null,
       run.model ? ["模型配置", `${run.model}${run.reasoning_effort ? ` · ${effortLabel(run.reasoning_effort)}` : ""}`] : null,
-      run.method_id ? ["执行方式", run.method_id] : null,
-      run.instruction ? [run.custom_instruction ? "自定义指令" : "任务指令", run.instruction] : null,
+      toolsText ? ["工具模式", toolsText] : null,
+      run.instruction ? [run.custom_instruction ? "用户输入指令" : "任务指令", run.instruction] : null,
     ].filter(Boolean);
 
     const logLines = String(launchLog || "").trim().split("\n").filter(Boolean).slice(-14).join("\n");
@@ -1412,9 +1237,7 @@
   }
 
   function renderTimeline(container, run, trace, uiState, onSelectItem) {
-    const items = trace.kind === "direct"
-      ? projectDirectTimeline(run, trace, uiState)
-      : projectAgentTimeline(run, trace, uiState);
+    const items = projectAgentTimeline(run, trace, uiState);
     const visible = uiState.filterKey ? items.filter((it) => !it.work || it.live) : items;
     const clockOffset = clockOffsetFor(trace);
     const tl = el("div", { class: "timeline" });
@@ -1567,7 +1390,7 @@
 
         const right = el("span", { class: "tl-right" });
         if (it.liveSince != null) right.append(makeLiveTimerNode(it.liveSince, it.livePrefix || "", clockOffset));
-        if (it.stepNum != null && !["d-start", "a-start", "s-deploy", "s-observe", "s-prompt"].includes(it.id)) {
+        if (it.stepNum != null && !["a-start", "s-deploy", "s-observe", "s-prompt"].includes(it.id)) {
           right.append(el("span", { class: "tl-step-chip", text: `步 ${it.stepNum}` }));
         }
         if (it.badge) right.append(el("span", { class: `tl-badge ${it.badge.tone || ""}`, text: it.badge.text }));
@@ -1619,67 +1442,7 @@
     put(container, tl);
   }
 
-  // ── Deep Inspection Modals (Lossless round / inference view) ─────────────
-  async function openInferenceModal(run, trace, idx) {
-    const call = trace.calls[idx];
-    openModal({
-      title: `推理 #${call.index} · 控制步 ${call.start_step}→${call.end_step}`,
-      render: async (body, tabs) => {
-        put(body, el("div", { class: "s-muted", text: "正在读取完整推理记录…" }));
-        let d;
-        try {
-          d = await api(`/api/trace/${encodeURIComponent(run.id)}/rounds/${idx}`);
-        } catch (err) {
-          put(body, el("div", { class: "notice error", text: err.message }));
-          return;
-        }
-        const renderPart = (p) => p.type === "image"
-          ? el("img", {
-              src: traceFileUrl(run.id, p.path, 320),
-              style: "width:140px;height:105px;object-fit:cover;border-radius:8px;border:1px solid var(--line);cursor:zoom-in;",
-              onclick: () => openLightbox(traceFileUrl(run.id, p.path), p.path),
-            })
-          : el("pre", { class: "modal-pre", text: p.text ?? JSON.stringify(p, null, 2) });
-
-        const views = {
-          attempts: ["尝试与耗时", () => (d.attempts || []).map((a) => el("div", { class: `modal-item${a.error ? " bad" : ""}` },
-            el("div", { class: "modal-item-head" },
-              el("strong", { text: `第 ${a.attempt} 次尝试` }),
-              el("span", { class: "s-muted", text: `${secsShort(a.latency_s)} · ${shortAttemptReason(a)} · ${fmtTokens(a.usage?.total_tokens)} tokens` }),
-            ),
-            a.error ? el("div", { style: "color:var(--red);font-size:12.5px;", text: String(a.error) }) : null,
-            a.reasoning ? el("details", {}, el("summary", { class: "s-muted", text: `思考过程（${fmtInt(a.reasoning.length)} 字）` }), el("pre", { class: "modal-pre", text: a.reasoning })) : null,
-            a.content && a.finish_reason !== "error" ? el("pre", { class: "modal-pre", text: a.content }) : null,
-            a.tool_calls?.length ? el("pre", { class: "modal-pre", text: JSON.stringify(a.tool_calls, null, 2) }) : null,
-          ))],
-          input: ["模型输入", () => (d.messages || []).map((m) => el("div", { class: "modal-item" },
-            el("div", { class: "modal-item-head" }, el("strong", { text: m.role || "message" })),
-            typeof m.content === "string"
-              ? el("pre", { class: "modal-pre", text: m.content })
-              : el("div", { style: "display:flex;flex-direction:column;gap:8px;" }, ...(m.content || []).map(renderPart)),
-          ))],
-          output: ["原始参数与执行", () => [
-            el("div", { class: "s-muted", text: "模型输出的原始参数：" }),
-            el("pre", { class: "modal-pre", text: JSON.stringify(d.arguments, null, 2) }),
-            el("div", { class: "s-muted", text: "每步目标与实测状态：" }),
-            el("pre", { class: "modal-pre", text: JSON.stringify((d.executed || []).map((e) => ({ row: e.row + 1, step: e.step, target: d.targets?.[e.row], measured: e.measured })), null, 2) }),
-          ]],
-          tools: ["工具定义", () => [el("pre", { class: "modal-pre", text: JSON.stringify({ model: d.model, tool_choice: d.tool_choice, tools: d.tools }, null, 2) })]],
-        };
-
-        const showTab = (key) => {
-          put(tabs, ...Object.entries(views).map(([k, [label]]) => el("button", {
-            class: `modal-tab${k === key ? " active" : ""}`, type: "button", onclick: () => showTab(k), text: label,
-          })));
-          const content = views[key][1]();
-          put(body, ...(Array.isArray(content) ? content : [content]));
-          body.scrollTop = 0;
-        };
-        showTab("attempts");
-      },
-    });
-  }
-
+  // ── Deep Inspection Modal (Lossless round view) ──────────────────────────
   async function openRoundModal(run, trace, index) {
     const isLiveRound = Boolean((trace?.rounds || []).find((r) => r.index === index && r.complete === false));
     openModal({
@@ -1732,9 +1495,7 @@
     renderStartingTimeline,
     describeLiveActivity,
     tickLiveTimers,
-    openInferenceModal,
     openRoundModal,
-    nearestDirectImages,
     nearestAgentImages,
   };
 })();

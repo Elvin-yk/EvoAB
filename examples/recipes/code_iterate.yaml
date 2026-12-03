@@ -7,13 +7,13 @@ references:
   - {title: "RAX code", url: "https://github.com/robot-agent-exploration/rax", kind: code}
 roles:
   main:
-    act: [code]
-    capabilities: [skills, scene, gripper, episode]
+    capabilities: [code, skills, episode]
     prompt:
       append: >-
-        Treat this episode as one attempt in a sequence. Start from the kept programs when they apply,
-        explore when they do not, and leave the programs directory in the state you would want for the
-        next attempt: re-localize objects instead of hard-coding poses, and verify critical steps.
+        Treat this episode as one attempt in a sequence. Start from the kept programs in programs/ when they apply,
+        explore when they do not, and leave programs/ in the state you would want for the next attempt:
+        re-localize objects instead of hard-coding poses, and verify critical steps.
 loop:
   entry: main
   episodes: {repeat: 5, carry: [programs], keep: success, stop_on_success: false}
+execution: {return_mode: immediate}

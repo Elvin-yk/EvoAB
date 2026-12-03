@@ -170,6 +170,7 @@ class RecordingHook(AgentHook):
         role_run: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        should_stop=None,
     ):
         super().__init__()
         self.root = root
@@ -177,6 +178,9 @@ class RecordingHook(AgentHook):
         self.role_run = role_run or ""
         self.model = model
         self.reasoning_effort = reasoning_effort
+        self._should_stop = should_stop
+        self._spec = None
+        self.stopped_by_episode = False
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "rounds.jsonl"
         self.live_path = root / "live_state.json"
@@ -206,6 +210,9 @@ class RecordingHook(AgentHook):
         self._retry: dict[str, Any] | None = None
         self._compacting: bool = False
         self._last_live_flush: float = 0.0
+
+    def bind_spec(self, spec: Any) -> None:
+        self._spec = spec
 
     def wants_streaming(self) -> bool:
         return True
@@ -511,6 +518,9 @@ class RecordingHook(AgentHook):
         }
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        if self._should_stop is not None and self._spec is not None and self._should_stop():
+            self.stopped_by_episode = True
+            self._spec.max_iterations = context.iteration + 1
         with self._lock:
             self._phase = "between_rounds"
         with self._live_write_lock:
