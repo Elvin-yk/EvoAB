@@ -63,7 +63,7 @@ class CalvinAdapter:
                     unit = local_vec / norm
                     axis_name = ("local X", "local Y", "local Z")[int(np.argmax(np.abs(unit)))]
                     closing_note = (
-                        f" Fingers close along {axis_name} (unit vector {[round(float(v), 3) for v in unit]} "
+                        f" Fingers close along {axis_name} (unit vector {[round(float(v), 3) + 0.0 for v in unit]} "
                         "in control_pose local frame)."
                     )
         self.description = EnvironmentDescription(

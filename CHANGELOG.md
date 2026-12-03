@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Improve default `agent` harness token efficiency and grasp reliability:
+  - Switch `evoab/methods/agent/method.yaml` to synchronous `execution.return_mode: immediate` (removing redundant `wait_for_tool` rounds by default while preserving `background` mode when `@jobs` tools are explicitly selected).
+  - Measure and publish each embodiment's exact local finger closing axis directly from MuJoCo (LIBERO) and PyBullet (CALVIN) in Layer 2 (`Embodiment`) prompts, and update `grasp-geometry/references/contact-calculation.md` to derive the closing axis dynamically instead of assuming `local Y`.
+  - Tighten `MOTION_PROFILES` arrival tolerances (`standard` 15 mm, `approach` 8 mm, `precision` 4 mm), raise `move.max_steps` default/cap to `32`/`48`, and allow pure in-place rotations in `pose_waypoint` to use the full per-step displacement budget (2× faster rotation).
+  - Add prefix-cache-friendly batch visual context pruning (`prune_stale_images`, keeping the latest 2 image turns whenever active image messages exceed 4).
+
 - Switch CodeRabbit to advisory-only pull request reviews (disabling automatic
   approvals, failing commit status, and Triage auto-merge) and return `main`
   merge control to repository maintainers while keeping the five package build

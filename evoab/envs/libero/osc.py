@@ -38,7 +38,7 @@ class LiberoOSC:
             return "unknown", [0.0, 0.0, 0.0]
         unit = local_vec / norm
         axis_name = ("local X", "local Y", "local Z")[int(np.argmax(np.abs(unit)))]
-        return axis_name, [round(float(v), 3) for v in unit]
+        return axis_name, [round(float(v), 3) + 0.0 for v in unit]
 
     def read(self, commands):
         centre, orientation = self._pose()
