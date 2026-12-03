@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Decouple step-time camera snapshot encoding from motion receipts and refresh live hardware feedback (#105):
+  - Publish step-time snapshots asynchronously in `SnapshotStore` via a bounded sequence-ordered background worker (`publish_async`, `flush`, `close`, fast `compress_level=1` PNG encoding) while synchronous `POST /captures` encodes only its own frame without waiting behind queued step frames; `POST /finish` and `close()` drain all pending encodes before final sample sync.
+  - Refresh live robot state (`GET /state`) in `MotionExecutor.move()` at move start and before each subsequent waypoint on `physical_hardware` backends advertising `live_robot_state`, preventing stale receipts from producing duplicate waypoints.
+  - Align `action_snapshot_interval_steps` with `image_recording_stride` in LIBERO, CALVIN, and Custom simulation adapters to avoid capturing discarded intermediate frames.
+
 - Improve default `agent` harness token efficiency and grasp reliability:
   - Switch `evoab/methods/agent/method.yaml` to synchronous `execution.return_mode: immediate` (removing redundant `wait_for_tool` rounds by default; recipes that need asynchronous `@jobs` tools can declare `execution.return_mode: background` with `job_tools`).
   - Measure and publish each embodiment's exact local finger closing axis directly from MuJoCo (LIBERO) and PyBullet (CALVIN) in Layer 2 (`Embodiment`) prompts, and update `grasp-geometry/references/contact-calculation.md` to derive the closing axis dynamically instead of assuming `local Y`.

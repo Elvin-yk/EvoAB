@@ -145,10 +145,18 @@ and execution receipts. Tools compose those steps into higher-level actions and
 check stopping conditions; the service exposes one primitive step per request.
 
 - **Snapshots** bind images, calibration and robot state; `locate` reads a
-  snapshot, so it can run while the arm moves.
+  snapshot, so it can run while the arm moves. Step-time snapshots freeze native
+  buffers synchronously (binding each observation to its exact `state_version`
+  and `native_steps`) and encode/publish PNGs asynchronously on a bounded
+  sequence-ordered worker so PNG encoding never delays `/steps` or synchronous
+  `/captures`; `finish` and `close` drain all pending encodes before the final
+  sample sync.
 - **Live state** is an optional adapter operation advertised as
   `live_robot_state`. `GET /state` serializes the measurement with the episode's
-  execution lock. It leaves the snapshot store, action sequence and receipts intact.
+  execution lock. It leaves the snapshot store, action sequence and receipts
+  intact. On `physical_hardware` environments that advertise `live_robot_state`,
+  stepwise `move` refreshes live robot feedback at move start and before each
+  subsequent waypoint so waypoint generation never relies on aged step receipts.
 - **Pose path IK** is an optional adapter operation advertised as `pose_path_ik`.
   The shared gripper tool generates nominal waypoints with the same interpolation,
   profile and tolerances as stepwise `move`. `POST /pose-path-checks` binds those

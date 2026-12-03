@@ -1271,5 +1271,410 @@ class HarnessEfficiencyTests(unittest.TestCase):
         self.assertEqual(vec, [1.0, 0.0, 0.0])
 
 
+class AsyncSnapshotAndFeedbackTests(unittest.TestCase):
+    def _make_backend(self, *, physical_hardware: bool = False, stride: int | None = 1,
+                      action_interval: int | None = None, step_lag: bool = False):
+        import time as _time
+        import numpy as np
+        from evoab.envs.protocol.contracts import (
+            ArmDescription, ArmState, CameraDescription, EnvironmentDescription,
+            EnvironmentState, Pose, StateMeasurement, StepReceipt,
+        )
+        from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
+
+        class FakeBackend:
+            def __init__(self):
+                self.steps = 0
+                self.position = [0.0, 0.0, 0.5]
+                self.settled_position = [0.0, 0.0, 0.5]
+                self.capture_calls = 0
+                self.measure_calls = 0
+                self.dispatched_targets: list[list[float]] = []
+                metadata = {"physical_hardware": physical_hardware}
+                if stride is not None:
+                    metadata["image_recording_stride"] = stride
+                if action_interval is not None:
+                    metadata["action_snapshot_interval_steps"] = action_interval
+                if physical_hardware:
+                    metadata["motion_profiles"] = {
+                        "standard": {"max_step_m": 0.02, "position_tolerance_m": 0.01, "orientation_tolerance_rad": 0.1},
+                        "approach": {"max_step_m": 0.015, "position_tolerance_m": 0.008, "orientation_tolerance_rad": 0.08},
+                        "precision": {"max_step_m": 0.006, "position_tolerance_m": 0.004, "orientation_tolerance_rad": 0.05},
+                    }
+                self.description = EnvironmentDescription(
+                    arms=[ArmDescription(name="arm", control_frame="world", grasp_site_description="tip", rotation_radius_m=0.15)],
+                    cameras=[CameraDescription(name="scene", role="scene", has_depth=False, has_calibration=False)],
+                    control_frequency_hz=10.0,
+                    max_episode_steps=100,
+                    metadata=metadata,
+                )
+
+            def _state_from(self, pos):
+                return EnvironmentState(
+                    arms={"arm": ArmState(
+                        control_pose=Pose(position=list(pos), quaternion=[1.0, 0.0, 0.0, 0.0]),
+                        gripper=1.0, gripper_command=1.0,
+                    )},
+                    state_version=self.steps,
+                    native_steps=self.steps,
+                    ended=False,
+                )
+
+            def read_state(self):
+                return self._state_from(self.position)
+
+            def measure_state(self):
+                self.measure_calls += 1
+                self.position = list(self.settled_position)
+                return StateMeasurement(state=self._state_from(self.position), measured_at=_time.time())
+
+            def step_pose(self, command):
+                target = list(command.arms["arm"].pose.position)
+                self.dispatched_targets.append(target)
+                if step_lag:
+                    # Immediate post-dispatch receipt reports tiny initial motion (like real hardware at +0.1s),
+                    # while the arm finishes moving toward the target before the next live measurement.
+                    self.position = [
+                        cur + 0.012 * (dst - cur) for cur, dst in zip(self.position, target)
+                    ]
+                    self.settled_position = [
+                        cur + 0.94 * (dst - cur) for cur, dst in zip(self.position, target)
+                    ]
+                else:
+                    self.position = list(target)
+                    self.settled_position = list(target)
+                self.steps += 1
+                return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
+
+            def capture(self, cameras=None, *, high_resolution=False):
+                self.capture_calls += 1
+                step_val = self.steps
+                rgb = np.full((16, 16, 3), step_val % 256, dtype=np.uint8)
+                state = self.read_state()
+                return CapturedObservation(
+                    "ep-105", state.state_version, _time.time(),
+                    state.model_dump(mode="json"),
+                    {"scene": CameraFrame(rgb)},
+                )
+
+            def finish(self, reason, status=None):
+                return {"task_success": True, "native_steps": self.steps, "reason": reason}
+
+            def close(self):
+                return None
+
+        return FakeBackend()
+
+    def test_slow_png_encoding_does_not_delay_steps_or_captures_and_preserves_step_order(self):
+        import time as _time
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from PIL import Image
+        import numpy as np
+        from evoab.envs.protocol.client import EnvironmentClient
+        from evoab.envs.protocol.contracts import (
+            ArmCommand, CaptureRequest, EpisodeInfo, FinishRequest, Pose, PoseCommand, StepRequest,
+        )
+        from evoab.envs.protocol.routes import build_router
+        from evoab.envs.protocol.service import EnvironmentService
+        from evoab.records.artifacts.store import ArtifactStore
+        from evoab.servers.hosting import HttpServer, create_app
+
+        orig_save = Image.Image.save
+
+        def slow_save(img, fp, *args, **kwargs):
+            # Simulate heavy PNG encoding on background step frames (steps 1..6), keeping init (0) fast.
+            pixel = int(np.asarray(img)[0, 0, 0])
+            if 1 <= pixel <= 6:
+                _time.sleep(0.12)
+            return orig_save(img, fp, *args, **kwargs)
+
+        with TemporaryDirectory() as tmp:
+            backend = self._make_backend(physical_hardware=False, stride=1, action_interval=1)
+            info = EpisodeInfo(episode_id="ep-105", task="t", integration="custom", environment=backend.description)
+            artifacts = ArtifactStore(Path(tmp) / "env")
+            service = EnvironmentService(backend, info, artifacts)
+            service.initialize()
+            server = HttpServer(create_app(build_router(service)), host="127.0.0.1", port=0)
+            url = server.start_background()
+            client = EnvironmentClient(url)
+            try:
+                client.connect()
+                with patch.object(Image.Image, "save", slow_save):
+                    t0 = _time.perf_counter()
+                    for idx in range(1, 7):
+                        reply = client.step(StepRequest(
+                            command=PoseCommand(arms={"arm": ArmCommand(
+                                pose=Pose(position=[0.02 * idx, 0.0, 0.5], quaternion=[1.0, 0.0, 0.0, 0.0]),
+                                gripper=1.0,
+                            )}),
+                            expected_state_version=idx - 1,
+                        ))
+                        self.assertIsNone(reply.snapshot)
+                        self.assertEqual(reply.state_after.state_version, idx)
+                    steps_elapsed = _time.perf_counter() - t0
+                    # 6 steps * 0.12s = 0.72s if synchronous; async must return well before background finishes.
+                    self.assertLess(steps_elapsed, 0.45)
+
+                    # Synchronous POST /captures must encode only its own frame without waiting behind queued steps.
+                    t_cap = _time.perf_counter()
+                    cap = client.capture(CaptureRequest(cameras=["scene"]))
+                    cap_elapsed = _time.perf_counter() - t_cap
+                    self.assertEqual(cap["state_version"], 6)
+                    self.assertLess(cap_elapsed, 0.35)
+                    self.assertEqual(client.latest_snapshot()["state_version"], 6)
+
+                    # finish() drains all queued step encodes before returning.
+                    client.finish(FinishRequest(reason="done"))
+
+                samples = client.sampled_images(0)
+                self.assertEqual([item["native_step"] for item in samples], [0, 1, 2, 3, 4, 5, 6])
+                for item in samples:
+                    img = np.asarray(Image.open(item["image_paths"]["scene"]))
+                    self.assertEqual(int(img[0, 0, 0]), item["native_step"])
+                for idx in range(7):
+                    self.assertEqual(client.record(idx)["state_version"], idx)
+                self.assertEqual(client.record(-1)["state_version"], 6)
+            finally:
+                client.close()
+                server.stop()
+                service.close()
+
+    def test_hardware_move_uses_fresh_live_feedback_and_sim_skips_extra_state_reads(self):
+        import time as _time
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from PIL import Image
+        import numpy as np
+        from evoab.envs.protocol.client import EnvironmentClient
+        from evoab.envs.protocol.contracts import EpisodeInfo
+        from evoab.envs.protocol.routes import build_router
+        from evoab.envs.protocol.service import EnvironmentService
+        from evoab.records.artifacts.store import ArtifactStore
+        from evoab.servers.hosting import HttpServer, create_app
+        from evoab.tools.gripper.contracts import MoveRequest
+        from evoab.tools.gripper.motion import ClientPrimitiveBackend, MotionExecutor
+
+        orig_save = Image.Image.save
+
+        def slow_save(img, fp, *args, **kwargs):
+            if int(np.asarray(img)[0, 0, 0]) > 0:
+                _time.sleep(0.10)
+            return orig_save(img, fp, *args, **kwargs)
+
+        # 1. Hardware backend with stale receipt + settled live state + slow PNG encoding.
+        with TemporaryDirectory() as tmp:
+            backend = self._make_backend(physical_hardware=True, stride=None, action_interval=1, step_lag=True)
+            info = EpisodeInfo(episode_id="ep-hw", task="t", integration="r1_lite", environment=backend.description)
+            artifacts = ArtifactStore(Path(tmp) / "env")
+            service = EnvironmentService(backend, info, artifacts)
+            service.initialize()
+            server = HttpServer(create_app(build_router(service)), host="127.0.0.1", port=0)
+            url = server.start_background()
+            client = EnvironmentClient(url)
+            try:
+                client.connect()
+                adapter = ClientPrimitiveBackend(client)
+                with patch.object(Image.Image, "save", slow_save):
+                    t0 = _time.perf_counter()
+                    feedback = MotionExecutor(adapter).move(MoveRequest(
+                        targets=[{"arm": "arm", "pose": [0.15, 0.0, 0.5, 0.0, 0.0, 0.0]}],
+                        profile="standard",
+                        max_steps=20,
+                    ))
+                    elapsed = _time.perf_counter() - t0
+                self.assertTrue(feedback["pose_reached"])
+                self.assertEqual(feedback["stop_reason"], "pose_reached")
+                self.assertGreaterEqual(len(backend.dispatched_targets), 2)
+                # Waypoint 1 commands +20mm; waypoint 2 must advance from live settled ~18.8mm to ~38.8mm
+                # (NOT duplicate ~20.2mm from stale receipt).
+                self.assertAlmostEqual(backend.dispatched_targets[0][0], 0.02, places=3)
+                self.assertGreater(backend.dispatched_targets[1][0], 0.035)
+                # 8 steps * 0.10s = 0.80s if PNG encoding blocked /steps; async move finishes well below that.
+                self.assertLess(elapsed, 0.55)
+                self.assertGreater(backend.measure_calls, 1)
+            finally:
+                client.close()
+                server.stop()
+                service.close()
+
+        # 2. Simulated backend (physical_hardware=False) incurs zero extra GET /state calls.
+        with TemporaryDirectory() as tmp:
+            sim_backend = self._make_backend(physical_hardware=False, stride=8, action_interval=8, step_lag=False)
+            info = EpisodeInfo(episode_id="ep-sim", task="t", integration="custom", environment=sim_backend.description)
+            artifacts = ArtifactStore(Path(tmp) / "env")
+            service = EnvironmentService(sim_backend, info, artifacts)
+            service.initialize()
+            server = HttpServer(create_app(build_router(service)), host="127.0.0.1", port=0)
+            url = server.start_background()
+            client = EnvironmentClient(url)
+            try:
+                client.connect()
+                adapter = ClientPrimitiveBackend(client)
+                feedback = MotionExecutor(adapter).move(MoveRequest(
+                    targets=[{"arm": "arm", "pose": [0.16, 0.0, 0.5, 0.0, 0.0, 0.0]}],
+                    profile="standard",
+                    max_steps=16,
+                ))
+                self.assertTrue(feedback["pose_reached"])
+                self.assertEqual(sim_backend.measure_calls, 0)
+            finally:
+                client.close()
+                server.stop()
+                service.close()
+
+    def test_snapshot_queue_full_and_async_error_do_not_block_or_stall_records(self):
+        import threading as _threading
+        from tempfile import TemporaryDirectory
+        import numpy as np
+        from evoab.envs.protocol.contracts import (
+            ArmCommand, EpisodeInfo, Pose, PoseCommand, RequestIdentity, StepRequest,
+        )
+        from evoab.envs.protocol.service import EnvironmentService
+        from evoab.envs.protocol.snapshots import SnapshotStore
+        from evoab.records.artifacts.store import ArtifactStore
+
+        gate = _threading.Event()
+        entered = _threading.Event()
+
+        with TemporaryDirectory() as tmp:
+            backend = self._make_backend(physical_hardware=False, stride=None, action_interval=1)
+            info = EpisodeInfo(episode_id="ep-q", task="t", integration="custom", environment=backend.description)
+            artifacts = ArtifactStore(Path(tmp) / "env")
+            snapshots = SnapshotStore(artifacts, max_pending=1)
+            orig_encode = snapshots._encode_and_store
+            calls = {"n": 0}
+
+            def gated_encode(obs, *, retain, sampled_step):
+                calls["n"] += 1
+                if obs.state_version == 1:
+                    entered.set()
+                    gate.wait(timeout=5.0)
+                    raise RuntimeError("simulated encoder failure")
+                return orig_encode(obs, retain=retain, sampled_step=sampled_step)
+
+            snapshots._encode_and_store = gated_encode
+            service = EnvironmentService(backend, info, artifacts, snapshots=snapshots)
+            service.initialize()
+            try:
+                def do_step(seq: int):
+                    return service.step(
+                        RequestIdentity(episode_id="ep-q", request_id=f"req-{seq}", sequence=seq),
+                        StepRequest(
+                            command=PoseCommand(arms={"arm": ArmCommand(
+                                pose=Pose(position=[0.01 * seq, 0.0, 0.5], quaternion=[1.0, 0.0, 0.0, 0.0]),
+                                gripper=1.0,
+                            )}),
+                            expected_state_version=seq - 1,
+                        ),
+                    )
+
+                r1 = do_step(1)
+                self.assertEqual(r1["execution_status"], "completed")
+                self.assertTrue(entered.wait(timeout=2.0))
+                # Queue already has 1 pending item (step 1 in-flight); step 2 hits SnapshotQueueFull
+                # without blocking or failing physical execution.
+                r2 = do_step(2)
+                self.assertEqual(r2["execution_status"], "completed")
+                self.assertIn("SnapshotQueueFull", r2["artifact_error"])
+
+                # Release step 1 (which fails in worker), then step 3 must publish and record(-1) must not stall.
+                gate.set()
+                snapshots.flush()
+                self.assertIn("simulated encoder failure", service.latest_snapshot()["publication_error"])
+
+                r3 = do_step(3)
+                self.assertEqual(r3["execution_status"], "completed")
+                self.assertEqual(service.record(-1)["state_version"], 3)
+                self.assertEqual(service.latest_snapshot()["state_version"], 3)
+            finally:
+                gate.set()
+                service.close()
+
+    def test_simulation_stride_skips_discarded_intermediate_captures(self):
+        from tempfile import TemporaryDirectory
+        from evoab.envs.protocol.contracts import (
+            ArmCommand, EpisodeInfo, FinishRequest, Pose, PoseCommand, RequestIdentity, StepRequest,
+        )
+        from evoab.envs.protocol.service import EnvironmentService
+        from evoab.records.artifacts.store import ArtifactStore
+
+        with TemporaryDirectory() as tmp:
+            backend = self._make_backend(physical_hardware=False, stride=8, action_interval=8)
+            info = EpisodeInfo(episode_id="ep-stride", task="t", integration="libero", environment=backend.description)
+            artifacts = ArtifactStore(Path(tmp) / "env")
+            service = EnvironmentService(backend, info, artifacts)
+            service.initialize()
+            try:
+                for seq in range(1, 17):
+                    service.step(
+                        RequestIdentity(episode_id="ep-stride", request_id=f"r-{seq}", sequence=seq),
+                        StepRequest(
+                            command=PoseCommand(arms={"arm": ArmCommand(
+                                pose=Pose(position=[0.005 * seq, 0.0, 0.5], quaternion=[1.0, 0.0, 0.0, 0.0]),
+                                gripper=1.0,
+                            )}),
+                            expected_state_version=seq - 1,
+                        ),
+                    )
+                service.finish(
+                    RequestIdentity(episode_id="ep-stride", request_id="r-fin", sequence=17),
+                    FinishRequest(reason="done"),
+                )
+                # Only steps 0, 8, and 16 should trigger capture (3 instead of 17).
+                self.assertEqual(backend.capture_calls, 3)
+                samples = service.snapshots.sampled_images(0)
+                self.assertEqual([item["native_step"] for item in samples], [0, 8, 16])
+            finally:
+                service.close()
+
+    def test_episode_gripper_move_returns_final_images_and_drains_samples_on_finalize(self):
+        from tempfile import TemporaryDirectory
+        from evoab.envs.prepared_episode import Episode
+        from evoab.envs.protocol.client import EnvironmentClient
+        from evoab.envs.protocol.contracts import EpisodeInfo
+        from evoab.envs.protocol.routes import build_router
+        from evoab.envs.protocol.service import EnvironmentService
+        from evoab.records.artifacts.store import ArtifactStore
+        from evoab.records.events.core import ObservationSampled
+        from evoab.servers.hosting import HttpServer, create_app
+        from evoab.tools.gripper.provider import GripperTools
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = self._make_backend(physical_hardware=True, stride=1, action_interval=1, step_lag=True)
+            info = EpisodeInfo(episode_id="ep-e2e", task="t", integration="r1_lite", environment=backend.description)
+            service = EnvironmentService(backend, info, ArtifactStore(root / "env"))
+            service.initialize()
+            server = HttpServer(create_app(build_router(service)), host="127.0.0.1", port=0)
+            url = server.start_background()
+            client = EnvironmentClient(url)
+            ep_artifacts = ArtifactStore(root / "session")
+            events = []
+            try:
+                connected = client.connect()
+                episode = Episode(client, connected, root / "session", artifacts=ep_artifacts)
+                episode.bind_events(events.append)
+                tools = GripperTools(episode)
+                out = tools.move(
+                    targets=[{"arm": "arm", "pose": [0.06, 0.0, 0.5, 0.0, 0.0, 0.0]}],
+                    profile="standard",
+                    max_steps=10,
+                )
+                self.assertTrue(out.success)
+                self.assertTrue(out.extra["feedback"]["pose_reached"])
+                self.assertEqual(len(out.images), 1)
+                self.assertIsNotNone(out.extra["snapshot_id"])
+                episode.finalize(reason="done")
+                sampled_steps = [e.native_step for e in events if isinstance(e, ObservationSampled)]
+                expected_steps = list(range(backend.steps + 1))
+                self.assertEqual(sampled_steps, expected_steps)
+            finally:
+                ep_artifacts.close()
+                client.close()
+                server.stop()
+                service.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

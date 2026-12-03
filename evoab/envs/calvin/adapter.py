@@ -66,6 +66,7 @@ class CalvinAdapter:
                         f" Fingers close along {axis_name} (unit vector {[round(float(v), 3) + 0.0 for v in unit]} "
                         "in control_pose local frame)."
                     )
+        stride = image_recording_stride(env.control_freq)
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                 joint_names=joint_names,
@@ -82,7 +83,8 @@ class CalvinAdapter:
             action_binding=BINDING_NAME,
             metadata={"control_constraints": "World-frame absolute TCP poses; gripper targets below 0.5 close, otherwise open.",
                       "evaluation_protocol": "single_task", "observation_source": "native_calvin",
-                      "image_recording_stride": image_recording_stride(env.control_freq)})
+                      "image_recording_stride": stride,
+                      "action_snapshot_interval_steps": stride})
         from evoab.envs.robot_resources import add_robot_resources, urdf_kinematics
         model = urdf_kinematics(env.scene.data_path / robot.filename)
         model["control"] = {"base_position": list(robot.base_position),

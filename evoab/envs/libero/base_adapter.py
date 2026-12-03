@@ -53,6 +53,7 @@ class LiberoAdapter:
             if axis_name != "unknown"
             else ""
         )
+        stride = image_recording_stride(20)
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                                  joint_names=self.binding.joint_names,
@@ -67,7 +68,8 @@ class LiberoAdapter:
                 has_calibration=not (name == "agentview" and self.distorted_agentview),
             ) for name in CAMERAS],
             control_frequency_hz=20.0, max_episode_steps=max_steps,
-            metadata={"image_recording_stride": image_recording_stride(20),
+            metadata={"image_recording_stride": stride,
+                      "action_snapshot_interval_steps": stride,
                       "control_constraints": self.binding.constraint,
                       "observation_source": "native_libero_wrapper"},
         )

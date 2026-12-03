@@ -256,6 +256,9 @@ class EnvironmentService:
                 native_instruction = self._info.metadata.get("instruction", self._info.task)
                 if request.instruction is not None and request.instruction != native_instruction:
                     outcome = {**outcome, "scene_outcome": outcome, "task_success": None}
+                # Ensure all queued step snapshots finish encoding before finish returns
+                # so the session's final /samples sync sees every recorded observation.
+                self.snapshots.flush()
                 artifact, artifact_error = self._archive(outcome)
                 result = {"outcome": outcome, "artifact": artifact, "artifact_error": artifact_error}
                 # Closing the native handle releases only this episode's room.
@@ -285,7 +288,10 @@ class EnvironmentService:
                     self.backend.close()
                     self._closed = True
                     self._lifecycle = "finished"
-            self.artifacts.close()
+            try:
+                self.snapshots.close()
+            finally:
+                self.artifacts.close()
 
     def _begin(self, identity: RequestIdentity, *, finishing: bool = False) -> None:
         with self._state_lock:
@@ -326,15 +332,19 @@ class EnvironmentService:
                 self._fail(identity, error, "unknown")
                 raise ServiceError("execution_unknown", "Native execution did not return a complete receipt",
                                    status=500, execution_status="unknown") from error
+            with self._state_lock:
+                self._current_state_version = after.state_version
             snapshot = None
             publication_error = None
             try:
                 if (self._action_snapshot_interval == 1 or after.ended
                         or after.native_steps - self._last_action_snapshot_step >= self._action_snapshot_interval):
-                    snapshot = self._capture(record=True, sample=True)
+                    self._capture_async(record=True, sample=True)
                     self._last_action_snapshot_step = after.native_steps
             except Exception as error:  # noqa: BLE001 - preserve the physical receipt if publication fails.
                 publication_error = f"{type(error).__name__}: {error}"
+                with self._state_lock:
+                    self._publication_error = publication_error
             trace, archive_error = self._archive({
                 "identity": identity.model_dump(), "state_before": before.model_dump(),
                 "state_after": after.model_dump(), "feedback": feedback,
@@ -354,35 +364,60 @@ class EnvironmentService:
             self._complete(identity, result)
             return result
 
+    def _prepare_capture(self, captured: CapturedObservation, *, sample: bool) -> tuple[CapturedObservation, bool, int | None]:
+        # Identity is owned by the bound service, not inferred from room numbers.
+        captured = replace(captured, episode_id=self._info.episode_id)
+        stride = self._image_stride
+        step = captured.state.get("native_steps", captured.state_version)
+        sampled_step = step if stride is not None and sample and step >= self._next_image_step and captured.cameras else None
+        retain = stride is None or sampled_step is not None
+        return captured, retain, sampled_step
+
+    def _commit_capture_state(self, captured: CapturedObservation, sampled_step: int | None) -> None:
+        stride = self._image_stride
+        if sampled_step is not None and stride is not None:
+            self._next_image_step = (sampled_step // stride + 1) * stride
+        if "native_steps" in captured.state:
+            self._last_published_step = captured.state["native_steps"]
+        with self._state_lock:
+            self._current_state_version = captured.state_version
+
+    def _record_publication_error(self, error: Exception) -> None:
+        with self._state_lock:
+            self._publication_error = f"{type(error).__name__}: {error}"
+
     def _capture(self, request: CaptureRequest | None = None, *, record: bool = False,
                  sample: bool = False) -> dict:
         request = request or CaptureRequest(high_resolution=False)
         captured = self.backend.capture(request.cameras, high_resolution=request.high_resolution)
         return self._publish_capture(captured, record=record, sample=sample)
 
+    def _capture_async(self, request: CaptureRequest | None = None, *, record: bool = False,
+                       sample: bool = False) -> None:
+        request = request or CaptureRequest(high_resolution=False)
+        captured = self.backend.capture(request.cameras, high_resolution=request.high_resolution)
+        self._publish_capture_async(captured, record=record, sample=sample)
+
     def _publish_capture(self, captured: CapturedObservation, *, record: bool, sample: bool) -> dict:
-        # Identity is owned by the bound service, not inferred from room numbers.
-        captured = replace(captured, episode_id=self._info.episode_id)
-        stride = self._image_stride
-        step = captured.state.get("native_steps", captured.state_version)
-        sampled_step = step if stride is not None and sample and step >= self._next_image_step and captured.cameras else None
-        result = self.snapshots.publish(captured, record=record, retain=stride is None or sampled_step is not None,
-                                        sampled_step=sampled_step)
-        if sampled_step is not None:
-            self._next_image_step = (sampled_step // stride + 1) * stride
-        if "native_steps" in captured.state:
-            self._last_published_step = captured.state["native_steps"]
-        with self._state_lock:
-            self._current_state_version = captured.state_version
+        captured, retain, sampled_step = self._prepare_capture(captured, sample=sample)
+        result = self.snapshots.publish(captured, record=record, retain=retain, sampled_step=sampled_step)
+        self._commit_capture_state(captured, sampled_step)
         return result
+
+    def _publish_capture_async(self, captured: CapturedObservation, *, record: bool, sample: bool) -> None:
+        captured, retain, sampled_step = self._prepare_capture(captured, sample=sample)
+        self.snapshots.publish_async(
+            captured, record=record, retain=retain, sampled_step=sampled_step,
+            on_error=self._record_publication_error,
+        )
+        self._commit_capture_state(captured, sampled_step)
 
     def _record_native_sample(self, captured: CapturedObservation) -> None:
         """Record a sample captured inside a multi-step native command."""
         try:
-            self._publish_capture(captured, record=False, sample=True)
+            self._publish_capture_async(captured, record=False, sample=True)
         except Exception as error:  # noqa: BLE001 - preserve the native command receipt.
-            with self._state_lock:
-                self._publication_error = f"{type(error).__name__}: {error}"
+            self._record_publication_error(error)
 
     def _on_step(self, state) -> None:
         with self._state_lock:
@@ -393,13 +428,12 @@ class EnvironmentService:
         if state.native_steps - self._last_published_step < interval:
             return
         try:
-            self._capture(record=False)
+            self._capture_async(record=False)
             with self._state_lock:
                 self._publication_error = None
         except Exception as error:  # noqa: BLE001 - acknowledged steps remain authoritative.
             # Observation failure must not erase acknowledged physical execution.
-            with self._state_lock:
-                self._publication_error = f"{type(error).__name__}: {error}"
+            self._record_publication_error(error)
 
     def _archive(self, data: dict) -> tuple[dict | None, str | None]:
         try:

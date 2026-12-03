@@ -78,12 +78,14 @@ class GymAdapter:
         self.steps, self.success, self.ended, self.closed, self.outcome = 0, False, False, False, None
         self.command_opening = self._opening()
         cameras = list(self.obs_map["cameras"])
+        stride = image_recording_stride(manifest["control_hz"])
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=0.1,
                                  grasp_site_description=self.obs_map.get("pose_description") or "end effector")],
             cameras=[CameraDescription(name=name, has_depth=False, has_calibration=False) for name in cameras],
             control_frequency_hz=float(manifest["control_hz"]), max_episode_steps=self.max_steps,
-            metadata={"image_recording_stride": image_recording_stride(manifest["control_hz"]),
+            metadata={"image_recording_stride": stride,
+                      "action_snapshot_interval_steps": stride,
                       "observation_source": "custom_gym", "benchmark": manifest["name"],
                       **({"benchmark_prompt": manifest["prompt"]} if manifest.get("prompt") else {})})
 

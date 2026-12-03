@@ -30,6 +30,7 @@ from evoab.envs.protocol.contracts import (
     HoldTarget,
     JointCommand,
     JointTarget,
+    LIVE_ROBOT_STATE,
     NativeCommand,
     PathCommand,
     Pose,
@@ -271,6 +272,23 @@ class MotionExecutor:
             raise RuntimeError("Environment state does not match its arm description")
         return state
 
+    @property
+    def _uses_live_hardware_state(self) -> bool:
+        return bool(
+            self.backend.description.metadata.get("physical_hardware")
+            and getattr(self.backend, "supports_live_state", hasattr(self.backend, "measure_state"))
+            and callable(getattr(self.backend, "measure_state", None))
+        )
+
+    def _live_state(self) -> EnvironmentState:
+        if self._uses_live_hardware_state:
+            measured = self.backend.measure_state()
+            state = measured.state if hasattr(measured, "state") else measured
+            if set(state.arms) != set(self.arms):
+                raise RuntimeError("Environment state does not match its arm description")
+            return state
+        return self._state()
+
     def _held(self, state: EnvironmentState, grippers: Mapping[str, float] | None = None,
               *, moving: Collection[str] = ()) -> dict[str, ArmCommand | JointTarget | HoldTarget]:
         grippers = grippers or {}
@@ -339,7 +357,7 @@ class MotionExecutor:
             return self._move_wholepath(request)
         targets = {target.arm: target for target in request.targets}
         participants = self._participants([target.arm for target in request.targets])
-        start = state = self._state()
+        start = state = self._live_state()
         metadata = self.backend.description.metadata
         profile = request.parameters(motion_profiles(metadata.get("motion_profiles")))
         trackers, openings = {}, {}
@@ -361,6 +379,33 @@ class MotionExecutor:
             if self._cancelled():
                 reason = "cancelled"
                 break
+            if executed > 0 and self._uses_live_hardware_state:
+                live = self._live_state()
+                motion, unsafe = self._motion(state, StepReceipt(accepted=True, state=live), set(participants))
+                state = live
+                for name, tracker in trackers.items():
+                    tracker.previous = _pose_values(live.arms[name].control_pose)
+                    if tracker.reached and tracker.hold_pose is None:
+                        tracker.hold_pose = tracker.previous.copy()
+                for name, opening in openings.items():
+                    opening.update(live.arms[name], advanced=False)
+                if live.ended:
+                    reason = "native_end"
+                    break
+                if unsafe:
+                    reason, evidence = "unsafe_motion", {"arms": motion, "unsafe_arms": unsafe}
+                    break
+                if all(tracker.reached for tracker in trackers.values()):
+                    if all(opening.reached is True for opening in openings.values()):
+                        reason = "targets_reached" if openings else "pose_reached"
+                        break
+                    if any(opening.reached is None for opening in openings.values()):
+                        reason = "opening_unavailable"
+                        break
+                    if any(opening.stalled for opening in openings.values()):
+                        reason = "opening_stalled"
+                        evidence = {"arms": {name: opening.feedback() for name, opening in openings.items()}}
+                        break
             command_arms = self._held(start, moving=participants)
             waypoints = {name: tracker.waypoint() for name, tracker in trackers.items()}
             command_arms.update({
@@ -656,6 +701,7 @@ class ClientPrimitiveBackend:
             raise RuntimeError("EnvironmentClient.connect() must precede motion tools")
         self.description = client.info.environment
         self.supports_pose_hold = HOLD_CURRENT_POSE in client.info.capabilities
+        self.supports_live_state = LIVE_ROBOT_STATE in client.info.capabilities
         self._state = state.model_copy(deep=True) if state is not None else None
         self.last_reply = None
         self.on_reply = on_reply
@@ -664,6 +710,13 @@ class ClientPrimitiveBackend:
         if self._state is None:
             manifest = self.client.record(-1)
             self._state = EnvironmentState.model_validate(manifest["state"])
+        return self._state.model_copy(deep=True)
+
+    def measure_state(self) -> EnvironmentState:
+        measurement = self.client.measure_state()
+        self._state = measurement.state.model_copy(deep=True)
+        if self.last_reply is not None and self._state.state_version == self.last_reply.state_after.state_version:
+            self.last_reply = self.last_reply.model_copy(update={"state_after": self._state.model_copy(deep=True)})
         return self._state.model_copy(deep=True)
 
     def _step(self, command) -> StepReceipt:

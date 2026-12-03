@@ -102,7 +102,7 @@ class Episode:
         self.latest_feedback = reply.feedback
         # Failed image publication cannot replace an acknowledged state with a stale one.
         self.latest_snapshot = reply.snapshot
-        self._sync_samples((reply.snapshot or {}).get("sample_count", 0))
+        self._sync_samples(reply.snapshot.get("sample_count", 0) if reply.snapshot is not None else None)
         self.recent_observations.append({"step_id": self.state.native_steps,
             "state": self.state.model_dump(mode="json"), "feedback": reply.feedback,
             "snapshot_id": None if reply.snapshot is None else reply.snapshot["snapshot_id"]})
@@ -143,6 +143,7 @@ class Episode:
             if not complete(snapshot):
                 raise ValueError("Captured observation lacks current RGB or declared camera calibration")
             self.latest_snapshot = snapshot
+            self._sync_samples(snapshot.get("sample_count", 0))
             if self.recent_observations and self.recent_observations[-1]["state"]["state_version"] == self.state.state_version:
                 self.recent_observations[-1]["snapshot_id"] = snapshot["snapshot_id"]
         self.artifact_mirror.mirror_ref(snapshot["manifest"])
