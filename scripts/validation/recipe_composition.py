@@ -136,8 +136,9 @@ class RecipeValidation(unittest.TestCase):
     def test_studio_tool_picker_writes_the_recipe(self):
         from evoab.apps.workbench.launcher import LaunchRequest, resolve_run_recipe
 
-        # Narrowed tool subset with job tool keeps background return mode.
+        # Opting into background mode with a job tool preserves background return mode.
         request = LaunchRequest("libero", "", "t", "preset", method="agent",
+                                params={"execution.return_mode": "background"},
                                 visible_tools=["move", "capture_scene", "finish", "wait_for_tool"])
         resolved = resolve_run_recipe(request, {"id": "agent"})
         self.assertEqual({item.id: item.tools for item in resolved.entry.capabilities},
@@ -1147,6 +1148,7 @@ class HarnessEfficiencyTests(unittest.TestCase):
     def test_motion_profiles_and_in_place_rotation_waypoint(self):
         import math
         import numpy as np
+        from evoab.envs.protocol.contracts import ArmCommand, PathCommand, Pose
         from evoab.tools.gripper.contracts import MOTION_PROFILES, MoveRequest
         from evoab.tools.gripper.pose import pose_waypoint, quaternion_distance, rpy_to_quaternion
 
@@ -1154,6 +1156,12 @@ class HarnessEfficiencyTests(unittest.TestCase):
         self.assertLessEqual(MOTION_PROFILES["precision"].position_tolerance_m, 0.005)
         req = MoveRequest(targets=[{"arm": "arm", "pose": [0, 0, 1, 0, 0, 0]}], max_steps=48)
         self.assertEqual(req.max_steps, 48)
+        path_cmd = PathCommand(
+            arms={"arm": ArmCommand(pose=Pose(position=[0.0, 0.0, 1.0], quaternion=[1.0, 0.0, 0.0, 0.0]), gripper=1.0)},
+            max_segments=req.max_steps,
+            segment_m=0.04,
+        )
+        self.assertEqual(path_cmd.max_segments, 48)
 
         # In-place 90 deg rotation uses full max_step_m budget (2x faster than half-budget cap).
         q0 = rpy_to_quaternion([math.pi, 0.0, 0.0])

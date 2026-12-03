@@ -288,6 +288,9 @@ def validate(request: LaunchRequest) -> dict:
             raise ValueError("visible_tools must be a list of tool names")
         groups = tool_groups(request.integration, request.method, request.agent)
         allowed = {name for names in groups.values() for name in names}
+        if isinstance(request.params, dict) and request.params.get("execution.return_mode") == "background":
+            from evoab.tools.selection import TOOL_GROUPS
+            allowed.update(TOOL_GROUPS["@jobs"])
         if set(request.visible_tools) - allowed:
             raise ValueError("Selection contains tools not available for this benchmark and Agent")
     _override_flags(request)
@@ -351,12 +354,12 @@ def _narrow_entry_tools(recipe: Recipe, compiled, chosen: set[str]) -> Recipe:
         kept = [name for name in available[capability.id] if name in chosen]
         if kept:
             capabilities.append(capability.model_copy(update={"tools": kept}))
-    jobs = [name for name in TOOL_GROUPS["@jobs"] if name in chosen] or None
+    jobs = [name for name in TOOL_GROUPS["@jobs"] if name in chosen] \
+        if recipe.execution.return_mode == "background" else None
     execution = recipe.execution
-    if jobs:
-        execution = execution.model_copy(update={"return_mode": "background"})
-    elif execution.return_mode == "background":
+    if execution.return_mode == "background" and not jobs:
         execution = execution.model_copy(update={"return_mode": "immediate"})
+        jobs = None
     needs_initial_obs = not bool(chosen & {"capture_scene", "view_env_state", "run_code"})
     role = entry.role.model_copy(update={
         "capabilities": capabilities,
