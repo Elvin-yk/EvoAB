@@ -595,8 +595,14 @@
 
     const eefSamples = samples.filter((s) => Array.isArray(s.arms[arm]?.position) && s.arms[arm].position.length >= 3);
     const jointSamples = samples.filter((s) => Array.isArray(s.arms[arm]?.joints) && s.arms[arm].joints.length > 0);
-    const eefTargets = targets.filter((t) => Array.isArray(t.target_position) && t.target_position.length >= 3);
-    const jointTargets = targets.filter((t) => Array.isArray(t.target_joints) && t.target_joints.length > 0);
+    const eefTargets = targets.filter((t) =>
+      (Array.isArray(t.target_position) && t.target_position.length >= 3)
+      || (Array.isArray(t.requested_position) && t.requested_position.length >= 3),
+    );
+    const jointTargets = targets.filter((t) =>
+      (Array.isArray(t.target_joints) && t.target_joints.length > 0)
+      || (Array.isArray(t.requested_joints) && t.requested_joints.length > 0),
+    );
     const hasEef = eefSamples.length >= 1 || eefTargets.length >= 1;
     const hasJoints = jointSamples.length >= 1 || jointTargets.length >= 1;
     if (!hasEef && !hasJoints && !targets.length) return null;
@@ -627,7 +633,7 @@
         class: `motion-tab${tab === "joints" ? " active" : ""}`,
         type: "button",
         onclick: () => { Stage.motionTab = "joints"; Stage.motionOpen = true; renderCenterStage(); },
-        text: `关节角 (${(jointSamples[0]?.arms[arm]?.joints || jointTargets[0]?.target_joints || []).length} DoF)`,
+        text: `关节角 (${(jointSamples[0]?.arms[arm]?.joints || jointTargets[0]?.target_joints || jointTargets[0]?.requested_joints || []).length} DoF)`,
       }) : null,
       targets.length ? el("button", {
         class: `motion-tab${tab === "table" ? " active" : ""}`,
@@ -734,6 +740,7 @@
       const vals = [
         ...samples.map((s) => s.arms[arm].position[lane.idx]),
         ...targets.filter((t) => Array.isArray(t.target_position)).map((t) => t.target_position[lane.idx]),
+        ...targets.filter((t) => Array.isArray(t.requested_position)).map((t) => t.requested_position[lane.idx]),
         ...targets.filter((t) => Array.isArray(t.actual_position)).map((t) => t.actual_position[lane.idx]),
       ].filter((v) => typeof v === "number" && Number.isFinite(v));
       let lo = vals.length ? Math.min(...vals) : -0.1;
@@ -767,12 +774,14 @@
         }
       }
       for (const t of targets) {
-        if (!Array.isArray(t.target_position)) continue;
+        const plotPos = Array.isArray(t.target_position) ? t.target_position : (Array.isArray(t.requested_position) ? t.requested_position : null);
+        if (!plotPos) continue;
+        const reqOnly = !Array.isArray(t.target_position) && Array.isArray(t.requested_position);
         const tx = X(t.step);
-        const ty = Y(t.target_position[lane.idx]);
-        const isWarn = t.clamped || (t.position_error_m != null && t.position_error_m > 0.015) || t.pose_reached === false;
+        const ty = Y(plotPos[lane.idx]);
+        const isWarn = reqOnly || t.clamped || (t.position_error_m != null && t.position_error_m > 0.015) || t.pose_reached === false;
         const actArr = Array.isArray(t.actual_position) ? t.actual_position : null;
-        if (actArr) {
+        if (actArr && !reqOnly) {
           const ay = Y(actArr[lane.idx]);
           if (Math.abs(ty - ay) > 1.5) {
             add("line", {
@@ -785,7 +794,7 @@
         }
         add("circle", {
           cx: tx.toFixed(1), cy: ty.toFixed(1), r: isWarn ? 3.8 : 3.3,
-          class: `mc-tgt${isWarn ? " warn" : ""}`,
+          class: `mc-tgt${isWarn ? " warn" : ""}${reqOnly ? " requested" : ""}`,
           stroke: isWarn ? "#dc2626" : lane.color,
         });
       }
@@ -835,12 +844,18 @@
       W, padL, padR, maxStep, hoverLine, hoverInfo,
       describeStep: (step) => {
         const s = nearestByStep(samples, step);
-        const t = nearestByStep(targets.filter((x) => Array.isArray(x.target_position)), step, 8);
+        const t = nearestByStep(
+          targets.filter((x) => Array.isArray(x.target_position) || Array.isArray(x.requested_position)),
+          step,
+          8,
+        );
         const parts = [`Step ${s ? s.step : step}`];
         if (s?.arms[arm]?.position) parts.push(`实测 ${fmtVec3(s.arms[arm].position)} m`);
         if (t?.target_position) {
           parts.push(`目标 ${fmtVec3(t.target_position)} m`);
           if (t.position_error_m != null) parts.push(`误差 ${(t.position_error_m * 1000).toFixed(1)} mm`);
+        } else if (t?.requested_position) {
+          parts.push(`请求目标(限幅前) ${fmtVec3(t.requested_position)} m`);
         }
         if (s?.arms[arm]?.gripper != null) parts.push(`夹爪 ${Number(s.arms[arm].gripper).toFixed(2)}`);
         return parts.join(" · ");
@@ -853,6 +868,7 @@
     const nJoints = Math.max(
       samples[0]?.arms[arm]?.joints?.length || 0,
       targets.find((t) => Array.isArray(t.target_joints))?.target_joints?.length || 0,
+      targets.find((t) => Array.isArray(t.requested_joints))?.requested_joints?.length || 0,
     );
     if (!nJoints) return el("div", { class: "s-muted", style: "padding:12px;", text: "暂无关节角记录。" });
 
@@ -894,6 +910,7 @@
       const vals = [
         ...samples.map((s) => s.arms[arm].joints[ji]),
         ...targets.filter((t) => Array.isArray(t.target_joints) && t.target_joints.length > ji).map((t) => t.target_joints[ji]),
+        ...targets.filter((t) => Array.isArray(t.requested_joints) && t.requested_joints.length > ji).map((t) => t.requested_joints[ji]),
         ...targets.filter((t) => Array.isArray(t.actual_joints) && t.actual_joints.length > ji).map((t) => t.actual_joints[ji]),
       ].filter((v) => typeof v === "number" && Number.isFinite(v));
       let lo = vals.length ? Math.min(...vals) : -1;
@@ -921,11 +938,13 @@
         }
       }
       for (const t of targets) {
-        if (!Array.isArray(t.target_joints) || t.target_joints.length <= ji) continue;
+        const plotJ = Array.isArray(t.target_joints) ? t.target_joints : (Array.isArray(t.requested_joints) ? t.requested_joints : null);
+        if (!plotJ || plotJ.length <= ji) continue;
+        const reqOnly = !Array.isArray(t.target_joints) && Array.isArray(t.requested_joints);
         const tx = X(t.step);
-        const ty = Y(t.target_joints[ji]);
-        const isWarn = t.clamped || (t.joint_error_rad != null && t.joint_error_rad > 0.05);
-        if (Array.isArray(t.actual_joints) && t.actual_joints.length > ji) {
+        const ty = Y(plotJ[ji]);
+        const isWarn = reqOnly || t.clamped || (t.joint_error_rad != null && t.joint_error_rad > 0.05);
+        if (!reqOnly && Array.isArray(t.actual_joints) && t.actual_joints.length > ji) {
           const ay = Y(t.actual_joints[ji]);
           if (Math.abs(ty - ay) > 1.5) {
             add("line", {
@@ -938,7 +957,7 @@
         }
         add("circle", {
           cx: tx.toFixed(1), cy: ty.toFixed(1), r: 3.2,
-          class: `mc-tgt${isWarn ? " warn" : ""}`,
+          class: `mc-tgt${isWarn ? " warn" : ""}${reqOnly ? " requested" : ""}`,
           stroke: isWarn ? "#dc2626" : color,
         });
       }
@@ -1009,29 +1028,55 @@
     }
     const rows = targets.map((t, i) => {
       const hasPos = Array.isArray(t.target_position);
+      const hasReqPos = !hasPos && Array.isArray(t.requested_position);
       const hasJ = Array.isArray(t.target_joints);
-      const tgtText = hasPos ? fmtVec3(t.target_position) : (hasJ ? fmtJointsShort(t.target_joints) : (t.target_gripper != null ? `夹爪 ${t.target_gripper.toFixed(2)}` : "—"));
-      const actText = hasPos ? fmtVec3(t.actual_position) : (hasJ ? fmtJointsShort(t.actual_joints) : (t.actual_gripper != null ? `夹爪 ${t.actual_gripper.toFixed(2)}` : "—"));
+      const hasReqJ = !hasJ && Array.isArray(t.requested_joints);
+      const tgtText = hasPos
+        ? fmtVec3(t.target_position)
+        : (hasReqPos
+          ? `请求 ${fmtVec3(t.requested_position)}`
+          : (hasJ
+            ? fmtJointsShort(t.target_joints)
+            : (hasReqJ
+              ? `请求 ${fmtJointsShort(t.requested_joints)}`
+              : (t.target_gripper != null ? `夹爪 ${t.target_gripper.toFixed(2)}` : "—"))));
+      const tgtTitle = (hasReqPos || hasReqJ)
+        ? `限幅前请求目标（历史记录未保存限幅后实际下发值）：${tgtText}`
+        : tgtText;
+      const actText = (hasPos || hasReqPos)
+        ? fmtVec3(t.actual_position)
+        : ((hasJ || hasReqJ)
+          ? fmtJointsShort(t.actual_joints)
+          : (t.actual_gripper != null ? `夹爪 ${t.actual_gripper.toFixed(2)}` : "—"));
       const errText = t.position_error_m != null
         ? `${(t.position_error_m * 1000).toFixed(1)} mm`
         : (t.joint_error_rad != null ? `${t.joint_error_rad.toFixed(3)} rad` : "—");
       const warn = t.clamped || (t.position_error_m != null && t.position_error_m > 0.015) || (t.joint_error_rad != null && t.joint_error_rad > 0.05) || t.pose_reached === false;
-      const statusLabel = t.clamped
-        ? "已限幅"
-        : (t.pose_reached === false ? "未到位" : (t.pose_reached === true ? "已到位" : (t.stop_reason === "chunk_completed" ? "已执行" : (t.stop_reason || "—"))));
+      const statusLabel = (hasReqPos || hasReqJ)
+        ? "已限幅(请求值)"
+        : (t.clamped
+          ? "已限幅"
+          : (t.pose_reached === false ? "未到位" : (t.pose_reached === true ? "已到位" : (t.stop_reason === "chunk_completed" ? "已执行" : (t.stop_reason || "—")))));
       const active = curStep != null && Math.abs(t.step - curStep) <= 1;
       const cmdLabel = t.representation ? `${t.name} (${t.representation})` : t.name;
+      const stepLabel = t.start_step != null && t.start_step !== t.step ? `${t.start_step}→${t.step}` : String(t.step);
       return el("tr", {
         class: `${active ? "current" : ""}${warn ? " warn-row" : ""}`,
         title: "点击跳转到该控制步的相机画面",
         onclick: () => jumpToStep(t.step),
       },
         el("td", { text: String(i + 1) }),
-        el("td", { text: t.start_step != null && t.start_step !== t.step ? `${t.start_step}→${t.step}` : String(t.step) }),
+        el("td", {}, el("button", {
+          type: "button",
+          class: "motion-step-btn",
+          title: `跳转到 Step ${t.step} 的相机画面`,
+          onclick: (e) => { e.stopPropagation(); jumpToStep(t.step); },
+          text: stepLabel,
+        })),
         el("td", { text: cmdLabel }),
         el("td", { class: warn ? "warn-cell" : "", text: errText }),
         el("td", {}, el("span", { class: `tl-badge ${warn ? "warn" : "ok"}`, text: statusLabel })),
-        el("td", { class: "vec-cell", title: tgtText, text: tgtText }),
+        el("td", { class: "vec-cell", title: tgtTitle, text: tgtText }),
         el("td", { class: "vec-cell", title: actText, text: actText }),
       );
     });

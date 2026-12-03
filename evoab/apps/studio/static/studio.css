@@ -1485,6 +1485,7 @@ button.obj-chip:hover .en { color: var(--accent-strong); opacity: 0.8; }
 .motion-svg .mc-meas-pt { opacity: 0.75; }
 .motion-svg .mc-tgt { fill: var(--card); stroke-width: 1.9; }
 .motion-svg .mc-tgt.warn { fill: #fef2f2; stroke-width: 2.1; }
+.motion-svg .mc-tgt.requested { stroke-dasharray: 2 1.5; }
 .motion-svg .mc-err-link { stroke-width: 1.2; stroke-dasharray: 2 2; opacity: 0.7; }
 .motion-svg .mc-err-link.warn { opacity: 0.95; stroke-width: 1.5; }
 .motion-svg .mc-span { fill: color-mix(in srgb, var(--accent) 6%, transparent); }
@@ -1509,6 +1510,12 @@ button.obj-chip:hover .en { color: var(--accent-strong); opacity: 0.8; }
 .motion-table tbody tr:hover { background: var(--hover); }
 .motion-table tbody tr.current td { background: var(--green-bg); }
 .motion-table tbody tr.warn-row td.warn-cell { color: var(--red); font-weight: 600; }
+.motion-step-btn {
+  border: 0; background: transparent; padding: 1px 4px; border-radius: 4px;
+  font: inherit; color: var(--accent-strong); cursor: pointer; text-decoration: underline dotted;
+}
+.motion-step-btn:hover { background: var(--accent-bg); }
+.motion-step-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 @media (max-width: 1200px) {
   .sidebar { width: 224px; flex: 0 0 224px; }
