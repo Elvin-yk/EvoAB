@@ -96,7 +96,7 @@ def plan(args, runtime, output, run_id):
                "--task", args.task, "--seed", str(seed), "--run-id", run_id,
                "--output-dir", str(output / "environment"), "--host", host, "--port", str(port))
     if getattr(args, "instruction", None):
-        command = (*command, "--instruction", args.instruction)
+        command = (*command, f"--instruction={args.instruction}")
     expected = {"integration": "custom", "episode_id": run_id, "metadata.benchmark": data["name"],
                 "metadata.task_id": args.task, "metadata.seed": seed}
     connect_host = "127.0.0.1" if host == "0.0.0.0" else host

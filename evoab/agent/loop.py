@@ -373,7 +373,7 @@ class NativeAgent:
         )
         return AgentResult(
             success=outcome.error is None,
-            message=outcome.final_content or "",
+            message="" if hook.stopped_by_episode else (outcome.final_content or ""),
             error=outcome.error,
             stop_reason=stop_reason,
             turns_used=len(outcome.round_usages),

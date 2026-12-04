@@ -110,7 +110,8 @@ class LiberoAdapter:
         self.steps += 1
         self.commands = {"arm": opening}
         self.success = bool(self.env.check_success())
-        self.ended = bool(done or (self._stop_on_native_success and self.success) or self.steps >= self.max_steps)
+        # BDDLBaseDomain.step() sets done = self._check_success() even with ignore_done=True.
+        self.ended = bool((self._stop_on_native_success and (done or self.success)) or self.steps >= self.max_steps)
         return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
 
     def step_joints(self, command):

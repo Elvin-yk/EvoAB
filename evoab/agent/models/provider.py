@@ -253,20 +253,6 @@ class _OpenAIProvider(OpenAICompatProvider):
         return result
 
 
-def enable_image_pruning(provider, pruner) -> None:
-    """Attach a wire-level image pruner to compatible provider leaves."""
-    if hasattr(provider, "set_image_pruner"):
-        provider.set_image_pruner(pruner)
-    primary = getattr(provider, "primary", None)
-    if primary is not None:
-        enable_image_pruning(primary, pruner)
-    for attr in ("fallbacks", "_fallbacks", "providers"):
-        items = getattr(provider, attr, None)
-        if isinstance(items, (list, tuple)):
-            for item in items:
-                enable_image_pruning(item, pruner)
-
-
 def make_provider(config, preset, *, image_pruner=None):
     """Use the configured nanobot routes and attach breakdowns on compatible leaves."""
     def make_leaf(item):

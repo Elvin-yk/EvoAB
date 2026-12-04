@@ -47,7 +47,7 @@ def episode_plan(args, runtime, output, run_id, integration, default_port, *, in
                "--output-dir", str(output / "environment"), "--host", host, "--port", str(port),
                "--depth" if args.depth else "--no-depth")
     if getattr(args, "instruction", None):
-        command = (*command, "--instruction", args.instruction)
+        command = (*command, f"--instruction={args.instruction}")
     expected = {"integration": integration, "episode_id": run_id, "metadata.suite": suite,
                 "metadata.task_id": task, "metadata.seed": seed, "metadata.init_state_index": init_state_index}
     connect_host = "127.0.0.1" if host == "0.0.0.0" else host

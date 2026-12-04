@@ -582,6 +582,7 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
             asyncio.run(hook.before_iteration(ctx0))
             asyncio.run(hook.after_iteration(ctx0))
             self.assertEqual(spec.max_iterations, 20)
+            self.assertEqual(hook.finalize_content(ctx0, "normal reply"), "normal reply")
             ended = True
             ctx1 = SimpleNamespace(
                 iteration=1, messages=[],
@@ -591,14 +592,20 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
             asyncio.run(hook.before_iteration(ctx1))
             asyncio.run(hook.after_iteration(ctx1))
             self.assertEqual(spec.max_iterations, 2)
+            self.assertEqual(
+                hook.finalize_content(ctx1, "I reached the maximum number of tool call iterations (2)..."),
+                "",
+            )
 
     def test_watermarked_image_pruner_jpeg_verifier_triangulate_and_feedback(self):
+        import copy
         import io
         import numpy as np
         from PIL import Image
+        from pydantic import ValidationError
         from evoab.agent.calls import WatermarkedImagePruner, encode_model_image
         from evoab.envs.protocol.snapshots import CameraFrame
-        from evoab.servers.verifier.model import ReviewNotes
+        from evoab.servers.verifier.model import IndependentVerdict, ReviewNotes, Verdict, _spread
         from evoab.tools.clean import feedback_view
         from evoab.tools.scene.triangulation import triangulate
 
@@ -627,7 +634,9 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,IMG{idx}"}},
                 ],
             })
+            before = copy.deepcopy(msgs)
             out = pruner.prune(msgs)
+            self.assertEqual(msgs, before)
             kept_imgs = sum(
                 1 for m in out if isinstance(m.get("content"), list)
                 and any(p.get("type") == "image_url" for p in m["content"])
@@ -643,10 +652,8 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
             elif idx == 7:
                 self.assertEqual(kept_imgs, 4)
                 self.assertEqual(out[:6], prefix_turn5)  # Still byte-identical KV prefix!
-        # Raw input messages were never mutated.
-        self.assertEqual(sum(1 for m in msgs if isinstance(m.get("content"), list)), 7)
 
-        # 3) ReviewNotes deduplicates & caps >32 evidence IDs and truncates >4000-char observations.
+        # 3) ReviewNotes/Verdict deduplicate & cap >32 strict int evidence IDs, reject unhashable/bool via ValidationError, and _spread handles limit<=1.
         notes = ReviewNotes.model_validate({
             "observations": "x" * 4500,
             "evidence": list(range(1, 40)),
@@ -654,6 +661,17 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
         self.assertEqual(len(notes.observations), 4000)
         self.assertEqual(len(notes.evidence), 32)
         self.assertEqual(notes.evidence[0], 1)
+        for schema_cls, payload in (
+            (ReviewNotes, {"observations": "ok", "evidence": [{"event_seq": 1}]}),
+            (ReviewNotes, {"observations": "ok", "evidence": [1, True]}),
+            (Verdict, {"result": "success", "evidence": [{"event_seq": 1}], "failure_reason": "ok", "lesson": "ok"}),
+            (IndependentVerdict, {"result": "success", "evidence": [1, True], "failure_reason": "ok", "lesson": "ok"}),
+        ):
+            with self.assertRaises(ValidationError):
+                schema_cls.model_validate(payload)
+        self.assertEqual(_spread([10, 20, 30], 1), [30])
+        self.assertEqual(_spread([10, 20, 30], 0), [])
+        self.assertEqual(_spread([10, 20, 30], 2), [10, 30])
 
         # 4) feedback_view trims verbose pose/IK noise even when targets_reached=False.
         fb = feedback_view({
@@ -724,7 +742,34 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
             self.assertTrue(custom_adapter.success)
             self.assertFalse(custom_receipt.state.ended)
 
-        # 7) Cancelled run skips post-seal verification and records failure_category='cancelled'.
+        # 6b) LIBERO BDDLBaseDomain.step() sets done=True on native check_success() even with ignore_done=True;
+        # custom instructions must not end early on native done/success while default instructions still do.
+        from evoab.envs.libero.base_adapter import LiberoAdapter
+        from evoab.envs.protocol.contracts import ArmState
+
+        class _FakeLiberoEnv:
+            def step(self, action):
+                del action
+                return {}, 1.0, True, {}
+
+            def check_success(self):
+                return True
+
+        fake_arm = {"arm": ArmState(control_pose=Pose(position=[0.0, 0.0, 0.0], quaternion=[1.0, 0.0, 0.0, 0.0]), gripper=1.0, gripper_command=1.0)}
+        for stop_on_native, expected_ended in ((True, True), (False, False)):
+            lad = LiberoAdapter.__new__(LiberoAdapter)
+            lad.env = _FakeLiberoEnv()
+            lad.obs = {}
+            lad.binding = SimpleNamespace(read=lambda _cmds: fake_arm)
+            lad.commands = {"arm": 1.0}
+            lad.steps, lad.success, lad.ended, lad.closed, lad.max_steps = 0, False, False, False, 10
+            lad._stop_on_native_success = stop_on_native
+            receipt = lad._step([0.0] * 7, 1.0)
+            self.assertTrue(lad.success)
+            self.assertEqual(receipt.state.ended, expected_ended)
+
+        # 7) Cancelled run skips post-seal verification (including SDK cancel without run_agent)
+        # and preserves execution_uncertain / session_finalize_failed categories.
         from types import SimpleNamespace as _NS
         from evoab import SessionConfig
         from evoab.agent.loop import AgentResult
@@ -757,18 +802,28 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
                 instruction="custom",
                 verifier_model="qwen3-8-max",
             ).resolve()
+            # (a) Explicit SDK cancel() before run_agent(): result=None, error_msg=None, cancelled=True.
             run_res, pending_job = _finalize_run(
-                asm,
-                subs,
-                args,
-                AgentResult(success=False, stop_reason="cancelled", error="Interrupted by user"),
-                "Interrupted by user (Ctrl-C)",
-                time.time() - 1.0,
-                bus=EventBus(),
+                asm, subs, args, None, None, time.time() - 1.0, cancelled=True, bus=EventBus(),
             )
             self.assertIsNone(pending_job)
             self.assertEqual(run_res.record.get("failure_category"), "cancelled")
             self.assertNotIn("verification", run_res.record)
+
+            # (b) Cancelled run with execution_uncertain skips verification without masking failure_category.
+            run_res_uncertain, pending_job_uncertain = _finalize_run(
+                asm,
+                subs,
+                args,
+                AgentResult(success=False, stop_reason="cancelled", cleanup_error="drain failed"),
+                "Interrupted by user (Ctrl-C)",
+                time.time() - 1.0,
+                cancelled=True,
+                bus=EventBus(),
+            )
+            self.assertIsNone(pending_job_uncertain)
+            self.assertEqual(run_res_uncertain.record.get("failure_category"), "execution_uncertain")
+            self.assertNotIn("verification", run_res_uncertain.record)
 
     def test_obs_toolpackage_and_verifier_and_sequence_summary(self):
         class _FakeResp:

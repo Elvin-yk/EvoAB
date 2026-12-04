@@ -707,13 +707,11 @@ class Session:
                     deadline=self._deadline,
                     on_abort=self._abort_active_work,
                 )
-            if (
-                self._agent_result is not None
-                and not self._agent_result.message
-                and isinstance(episode.finish_request, dict)
-                and episode.finish_request.get("summary")
-            ):
-                self._agent_result.message = str(episode.finish_request["summary"])
+            if self._agent_result is not None and not self._agent_result.message:
+                if isinstance(episode.finish_request, dict) and episode.finish_request.get("summary"):
+                    self._agent_result.message = str(episode.finish_request["summary"])
+                elif self._agent_result.stop_reason == "episode_ended" and episode.state.ended:
+                    self._agent_result.message = "Episode ended."
             _log_agent_result(self._agent_result)
         except KeyboardInterrupt as error:
             self.cancel()
@@ -823,13 +821,11 @@ class Session:
         finally:
             with self._role_lock:
                 self._role_agents.discard(agent)
-        if (
-            result is not None
-            and not result.message
-            and isinstance(episode.finish_request, dict)
-            and episode.finish_request.get("summary")
-        ):
-            result.message = str(episode.finish_request["summary"])
+        if result is not None and not result.message:
+            if isinstance(episode.finish_request, dict) and episode.finish_request.get("summary"):
+                result.message = str(episode.finish_request["summary"])
+            elif result.stop_reason == "episode_ended" and episode.state.ended:
+                result.message = "Episode ended."
         finished_at = time.time()
         role_timing = None
         try:
@@ -901,6 +897,7 @@ class Session:
                 self._started,
                 ready_at=self._ready_at,
                 agent_started_at=self._agent_started_at,
+                cancelled=self._cancel_event.is_set(),
                 bus=self.events,
             )
         finally:
@@ -1011,6 +1008,7 @@ def _finalize_run(
     *,
     ready_at: float | None = None,
     agent_started_at: float | None = None,
+    cancelled: bool = False,
     bus,
 ) -> tuple[RunResult, Any]:
     """Drain physical work, seal the episode, then publish its result."""
@@ -1064,11 +1062,16 @@ def _finalize_run(
             metadata=outcome.metadata,
         )
     cancelled_run = bool(
-        (error_msg and "Interrupted by user" in error_msg)
+        cancelled
+        or (error_msg and "Interrupted by user" in error_msg)
         or getattr(result, "stop_reason", None) == "cancelled"
         or outcome.failure_category == "cancelled"
     )
-    if cancelled_run and outcome.failure_category != "cancelled":
+    if cancelled_run and outcome.failure_category not in (
+        "cancelled",
+        "execution_uncertain",
+        "session_finalize_failed",
+    ):
         outcome = replace(outcome, failure_category="cancelled")
     if not assembly.allow_automatic_retry and outcome.retryable:
         outcome = replace(outcome, retryable=False)

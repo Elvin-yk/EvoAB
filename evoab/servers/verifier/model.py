@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, m
 
 from evoab.agent.calls import encode_model_image
 from evoab.agent.models.catalog import ModelClient
-from evoab.envs.protocol.snapshots import image_media_type_for_path
+from evoab.envs.protocol.snapshots import sniff_image_media_type
 from evoab.records.artifacts.usage import llm_call_scope
 from evoab.servers.errors import ServiceError
 
@@ -22,8 +22,8 @@ _MAX_EVIDENCE_ITEMS = 32
 
 
 def _normalize_evidence(value):
-    """Deduplicate integer event IDs while preserving order and capping length."""
-    if not isinstance(value, list):
+    """Deduplicate strict integer event IDs while preserving order and capping length."""
+    if not isinstance(value, list) or not all(type(item) is int for item in value):
         return value
     return list(dict.fromkeys(value))[:_MAX_EVIDENCE_ITEMS]
 
@@ -125,8 +125,12 @@ def _strip_json_fences(text: str) -> str:
 
 def _spread(items: list, limit: int) -> list:
     """Bound context while retaining the first and last available items."""
+    if limit <= 0 or not items:
+        return []
     if len(items) <= limit:
         return items
+    if limit == 1:
+        return [items[-1]]
     return [items[i * (len(items) - 1) // (limit - 1)] for i in range(limit)]
 
 
@@ -231,7 +235,7 @@ def evaluate(preset: str, run: dict, native: dict, actions: list, samples: list,
                 for label, path in batch:
                     allowed.add(label["event_seq"])
                     raw_bytes = Path(path).read_bytes()
-                    raw_media = image_media_type_for_path(path)
+                    raw_media = sniff_image_media_type(raw_bytes[:16])
                     data, media_type = encode_model_image(raw_bytes, raw_media)
                     encoded = base64.b64encode(data).decode("ascii")
                     content.extend([{"type": "text", "text": json.dumps(label)},

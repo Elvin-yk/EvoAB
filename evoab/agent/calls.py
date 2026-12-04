@@ -620,8 +620,6 @@ class RecordingHook(AgentHook):
         self._iter_clock = time.perf_counter()
         self._model_clock = None
         self._tools_clock = None
-        if getattr(context, "messages", None):
-            prune_stale_images(context.messages)
         new_messages = context.messages[self.seen:] if getattr(context, "messages", None) else []
         with self._lock:
             self._tool_timings = {}
@@ -787,3 +785,10 @@ class RecordingHook(AgentHook):
                 self._last_live_flush = time.monotonic()
             except (OSError, TypeError, ValueError):
                 pass
+
+    def finalize_content(self, context, content: str | None) -> str | None:
+        """Suppress nanobot's max-iterations fallback text when stopping cleanly on episode end."""
+        del context
+        if self.stopped_by_episode:
+            return ""
+        return content
