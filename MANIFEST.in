@@ -1,5 +1,6 @@
 include README.md CHANGELOG.md AGENTS.md CLAUDE.md pyrightconfig.json
 recursive-include docs *.md
+include docs/agent_skills/environment-setting-code/assets/stack_bowls_place_bowl_RLSetting.json
 recursive-include .github/workflows *.yml
 recursive-include assets *.md *.png *.html *.pdf *.sh *.txt
 recursive-include scripts *.sh *.py *.json *.md *.txt *.toml *.ts
