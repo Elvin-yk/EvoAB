@@ -83,10 +83,9 @@ class ToolOutput:
         return self.model_view(d) if for_model and self.model_view is not None else d
 
     def model_json(self) -> str:
-        """Compact opted-in views without changing raw records or other profiles."""
-        separators = (",", ":") if self.model_view is not None else None
+        """Emit compact JSON on the model wire without changing raw records."""
         return json.dumps(self.to_dict(for_model=True), ensure_ascii=False, default=str,
-                          separators=separators)
+                          separators=(",", ":"))
 
 
 class ToolProvider:
@@ -175,8 +174,14 @@ class Toolkit:
 
         if result_transform is not None:
             result = result_transform(result)
-        # After the transform, so a replacement result keeps the tool's model view.
-        result.model_view = tool_def.model_view
+        # After the transform, so a replacement result keeps the tool's model view
+        # (preserving any handler-supplied model_view when style does not override it).
+        if tool_def.model_view is not None:
+            if result.model_view is not None:
+                inner_view, outer_view = result.model_view, tool_def.model_view
+                result.model_view = lambda payload, _in=inner_view, _out=outer_view: _out(_in(payload))
+            else:
+                result.model_view = tool_def.model_view
         self.record_result(name, input_dict, result, tool_execution_seq=tool_execution_seq)
         return result
 

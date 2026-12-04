@@ -6,7 +6,7 @@ import numpy as np
 from evoab.tools.scene.geometry import _pixels
 
 MIN_RAY_ANGLE_DEG = 1.0
-MAX_REPROJECTION_ERROR_PX = 3.0
+MAX_REPROJECTION_ERROR_PX = 8.0
 
 
 def triangulate(frames, pixels):
@@ -50,16 +50,21 @@ def triangulate(frames, pixels):
     point = np.linalg.solve(projectors.sum(axis=0), np.einsum("nij,nj->i", projectors, origins))
     if not np.isfinite(point).all():
         return dict(result, reasons=["nonfinite_solution"])
-    errors, in_front = [], []
+    errors, in_front, projected_pixels = [], [], []
     for (k, t), uv in zip(calibrations, selected):
         optical = t[:3, :3].T @ (point - t[:3, 3])
         in_front.append(bool(optical[2] > 1e-6))
         if not in_front[-1]:
             errors.append(None)
+            projected_pixels.append(None)
             continue
         projected = k @ optical
-        error = float(np.linalg.norm(projected[:2] / projected[2] - uv))
+        proj_uv = projected[:2] / projected[2]
+        error = float(np.linalg.norm(proj_uv - uv))
         errors.append(error if np.isfinite(error) else None)
+        projected_pixels.append(
+            [round(float(proj_uv[1]), 1), round(float(proj_uv[0]), 1)] if np.isfinite(proj_uv).all() else None
+        )
     result.update(reprojection_errors_px=errors, in_front=in_front)
     if not all(in_front):
         result["reasons"].append("not_in_front_of_all_cameras")
@@ -68,4 +73,9 @@ def triangulate(frames, pixels):
     result["valid"] = not result["reasons"]
     if result["valid"]:
         result["point_xyz"] = point.tolist()
+    elif all(in_front):
+        # Provide the least-squares 3D estimate and reprojected [row, col] hints so the caller
+        # can see which camera pixel drifted instead of retrying blind.
+        result["approximate_point_xyz"] = point.tolist()
+        result["projected_pixels"] = projected_pixels
     return result

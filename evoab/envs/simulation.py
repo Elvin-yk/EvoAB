@@ -75,6 +75,7 @@ def server_parser(description, port, *, loopback_only=False):
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--depth", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--instruction", default=None, help="Optional custom instruction override")
     parser.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "::1") if loopback_only else None)
     parser.add_argument("--port", type=int, default=port)
     return parser

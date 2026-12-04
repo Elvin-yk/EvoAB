@@ -530,8 +530,16 @@ def execute_chunk(
             snapshot = episode.observation(cameras)
             images = snapshot_images(episode.env, snapshot, cameras, mirror=episode.artifact_mirror)
             if images:
+                static_cameras = {
+                    cam.name for cam in episode.description.environment.cameras
+                    if cam.role != "wrist"
+                }
                 image_metadata = snapshot_metadata(
-                    snapshot, [image.name for image in images], mirror=episode.artifact_mirror
+                    snapshot,
+                    [image.name for image in images],
+                    mirror=episode.artifact_mirror,
+                    omit_intrinsics=True,
+                    omit_static_extrinsics=static_cameras,
                 )
     except Exception as error:  # noqa: BLE001 - image fetch failure never undoes acknowledged motion.
         image_error = f"{type(error).__name__}: {error}"
@@ -587,12 +595,19 @@ def execute_chunk(
     moved = bool(executed_rows or partial_motion or facts.get("execution_outcome") == "partial")
     executed_flag = "unknown" if uncertain else ("some" if moved else "none")
     operator_required = bool(facts.get("requires_operator_recovery"))
+    state_payload = state_for_model(episode.state.model_dump(mode="json"))
+    for arm_state in (state_payload.get("arms") or {}).values():
+        meta = arm_state.get("metadata")
+        if isinstance(meta, dict):
+            meta.pop("T_world_from_root", None)
+            if not meta:
+                arm_state.pop("metadata", None)
     extra: dict[str, Any] = {
         "representation": representation.name,
         "requested_rows": len(targets),
         "executed_rows": executed_rows,
         "safety_clamped": any(clamped_rows),
-        "state": state_for_model(episode.state.model_dump(mode="json")),
+        "state": state_payload,
         "feedback": round_physical(feedback),
         "snapshot_id": None if snapshot is None else snapshot["snapshot_id"],
         **image_metadata,
@@ -604,11 +619,19 @@ def execute_chunk(
         extra["note"] = arguments["note"]
     if image_error:
         extra["artifact_error"] = image_error
+
+    def _chunk_model_view(payload: dict[str, Any]) -> dict[str, Any]:
+        fb = payload.get("feedback")
+        if isinstance(fb, dict) and "rows" in fb:
+            return {**payload, "feedback": {k: v for k, v in fb.items() if k != "rows"}}
+        return payload
+
     return ToolOutput(
         success=failure is None and not uncertain and not operator_required,
         error=failure,
         extra=extra,
         images=images,
+        model_view=_chunk_model_view,
         action=ActionOutcome(
             complete=failure is None and not uncertain and not operator_required and executed_rows == len(targets),
             executed=executed_flag,

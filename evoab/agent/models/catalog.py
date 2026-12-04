@@ -188,7 +188,14 @@ def _usage(usage) -> dict[str, Any]:
 class ModelClient:
     """A provider bound to one preset; synchronous for EvoAB's control loops."""
 
-    def __init__(self, preset: str, *, reasoning_effort: str | None = None, max_tokens: int | None = None):
+    def __init__(
+        self,
+        preset: str,
+        *,
+        reasoning_effort: str | None = None,
+        max_tokens: int | None = None,
+        prune_stale_images: bool = False,
+    ):
         config = load_config()
         resolved = (config.model_presets or {}).get(preset)
         if resolved is None:
@@ -204,7 +211,12 @@ class ModelClient:
         self.max_tokens = max_tokens or resolved.max_tokens
         self.temperature = resolved.temperature
         self.context_window_tokens = resolved.context_window_tokens
-        self._provider = make_provider(config, resolved)
+        pruner = None
+        if prune_stale_images:
+            from evoab.agent.calls import WatermarkedImagePruner
+
+            pruner = WatermarkedImagePruner()
+        self._provider = make_provider(config, resolved, image_pruner=pruner)
 
         def _observe_llm_call(call) -> None:
             try:
@@ -233,7 +245,17 @@ class ModelClient:
                     tool_choice=tool_choice)
 
         started, clock = time.time(), time.perf_counter()
-        response = self._loop.run_until_complete(call())
+        task = self._loop.create_task(call())
+        try:
+            response = self._loop.run_until_complete(task)
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                try:
+                    self._loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+                except BaseException:
+                    pass
+            raise
         latency = time.perf_counter() - clock
         error = (response.content or "provider error") if response.finish_reason == "error" else None
         return Completion(

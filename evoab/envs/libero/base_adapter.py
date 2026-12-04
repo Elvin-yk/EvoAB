@@ -36,10 +36,13 @@ def observation_frames(obs, sim, names, *, depth_enabled, convention, distorted_
 
 
 class LiberoAdapter:
-    def __init__(self, env, obs, *, episode_id, instruction, metadata, max_steps, depth_enabled, convention):
+    def __init__(self, env, obs, *, episode_id, instruction, metadata, max_steps, depth_enabled, convention,
+                 requested_instruction=None):
         self.env, self.obs = env, obs
         self.episode_id, self.instruction, self.metadata = episode_id, instruction, metadata
         self.max_steps, self.depth_enabled, self.convention = max_steps, depth_enabled, convention
+        req = requested_instruction.strip() if isinstance(requested_instruction, str) else ""
+        self._stop_on_native_success = not (req and req != str(instruction).strip())
         noise = getattr(env, "noise", 0)
         # Zoom/glass corruptions move pixels without changing the native camera.
         self.distorted_agentview = 20 < noise <= 30 or noise > 40
@@ -107,7 +110,8 @@ class LiberoAdapter:
         self.steps += 1
         self.commands = {"arm": opening}
         self.success = bool(self.env.check_success())
-        self.ended = bool(done or self.success or self.steps >= self.max_steps)
+        # BDDLBaseDomain.step() sets done = self._check_success() even with ignore_done=True.
+        self.ended = bool((self._stop_on_native_success and (done or self.success)) or self.steps >= self.max_steps)
         return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
 
     def step_joints(self, command):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import nullcontext
 from contextvars import ContextVar
+import io
 import json
 import threading
 import time
@@ -27,7 +28,41 @@ _LIVE_FLUSH_INTERVAL_S = 0.35
 #: Batch-pruned visual context window: keep latest N image turns, prune only when > threshold to preserve KV prefix cache.
 _KEEP_RECENT_IMAGE_TURNS = 2
 _PRUNE_IMAGE_THRESHOLD = 4
+_MODEL_IMAGE_JPEG_QUALITY = 85
 _OMITTED_IMAGE_NOTE = "[Earlier observation image omitted to save tokens; rely on the latest images and tool feedback JSON for current state.]"
+
+
+def encode_model_image(
+    data: bytes,
+    mime_type: str = "image/png",
+    *,
+    quality: int = _MODEL_IMAGE_JPEG_QUALITY,
+) -> tuple[bytes, str]:
+    """Compress opaque RGB PNG bytes to same-resolution JPEG for model transport.
+
+    Keeping the exact original pixel grid preserves pixel-to-calibration alignment
+    for ``locate`` while reducing inline base64 payloads ~5-8x so transport
+    budgets never trigger lossy dynamic downscaling.
+    """
+    if mime_type != "image/png" or not data:
+        return data, mime_type
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            if getattr(img, "is_animated", False) is True:
+                return data, mime_type
+            if "A" in img.getbands() or "transparency" in img.info:
+                return data, mime_type
+            rgb = img.convert("RGB") if img.mode != "RGB" else img
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            encoded = buf.getvalue()
+            if len(encoded) < len(data):
+                return encoded, "image/jpeg"
+    except Exception:  # noqa: BLE001 - fall back to original bytes on any decode issue.
+        pass
+    return data, mime_type
 
 
 def _message_has_image(message: dict[str, Any]) -> bool:
@@ -37,10 +72,7 @@ def _message_has_image(message: dict[str, Any]) -> bool:
     return any(isinstance(part, dict) and part.get("type") in ("image_url", "image") for part in content)
 
 
-def _strip_message_images(message: dict[str, Any]) -> bool:
-    content = message.get("content")
-    if not isinstance(content, list):
-        return False
+def _stripped_image_content(content: list[Any]) -> tuple[list[Any], int]:
     kept: list[Any] = []
     removed = 0
     for part in content:
@@ -48,11 +80,66 @@ def _strip_message_images(message: dict[str, Any]) -> bool:
             removed += 1
         else:
             kept.append(part)
+    if removed:
+        kept.append({"type": "text", "text": f"{_OMITTED_IMAGE_NOTE} ({removed} image(s) omitted)"})
+    return kept, removed
+
+
+def _strip_message_images(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    kept, removed = _stripped_image_content(content)
     if not removed:
         return False
-    kept.append({"type": "text", "text": f"{_OMITTED_IMAGE_NOTE} ({removed} image(s) omitted)"})
     message["content"] = kept
     return True
+
+
+class WatermarkedImagePruner:
+    """Batch-prune stale historical images with a monotonic watermark for wire requests.
+
+    Unlike in-place mutation of raw transcripts (which nanobot's
+    ``ContextCompactionState.accepted_messages`` ignores below its accepted
+    boundary), applying this non-destructive pruner on provider wire messages
+    guarantees bounded image count while keeping the pruned prefix byte-identical
+    across turns between batch advances so KV prefix caching stays warm.
+    """
+
+    def __init__(
+        self,
+        *,
+        keep_recent: int = _KEEP_RECENT_IMAGE_TURNS,
+        prune_threshold: int = _PRUNE_IMAGE_THRESHOLD,
+    ) -> None:
+        if keep_recent < 1 or prune_threshold < keep_recent:
+            raise ValueError("prune_threshold must be >= keep_recent >= 1")
+        self.keep_recent = keep_recent
+        self.prune_threshold = prune_threshold
+        self._watermark = 0
+        self._lock = threading.Lock()
+
+    def prune(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        image_indices = [i for i, msg in enumerate(messages) if _message_has_image(msg)]
+        count = len(image_indices)
+        with self._lock:
+            if count < self._watermark:
+                # Compaction or a fresh prompt shortened the conversation; reset watermark.
+                self._watermark = 0
+            if count - self._watermark > self.prune_threshold:
+                self._watermark = count - self.keep_recent
+            cut = self._watermark
+        if cut <= 0:
+            return messages
+        prune_set = set(image_indices[:cut])
+        out: list[dict[str, Any]] = []
+        for idx, msg in enumerate(messages):
+            if idx in prune_set and isinstance(msg.get("content"), list):
+                kept, removed = _stripped_image_content(msg["content"])
+                out.append({**msg, "content": kept} if removed else msg)
+            else:
+                out.append(msg)
+        return out
 
 
 def prune_stale_images(
@@ -144,8 +231,10 @@ class ImageInbox:
 
     def add(self, call: str, images) -> str:
         for image in images:
-            self.pending += build_image_content_blocks(image.data, image.mime_type, image.name or "image",
-                                                       f"(from {call}: {image.name or 'camera'})")
+            data, mime = encode_model_image(image.data, image.mime_type)
+            self.pending += build_image_content_blocks(
+                data, mime, image.name or "image", f"(from {call}: {image.name or 'camera'})"
+            )
         return f"{len(images)} image(s) from this call are attached in the next user message."
 
     async def drain(self):
@@ -531,8 +620,6 @@ class RecordingHook(AgentHook):
         self._iter_clock = time.perf_counter()
         self._model_clock = None
         self._tools_clock = None
-        if getattr(context, "messages", None):
-            prune_stale_images(context.messages)
         new_messages = context.messages[self.seen:] if getattr(context, "messages", None) else []
         with self._lock:
             self._tool_timings = {}
@@ -698,3 +785,10 @@ class RecordingHook(AgentHook):
                 self._last_live_flush = time.monotonic()
             except (OSError, TypeError, ValueError):
                 pass
+
+    def finalize_content(self, context, content: str | None) -> str | None:
+        """Suppress nanobot's max-iterations fallback text when stopping cleanly on episode end."""
+        del context
+        if self.stopped_by_episode:
+            return ""
+        return content

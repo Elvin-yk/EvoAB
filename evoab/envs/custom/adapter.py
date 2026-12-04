@@ -63,12 +63,14 @@ def _rotvec(q) -> np.ndarray:
 
 
 class GymAdapter:
-    def __init__(self, manifest: dict, task_id: str, seed: int):
+    def __init__(self, manifest: dict, task_id: str, seed: int, *, requested_instruction: str | None = None):
         self.manifest, self.task_id, self.seed = manifest, task_id, seed
         tasks = {t["id"]: t for t in list_tasks(manifest)}
         if task_id not in tasks:
             raise RequestRejected(f"unknown task {task_id!r}")
         self.task = tasks[task_id]
+        req = requested_instruction.strip() if isinstance(requested_instruction, str) else ""
+        self._stop_on_native_success = not (req and req != str(self.task["instruction"]).strip())
         self.obs_map, self.action_map = manifest["observation"], manifest["action"]
         self.env = resolve(manifest.get("path"), manifest["make"])(task_id, seed)
         reset = self.env.reset()
@@ -152,7 +154,7 @@ class GymAdapter:
             self.success = bool(getattr(self.env, success["method"])())
         else:
             self.success = bool((self.info or {}).get(success.get("info_key") or "success", False))
-        self.ended = bool(done or self.success or self.steps >= self.max_steps)
+        self.ended = bool(done or (self._stop_on_native_success and self.success) or self.steps >= self.max_steps)
         return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
 
     def step_joints(self, command):

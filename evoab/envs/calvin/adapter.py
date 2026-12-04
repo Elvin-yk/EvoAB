@@ -34,10 +34,12 @@ def camera_frame(camera, observation, depth_enabled):
 
 class CalvinAdapter:
     def __init__(self, env, oracle, *, task, instruction, episode_id, metadata,
-                 observation, max_steps=360, depth_enabled=False):
+                 observation, max_steps=360, depth_enabled=False, requested_instruction=None):
         self.env, self.oracle, self.task = env, oracle, task
         self.instruction, self.episode_id, self.metadata = instruction, episode_id, metadata
         self.max_steps, self.depth_enabled = max_steps, depth_enabled
+        req = requested_instruction.strip() if isinstance(requested_instruction, str) else ""
+        self._stop_on_native_success = not (req and req != str(instruction).strip())
         self.steps, self.success, self.finished, self.closed = 0, False, False, False
         self.outcome = None
         self.start_info = deepcopy(env.get_info())
@@ -114,7 +116,7 @@ class CalvinAdapter:
                        joints=[j[0] for j in joints], gripper=float(np.clip(opening, 0, 1)),
                        gripper_command=float(robot.gripper_action > 0))
         return EnvironmentState(arms={"arm": arm}, state_version=self.steps, native_steps=self.steps,
-                                ended=self.finished or self.success or self.steps >= self.max_steps,
+                                ended=self.finished or (self._stop_on_native_success and self.success) or self.steps >= self.max_steps,
                                 metadata={PROPRIOCEPTION: self.proprioception})
 
     def measure_state(self) -> StateMeasurement:

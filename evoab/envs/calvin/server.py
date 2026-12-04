@@ -67,7 +67,8 @@ def prepare(args):
                     "evaluation_profile": "direct-rgbd" if args.depth else "direct-rgb"}
         return CalvinAdapter(env, oracle, task=args.task, instruction=str(annotations[args.task][0]),
                              episode_id=args.run_id, metadata=metadata, observation=observation,
-                             max_steps=args.max_steps, depth_enabled=args.depth)
+                             max_steps=args.max_steps, depth_enabled=args.depth,
+                             requested_instruction=getattr(args, "instruction", None))
     except BaseException:
         env.close()
         raise

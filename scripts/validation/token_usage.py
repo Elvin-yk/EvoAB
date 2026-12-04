@@ -582,6 +582,7 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
             asyncio.run(hook.before_iteration(ctx0))
             asyncio.run(hook.after_iteration(ctx0))
             self.assertEqual(spec.max_iterations, 20)
+            self.assertEqual(hook.finalize_content(ctx0, "normal reply"), "normal reply")
             ended = True
             ctx1 = SimpleNamespace(
                 iteration=1, messages=[],
@@ -591,6 +592,238 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
             asyncio.run(hook.before_iteration(ctx1))
             asyncio.run(hook.after_iteration(ctx1))
             self.assertEqual(spec.max_iterations, 2)
+            self.assertEqual(
+                hook.finalize_content(ctx1, "I reached the maximum number of tool call iterations (2)..."),
+                "",
+            )
+
+    def test_watermarked_image_pruner_jpeg_verifier_triangulate_and_feedback(self):
+        import copy
+        import io
+        import numpy as np
+        from PIL import Image
+        from pydantic import ValidationError
+        from evoab.agent.calls import WatermarkedImagePruner, encode_model_image
+        from evoab.envs.protocol.snapshots import CameraFrame
+        from evoab.servers.verifier.model import IndependentVerdict, ReviewNotes, Verdict, _spread
+        from evoab.tools.clean import feedback_view
+        from evoab.tools.scene.triangulation import triangulate
+
+        # 1) Opaque RGB PNG compresses to smaller JPEG at exact resolution; RGBA PNG stays PNG.
+        rng = np.random.default_rng(7)
+        rgb_buf = io.BytesIO()
+        Image.fromarray(rng.integers(0, 255, (128, 128, 3), dtype=np.uint8)).save(rgb_buf, format="PNG")
+        enc, mime = encode_model_image(rgb_buf.getvalue(), "image/png")
+        self.assertEqual(mime, "image/jpeg")
+        self.assertLess(len(enc), len(rgb_buf.getvalue()))
+        with Image.open(io.BytesIO(enc)) as decoded:
+            self.assertEqual(decoded.size, (128, 128))
+        rgba_buf = io.BytesIO()
+        Image.new("RGBA", (16, 16), (10, 20, 30, 128)).save(rgba_buf, format="PNG")
+        _, rgba_mime = encode_model_image(rgba_buf.getvalue(), "image/png")
+        self.assertEqual(rgba_mime, "image/png")
+
+        # 2) WatermarkedImagePruner preserves KV prefix across turns between batch jumps without mutating inputs.
+        pruner = WatermarkedImagePruner(keep_recent=2, prune_threshold=4)
+        msgs = [{"role": "system", "content": "sys"}]
+        for idx in range(1, 8):
+            msgs.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"turn {idx}"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,IMG{idx}"}},
+                ],
+            })
+            before = copy.deepcopy(msgs)
+            out = pruner.prune(msgs)
+            self.assertEqual(msgs, before)
+            kept_imgs = sum(
+                1 for m in out if isinstance(m.get("content"), list)
+                and any(p.get("type") == "image_url" for p in m["content"])
+            )
+            if idx <= 4:
+                self.assertEqual(kept_imgs, idx)
+            elif idx == 5:
+                self.assertEqual(kept_imgs, 2)
+                prefix_turn5 = out[:6]
+            elif idx == 6:
+                self.assertEqual(kept_imgs, 3)
+                self.assertEqual(out[:6], prefix_turn5)  # Byte-identical KV prefix!
+            elif idx == 7:
+                self.assertEqual(kept_imgs, 4)
+                self.assertEqual(out[:6], prefix_turn5)  # Still byte-identical KV prefix!
+
+        # 3) ReviewNotes/Verdict deduplicate & cap >32 strict int evidence IDs, reject unhashable/bool via ValidationError, and _spread handles limit<=1.
+        notes = ReviewNotes.model_validate({
+            "observations": "x" * 4500,
+            "evidence": list(range(1, 40)),
+        })
+        self.assertEqual(len(notes.observations), 4000)
+        self.assertEqual(len(notes.evidence), 32)
+        self.assertEqual(notes.evidence[0], 1)
+        for schema_cls, payload in (
+            (ReviewNotes, {"observations": "ok", "evidence": [{"event_seq": 1}]}),
+            (ReviewNotes, {"observations": "ok", "evidence": [1, True]}),
+            (Verdict, {"result": "success", "evidence": [{"event_seq": 1}], "failure_reason": "ok", "lesson": "ok"}),
+            (IndependentVerdict, {"result": "success", "evidence": [1, True], "failure_reason": "ok", "lesson": "ok"}),
+        ):
+            with self.assertRaises(ValidationError):
+                schema_cls.model_validate(payload)
+        self.assertEqual(_spread([10, 20, 30], 1), [30])
+        self.assertEqual(_spread([10, 20, 30], 0), [])
+        self.assertEqual(_spread([10, 20, 30], 2), [10, 30])
+
+        # 4) feedback_view trims verbose pose/IK noise even when targets_reached=False.
+        fb = feedback_view({
+            "targets_reached": False,
+            "pose_reached": False,
+            "stop_reason": "stalled",
+            "control_frames": {"arm": "world"},
+            "profile": "standard",
+            "ik_statistics": {"ik_request_failures": 0},
+            "arms": {"arm": {"position_error_m": 0.04, "target_position": [0, 0, 1], "actual_position": [0, 0, 0.96]}},
+        })
+        self.assertEqual(fb["stop_reason"], "stalled")
+        self.assertNotIn("control_frames", fb)
+        self.assertNotIn("ik_statistics", fb)
+        self.assertNotIn("target_position", fb["arms"]["arm"])
+        self.assertEqual(fb["arms"]["arm"]["position_error_m"], 0.04)
+
+        # 5) triangulate tolerates 5px pick offset and returns approximate_point_xyz + projected_pixels on >8px error.
+        k = np.array([[200.0, 0.0, 128.0], [0.0, 200.0, 128.0], [0.0, 0.0, 1.0]])
+        t1 = np.eye(4)
+        t1[:3, 3] = [-0.5, 0.0, 0.0]
+        t2 = np.eye(4)
+        t2[:3, 3] = [0.5, 0.0, 0.0]
+        f1 = CameraFrame(rgb=np.zeros((256, 256, 3), dtype=np.uint8), intrinsic_K=k, T_world_from_optical=t1)
+        f2 = CameraFrame(rgb=np.zeros((256, 256, 3), dtype=np.uint8), intrinsic_K=k, T_world_from_optical=t2)
+        # True point [0, 0, 1.0] projects to u1=228,v1=128 and u2=28,v2=128.
+        ok_res = triangulate([f1, f2], [[133, 228], [128, 28]])  # 5px vertical mismatch -> valid under 8px threshold
+        self.assertTrue(ok_res["valid"])
+        self.assertIn("point_xyz", ok_res)
+        bad_res = triangulate([f1, f2], [[160, 228], [128, 28]])  # 32px vertical mismatch -> invalid but returns hints
+        self.assertFalse(bad_res["valid"])
+        self.assertIn("approximate_point_xyz", bad_res)
+        self.assertEqual(len(bad_res["projected_pixels"]), 2)
+
+        # 6) Custom instruction suppresses native-oracle early stop in GymAdapter.
+        import numpy as _np
+        from evoab.envs.custom.adapter import GymAdapter
+        from evoab.envs.protocol.contracts import ArmCommand, Pose, PoseCommand
+
+        class _FakeGymEnv:
+            def reset(self):
+                return {"pos": _np.zeros(3), "quat": _np.array([1.0, 0.0, 0.0, 0.0]),
+                        "cam": _np.zeros((8, 8, 3), dtype=_np.uint8)}, {}
+
+            def step(self, action):
+                del action
+                return {"pos": _np.zeros(3), "quat": _np.array([1.0, 0.0, 0.0, 0.0]),
+                        "cam": _np.zeros((8, 8, 3), dtype=_np.uint8)}, 1.0, False, False, {"success": True}
+
+        manifest = {
+            "name": "fake_custom",
+            "make": "unused:factory",
+            "tasks": [{"id": "t1", "instruction": "native task"}],
+            "max_steps": 10,
+            "control_hz": 10.0,
+            "observation": {"ee_pos": "pos", "ee_quat": "quat", "cameras": {"front": "cam"}},
+            "action": {"type": "absolute_eef", "gripper_open": 1.0, "gripper_closed": 0.0},
+        }
+        cmd = PoseCommand(arms={"arm": ArmCommand(pose=Pose(position=[0.0, 0.0, 0.0], quaternion=[1.0, 0.0, 0.0, 0.0]), gripper=1.0)})
+        with patch("evoab.envs.custom.adapter.resolve", return_value=lambda tid, seed: _FakeGymEnv()):
+            native_adapter = GymAdapter(manifest, "t1", 0, requested_instruction=None)
+            native_receipt = native_adapter.step_pose(cmd)
+            self.assertTrue(native_adapter.success)
+            self.assertTrue(native_receipt.state.ended)
+
+            custom_adapter = GymAdapter(manifest, "t1", 0, requested_instruction="custom task override")
+            custom_receipt = custom_adapter.step_pose(cmd)
+            self.assertTrue(custom_adapter.success)
+            self.assertFalse(custom_receipt.state.ended)
+
+        # 6b) LIBERO BDDLBaseDomain.step() sets done=True on native check_success() even with ignore_done=True;
+        # custom instructions must not end early on native done/success while default instructions still do.
+        from evoab.envs.libero.base_adapter import LiberoAdapter
+        from evoab.envs.protocol.contracts import ArmState
+
+        class _FakeLiberoEnv:
+            def step(self, action):
+                del action
+                return {}, 1.0, True, {}
+
+            def check_success(self):
+                return True
+
+        fake_arm = {"arm": ArmState(control_pose=Pose(position=[0.0, 0.0, 0.0], quaternion=[1.0, 0.0, 0.0, 0.0]), gripper=1.0, gripper_command=1.0)}
+        for stop_on_native, expected_ended in ((True, True), (False, False)):
+            lad = LiberoAdapter.__new__(LiberoAdapter)
+            lad.env = _FakeLiberoEnv()
+            lad.obs = {}
+            lad.binding = SimpleNamespace(read=lambda _cmds: fake_arm)
+            lad.commands = {"arm": 1.0}
+            lad.steps, lad.success, lad.ended, lad.closed, lad.max_steps = 0, False, False, False, 10
+            lad._stop_on_native_success = stop_on_native
+            receipt = lad._step([0.0] * 7, 1.0)
+            self.assertTrue(lad.success)
+            self.assertEqual(receipt.state.ended, expected_ended)
+
+        # 7) Cancelled run skips post-seal verification (including SDK cancel without run_agent)
+        # and preserves execution_uncertain / session_finalize_failed categories.
+        from types import SimpleNamespace as _NS
+        from evoab import SessionConfig
+        from evoab.agent.loop import AgentResult
+        from evoab.envs.base import EpisodeOutcome
+        from evoab.session import _finalize_run
+
+        with tempfile.TemporaryDirectory() as tmp_cancel:
+            sdir = Path(tmp_cancel)
+            ep = _NS(outcome={"task_success": False, "native_steps": 5}, state=_NS(native_steps=5, ended=False))
+            integ = _NS(
+                episode=ep,
+                finalize=lambda **kw: EpisodeOutcome(
+                    success=False, accepted=False, retryable=False, failure_category="agent_error", metadata={},
+                ),
+            )
+            asm = _NS(
+                session_dir=sdir,
+                executor=_NS(close=lambda: None),
+                code_tools=None,
+                observation_profile=None,
+                integration_session=integ,
+                allow_automatic_retry=False,
+                artifacts=_NS(close=lambda: None, status=lambda: {"failed": 0, "pending": 0}),
+            )
+            subs = _NS(errors={}, close=lambda: None)
+            args = SessionConfig(
+                benchmark="libero",
+                env_url="http://fixture.invalid",
+                benchmark_options={"task": "t1"},
+                instruction="custom",
+                verifier_model="qwen3-8-max",
+            ).resolve()
+            # (a) Explicit SDK cancel() before run_agent(): result=None, error_msg=None, cancelled=True.
+            run_res, pending_job = _finalize_run(
+                asm, subs, args, None, None, time.time() - 1.0, cancelled=True, bus=EventBus(),
+            )
+            self.assertIsNone(pending_job)
+            self.assertEqual(run_res.record.get("failure_category"), "cancelled")
+            self.assertNotIn("verification", run_res.record)
+
+            # (b) Cancelled run with execution_uncertain skips verification without masking failure_category.
+            run_res_uncertain, pending_job_uncertain = _finalize_run(
+                asm,
+                subs,
+                args,
+                AgentResult(success=False, stop_reason="cancelled", cleanup_error="drain failed"),
+                "Interrupted by user (Ctrl-C)",
+                time.time() - 1.0,
+                cancelled=True,
+                bus=EventBus(),
+            )
+            self.assertIsNone(pending_job_uncertain)
+            self.assertEqual(run_res_uncertain.record.get("failure_category"), "execution_uncertain")
+            self.assertNotIn("verification", run_res_uncertain.record)
 
     def test_obs_toolpackage_and_verifier_and_sequence_summary(self):
         class _FakeResp:
@@ -674,9 +907,11 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
 
             class _FakeClient:
                 model = "vlm-verifier"
+                seen_efforts = []
 
-                def __init__(self, preset):
+                def __init__(self, preset, *, reasoning_effort=None):
                     self.preset = preset
+                    self.seen_efforts.append(reasoning_effort)
 
                 def complete(self, messages):
                     del messages
@@ -692,6 +927,7 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
                     "verifier-preset", {"task": "open_drawer"}, {"task_success": True},
                     [], samples, max_camera_groups=1, images_per_request=1, native_event_seq=10, run_dir=Path(tmp),
                 )
+            self.assertEqual(_FakeClient.seen_efforts, ["low"])
             self.assertAlmostEqual(verdict["latency_s"], 0.8, places=2)
             self.assertNotIn("usage", verdict)
             self.assertEqual(collect_run_accounting(Path(tmp))["usage_by_phase"]["verifier"]["total_tokens"], 2160)

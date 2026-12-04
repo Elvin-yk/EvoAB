@@ -34,6 +34,31 @@ BASE_ROBOT_TOOLS = {"view_env_state", "capture_scene",
 CODE_TOOLS = {"write_code", "run_code"}
 
 
+class _FixtureMirror:
+    """Minimal artifact mirror stub backing Environment's Step-0 observation fixture."""
+
+    def __init__(self, png_bytes: bytes):
+        self.store = SimpleNamespace(read_bytes=lambda artifact_id: png_bytes)
+
+    def mirror_ref(self, ref):
+        return ref
+
+    def local_path(self, ref):
+        return f"/fixture/{ref['artifact_id']}"
+
+
+def _fixture_png_bytes() -> bytes:
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (4, 4), (128, 128, 128)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_FIXTURE_PNG = _fixture_png_bytes()
+
+
 class Environment:
     def __init__(self, integration):
         self.closed = False
@@ -45,17 +70,35 @@ class Environment:
                     grasp_site_description="Fixture grasp frame", rotation_radius_m=0.1)],
                 cameras=[CameraDescription(name="front")],
                 control_frequency_hz=20.0, max_episode_steps=100))
-        self.initial = {"snapshot_id": "initial", "state_version": 0, "cameras": {},
+        self.initial = {
+            "snapshot_id": "initial",
+            "state_version": 0,
+            "captured_at": 0.0,
+            "manifest": {"artifact_id": "initial_manifest.json", "media_type": "application/json"},
+            "cameras": {
+                "front": {
+                    "rgb": {"artifact_id": "front_0.png", "media_type": "image/png"},
+                    "image_size": [4, 4],
+                    "intrinsic_K": [[10.0, 0.0, 2.0], [0.0, 10.0, 2.0], [0.0, 0.0, 1.0]],
+                    "T_world_from_optical": [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                }
+            },
             "state": {"arms": {"arm": {
                 "control_pose": {"position": [0., 0., 0.], "quaternion": [1., 0., 0., 0.]},
                 "joints": [], "gripper": 1., "gripper_command": 1.}},
-                "state_version": 0, "native_steps": 0, "ended": False}}
+                "state_version": 0, "native_steps": 0, "ended": False},
+        }
 
     def connect(self):
         return self.info
 
     def attach_artifact_store(self, store):
-        return SimpleNamespace()
+        return _FixtureMirror(_FIXTURE_PNG)
 
     def record(self, step):
         return self.initial

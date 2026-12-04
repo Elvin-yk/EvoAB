@@ -62,26 +62,6 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
                execution="stepwise"):
     opening_models = opening_models or {}
     wholepath = execution == "wholepath"
-    when = "once after the path" if wholepath else "within the same max_steps budget"
-    # Without a metric model, a declared tolerance checks the measured 0-1 opening instead.
-    tracking = (f"A calibrated explicit opening is tracked {when};"
-                if opening_models or normalized_opening_tolerance is None else
-                f"An explicit opening is checked against the measured 0-1 opening within "
-                f"{normalized_opening_tolerance:g} (opening_basis=measured_normalized_opening), {when}; "
-                "a reading the environment does not mark as measured stays unknown;")
-    after_arrival = (" a blocked or slipping gripper reports opening_status=not_reached." if wholepath else
-                     " after pose arrival the arm holds while the opening continues.")
-    # Stepwise waypoint behaviour that one preflighted path does not have.
-    waypoint_recovery = ("" if wholepath else
-        "On supported backends, a rejected waypoint may trigger one search for a temporary execution goal within 80% "
-        "of those tolerances. Native waypoint IK remains strict; arrival still uses measured error from the original "
-        "goal. There is no automatic return to the exact center or coarse-to-fine phase. Inspect goal_recovery and "
-        "per-arm execution_target_position/execution_target_quaternion when recovery occurs. ")
-    rotation_budget = "" if wholepath else "Rotation consumes displacement budget. "
-    path = (" One move is one preflighted path: the environment checks the whole path before dispatch, runs it "
-            "without intermediate stops and arrival is checked once. The profile increment is a path segment, not "
-            "a speed, and increment times max_steps bounds travel. A distant or blocked target may stop at "
-            "reachable_prefix, which is not the original goal." if wholepath else "")
     if opening_models and set(opening_models) != set(arms):
         raise ValueError("Opening calibration must cover all tool arms")
     arm = {"type": "string", "enum": list(arms)}
@@ -90,7 +70,7 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
     if opening_models:
         target_fields["gripper_opening_m"] = {
             "type": "number", "minimum": 0, "maximum": max(m["max_opening_m"] for m in opening_models.values()),
-            "description": "Full inward pad gap in metres. Supply either this field or gripper.",
+            "description": "Full inward pad gap in metres (mutually exclusive with gripper).",
         }
     else:
         target_fields["gripper"] = {"anyOf": [gripper_command, OPENING]}
@@ -100,21 +80,32 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
         "type": "integer",
         "minimum": 1,
         "maximum": MAX_MOVE_STEPS,
-        "description": f"Pose goals only. Defaults to {DEFAULT_MOVE_STEPS}.",
+        "description": f"Pose goals only (default {DEFAULT_MOVE_STEPS}).",
     }
     position_tolerance = {"type": "number", "minimum": .001, "maximum": .1}
     orientation_tolerance = {"type": "number", "minimum": .02, "maximum": .5}
-    profiles = "; ".join(
-        f"{name}: {limits.max_step_m:g}m increments/{limits.position_tolerance_m:g}m position/{limits.orientation_tolerance_rad:g}rad orientation tolerance"
+    profiles_text = "; ".join(
+        f"{name}({limits.max_step_m:g}m/{limits.position_tolerance_m:g}m/{limits.orientation_tolerance_rad:g}rad)"
         for name, limits in profiles.items()
+    )
+    opening_note = (
+        f" Explicit opening tolerance={normalized_opening_tolerance:g}."
+        if not opening_models and normalized_opening_tolerance is not None
+        else ""
+    )
+    path_note = (
+        " Whole-path preflight: executes without intermediate stops; distant/blocked goals may stop at reachable_prefix."
+        if wholepath
+        else " Rejected waypoints may trigger goal_recovery within 80% tolerance."
     )
     return [
         ToolSpec("move",
-            "Move to a specified end-effector pose, hold in place, or operate a gripper. Unlisted arms and arms without a pose hold their measured pose. Omitted gripper retains the previous command. "
-            "To grasp, omit pose and set gripper to 'close'; the gripper maintains the closing command even if it grips an object before closing fully. To release, omit pose and set gripper to 'open'. To hold all arms and retain all gripper commands, omit targets. "
-            "When no target contains a pose, steps sets the number of control periods (default 1 for hold, 6 for gripper actuation; maximum 40 and 12 respectively). Use a separate call for a gripper-only change and an explicit pose goal. "
-            "Pose goals use [x,y,z,roll,pitch,yaw] in metres and fixed-axis XYZ radians (R=Rz(yaw)@Ry(pitch)@Rx(roll)). All six values are required for a pose goal. A numeric opening on a pose target applies during motion. "
-            f"Profiles: {profiles}. Profiles add no offset. Tolerances define final arrival around the original goal. {waypoint_recovery}Position and orientation interpolate together; one goal does not express 'move then rotate'. Use separate calls and inspect completed feedback before dependent actions. {rotation_budget}These are target bounds, not collision guarantees. Unlisted arms hold; target list order is not a sequence. Inspect feedback.pose_reached, targets_reached, per-arm opening_reached, steps_executed and stop_reason. {tracking}{after_arrival} opening_stalled/opening_unavailable are not target completion or contact evidence. Omitted opening retains the complete drive intent without requiring a held object to close to zero. Pose arrival is not object contact. Returns state, feedback, snapshot_id and final RGB images from the first scene camera and participating arms' wrists when available." + path,
+            "Move to an absolute pose, hold, or actuate gripper. Omitted pose holds; omitted gripper retains prior command; "
+            "omitted targets holds all arms. Grasp/release: omit pose and set gripper='close'|'open' (steps default 6, max 12; hold default 1, max 40). "
+            "Pose: [x,y,z,roll,pitch,yaw] (world metres, fixed-axis XYZ radians, R=Rz@Ry@Rx); numeric opening applies during motion. "
+            f"Profiles (step/pos_tol/ori_tol): {profiles_text}.{opening_note}{path_note} "
+            "Position & orientation interpolate together; use separate calls for dependent phases. "
+            "Check feedback (pose_reached, targets_reached, opening_reached, steps_executed, stop_reason) and returned RGB; pose arrival != object contact.",
             schema({"profile": {"type": "string", "enum": list(MOTION_PROFILES), "default": "standard"},
                     "targets": targets, "steps": {"type": "integer", "minimum": 1, "maximum": 40},
                     "max_steps": budget, "position_tolerance_m": position_tolerance,
@@ -258,6 +249,8 @@ class GripperTools(ToolProvider):
                              operator_required=bool(facts.get("requires_operator_recovery")))
 
     def action_output(self, reply, *, cameras=None, facts=None):
+        from evoab.tools.clean import feedback_view
+
         self.episode.publish(reply)
         image_error = None
         image_metadata = {}
@@ -269,13 +262,29 @@ class GripperTools(ToolProvider):
                 self.episode.env, snapshot, cameras, mirror=self.episode.artifact_mirror
             )
             if images:
-                image_metadata = snapshot_metadata(snapshot, [image.name for image in images],
-                                                   mirror=self.episode.artifact_mirror)
+                static_cameras = {
+                    cam.name for cam in self.episode.description.environment.cameras
+                    if cam.role != "wrist"
+                }
+                image_metadata = snapshot_metadata(
+                    snapshot,
+                    [image.name for image in images],
+                    mirror=self.episode.artifact_mirror,
+                    omit_intrinsics=True,
+                    omit_static_extrinsics=static_cameras,
+                )
         except Exception as error:  # noqa: BLE001 - image transport must not replay acknowledged physical work.
             images = []
             image_error = f"{type(error).__name__}: {error}"
-        return ToolOutput(extra={"state": state_for_model(self.episode.state.model_dump(mode="json")),
-            "feedback": round_physical(reply.feedback),
+        state_payload = state_for_model(self.episode.state.model_dump(mode="json"))
+        for arm_state in (state_payload.get("arms") or {}).values():
+            meta = arm_state.get("metadata")
+            if isinstance(meta, dict):
+                meta.pop("T_world_from_root", None)
+                if not meta:
+                    arm_state.pop("metadata", None)
+        return ToolOutput(extra={"state": state_payload,
+            "feedback": round_physical(feedback_view(reply.feedback)),
             **({"artifact_error": error} if (error := reply.artifact_error or image_error) else {}),
             "snapshot_id": None if snapshot is None else snapshot["snapshot_id"],
             **image_metadata, "image_cameras": [image.name for image in images]}, images=images,

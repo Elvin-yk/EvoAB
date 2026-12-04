@@ -37,22 +37,43 @@ def snapshot_images(client, manifest, cameras=None, *, mirror):
     return images
 
 
-def snapshot_metadata(manifest, cameras, *, mirror):
-    """Project only the attached image grids; never substitute live calibration."""
+def snapshot_metadata(
+    manifest,
+    cameras,
+    *,
+    mirror,
+    omit_intrinsics: bool = False,
+    omit_static_extrinsics: set[str] | frozenset[str] = frozenset(),
+):
+    """Project only the attached image grids; never substitute live calibration.
+
+    Action receipts may omit constant intrinsics and static-camera extrinsics
+    that were already delivered in the initial observation or ``capture_scene``
+    (full exact calibration remains in ``observation_path``).
+    """
+    cam_meta = {}
+    for name in cameras:
+        cam = manifest["cameras"][name]
+        entry = {
+            "image_size": cam["image_size"],
+            "image_path": str(mirror.local_path(cam["rgb"])),
+        }
+        if not omit_intrinsics:
+            entry["intrinsic_K"] = cam.get("intrinsic_K")
+        if name not in omit_static_extrinsics:
+            entry["T_world_from_optical"] = cam.get("T_world_from_optical")
+        if cam.get("calibration"):
+            entry["calibration"] = {
+                key: value for key, value in cam["calibration"].items()
+                if key in ("status", "source", "reason", "pixel_coordinates")
+            }
+        cam_meta[name] = entry
     return {
         "snapshot_id": manifest["snapshot_id"],
         "image_state_version": manifest["state_version"],
         "observation_path": str(mirror.local_path(manifest["manifest"])),
         "captured_at": manifest["captured_at"],
-        "camera_calibration": {name: {
-            "image_size": manifest["cameras"][name]["image_size"],
-            "intrinsic_K": manifest["cameras"][name].get("intrinsic_K"),
-            "T_world_from_optical": manifest["cameras"][name].get("T_world_from_optical"),
-            "image_path": str(mirror.local_path(manifest["cameras"][name]["rgb"])),
-            **({"calibration": {key: value for key, value in manifest["cameras"][name]["calibration"].items()
-                                if key in ("status", "source", "reason", "pixel_coordinates")}}
-               if manifest["cameras"][name].get("calibration") else {}),
-        } for name in cameras},
+        "camera_calibration": cam_meta,
     }
 
 
@@ -162,6 +183,17 @@ def locate(episode, *, perception, method, snapshot_id, camera=None, prompt=None
     return ToolOutput(extra=round_physical(payload), images=[ImageAttachment(data, name="locate_overlay")])
 
 
+def _draw_coord_ticks(draw: ImageDraw.ImageDraw, width: int, height: int) -> None:
+    """Draw compact pixel coordinate ticks along top/left edges of locate overlays."""
+    step = 64 if min(width, height) >= 192 else 32
+    for x in range(step, width, step):
+        draw.line((x, 0, x, 5), fill="yellow", width=1)
+        draw.text((x + 2, 1), str(x), fill="yellow")
+    for y in range(step, height, step):
+        draw.line((0, y, 5, y), fill="yellow", width=1)
+        draw.text((2, y + 2), str(y), fill="yellow")
+
+
 def _triangulate(episode, snapshot_id, observations, cameras):
     if not isinstance(observations, list) or not 2 <= len(observations) <= min(3, len(cameras)):
         raise RequestRejected("triangulate requires 2-3 distinct camera observations")
@@ -175,19 +207,30 @@ def _triangulate(episode, snapshot_id, observations, cameras):
               for name in names]
     pixels = [item["pixel"] for item in observations]
     geometry = triangulate(frames, pixels)
+    projected_pixels = geometry.get("projected_pixels") or []
     images, overlays = [], {}
-    for name, frame, (row, col) in zip(names, frames, pixels):
+    for idx, (name, frame, (row, col)) in enumerate(zip(names, frames, pixels)):
         overlay = Image.fromarray(frame.rgb)
         draw = ImageDraw.Draw(overlay)
+        _draw_coord_ticks(draw, overlay.width, overlay.height)
         draw.ellipse((col - 4, row - 4, col + 4, row + 4), outline="red", width=2)
+        if idx < len(projected_pixels) and projected_pixels[idx] is not None:
+            prow, pcol = projected_pixels[idx]
+            draw.ellipse((pcol - 4, prow - 4, pcol + 4, prow + 4), outline="cyan", width=2)
+            draw.line((col, row, pcol, prow), fill="cyan", width=1)
         buffer = BytesIO()
         overlay.save(buffer, format="PNG")
         data = buffer.getvalue()
         overlays[name] = {"artifact_id": episode.artifacts.put_bytes(data, "image/png")["artifact_id"]}
         images.append(ImageAttachment(data, name=f"triangulate_{name}"))
+    msg = (
+        "Red=picked pixel; cyan=reprojected 3D midpoint (use approximate_point_xyz as rough estimate or refine picked pixel toward cyan)."
+        if not geometry.get("valid") and projected_pixels
+        else "Inspect red markers in both views; geometric consistency does not prove semantic point identity."
+    )
     return ToolOutput(extra=round_physical({
         "method": "triangulate", "snapshot_id": snapshot_id, "state_version": manifest["state_version"],
         "coordinate_order": "row_col", "observations": observations, "geometry": geometry,
         "overlays": overlays, "image_cameras": [image.name for image in images],
-        "message": "Inspect both markers: geometric consistency does not verify that they depict the same physical point.",
+        "message": msg,
     }), images=images)

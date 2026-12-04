@@ -11,6 +11,7 @@ def parser():
     p.add_argument("--manifest-json", type=Path, required=True)
     p.add_argument("--task", required=True)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--instruction", default=None)
     p.add_argument("--run-id", required=True)
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--host", default="127.0.0.1")
@@ -24,7 +25,7 @@ def main():
 
     def factory():
         from evoab.envs.custom.adapter import GymAdapter
-        return GymAdapter(manifest, args.task, args.seed)
+        return GymAdapter(manifest, args.task, args.seed, requested_instruction=getattr(args, "instruction", None))
 
     serve_episode(factory, args, "custom")
 
