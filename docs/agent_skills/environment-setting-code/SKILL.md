@@ -37,24 +37,26 @@ valid contacts in `start_states` when they meet the entry condition, or in
 `terminal_states` when they meet the success condition. Each sample stores
 numeric robot joint angles and gripper opening, plus its `scene_id`.
 
-Attach a `reset_ref` for any sample used to reset to a stage boundary. It
-must restore the object poses and grasp at that boundary. Reuse a terminal
-sample as the next stage's start when it meets that stage's entry condition
-in the same scene and its boundary state can be restored. Check sample counts
-for each scene and stage. Report any shortfall and its main rejection reasons,
-and mark the setting `draft`.
+For a sample used to reset to a stage boundary, set `reset_ref` to the path
+of its saved RoboDojo snapshot, relative to the setting JSON directory. The
+snapshot must restore the object poses and grasp at that boundary. Reuse a
+terminal sample as the next stage's start when it meets that stage's entry
+condition in the same scene and its boundary state can be restored. Check
+sample counts for each scene and stage. Report any shortfall and its main
+rejection reasons, and mark the setting `draft`.
 
 ## Write the setting
 
 Save the setting as `taskname_subname_RLSetting.json`.
 The [RLSetting template](assets/stack_bowls_place_bowl_RLSetting.json) shows
 the output structure and sample counts with synthetic data marked `draft`.
-Use a JSON parser to inspect its metadata and a few sample points.
+Its `reset_ref` values are `null` because it has no captured snapshots. Use
+a JSON parser to inspect its metadata and a few sample points.
 
 - `task`, `subtask`, and `status` identify the task and readiness.
 - `environment` holds the RoboDojo scene, sampling counts, and object layouts.
-  `state_format` defines joint order, gripper scale, pose components, coordinate
-  frames, and units.
+- Top-level `state_format` defines joint order, gripper scale, pose
+  components, coordinate frames, and units.
 - `stages` lists actions in execution order. Each stage includes `stage_name`,
   `entry_condition`, `success_condition`, `failure_condition`, explicit
   `start_states` and `terminal_states` arrays, and a short `reward_rule`.
