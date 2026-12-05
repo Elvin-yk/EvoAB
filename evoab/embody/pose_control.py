@@ -75,7 +75,9 @@ def same_pose(first: Pose, second: Pose) -> bool:
     return within_pose_step(first, second, max_step_m=1e-10, max_step_rad=1e-7)
 
 
-def bounded_motion_profiles(max_step_m: float) -> dict[str, dict[str, float]]:
+def bounded_motion_profiles(
+    max_step_m: float, *, position_tolerances_m: tuple[float, float, float] = (0.015, 0.008, 0.004),
+) -> dict[str, dict[str, float]]:
     """Subdivide tool motion within the native pose-step translation bound."""
     return {
         profile: {
@@ -84,9 +86,9 @@ def bounded_motion_profiles(max_step_m: float) -> dict[str, dict[str, float]]:
             "orientation_tolerance_rad": orientation_tolerance,
         }
         for profile, increment, position_tolerance, orientation_tolerance in (
-            ("standard", 0.025, 0.015, 0.10),
-            ("approach", 0.018, 0.008, 0.08),
-            ("precision", 0.006, 0.004, 0.05),
+            ("standard", 0.025, position_tolerances_m[0], 0.10),
+            ("approach", 0.018, position_tolerances_m[1], 0.08),
+            ("precision", 0.006, position_tolerances_m[2], 0.05),
         )
     }
 

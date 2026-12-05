@@ -42,6 +42,6 @@ def robot_description(*, frame: str, period_s: float, max_steps: int, max_step_m
             "image_recording_stride": image_recording_stride(1 / period_s),
             "normalized_opening_tolerance": 0.05,
             "finish_statuses": ["success", "failure", "give_up"],
-            "motion_profiles": bounded_motion_profiles(max_step_m),
+            "motion_profiles": bounded_motion_profiles(max_step_m, position_tolerances_m=(0.02, 0.015, 0.005)),
         },
     )

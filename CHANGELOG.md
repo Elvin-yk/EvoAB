@@ -16,7 +16,10 @@
   initial_observation setting rather than the former branch's Studio checkbox.
 - Restart prepared environment services and clients together: sampled recordings
   now advertise sampled_artifact_index and mirror portable RGB/manifest
-  references into each client run directory. Existing run evidence is retained.
+  references into each client run directory. Upgrade and roll back both sides as
+  one deployment: an older client cannot record samples from the new service.
+  Existing run evidence is retained. A later sample sync can retry failed local
+  artifact writes after storage recovers, independently of robot commands.
 
 
 - Add the Zerith H1 Pro MuJoCo robot with separately commanded base, torso and

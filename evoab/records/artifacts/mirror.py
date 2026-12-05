@@ -30,6 +30,9 @@ class RemoteArtifactMirror:
         """Fetch one remote ref once and return its local artifact reference."""
         remote_id = _artifact_id(reference)
         cached = self._refs.get(remote_id)
+        if cached is not None and retain and self.store.describe(cached["artifact_id"])["persistence"] == "failed":
+            # A later sample sync may refetch evidence after a failed durable write.
+            cached = None
         if cached is not None:
             if retain and cached.get("temporary"):
                 local = self.store.put_bytes(self.store.read_bytes(cached["artifact_id"]), cached["media_type"], retain=True)

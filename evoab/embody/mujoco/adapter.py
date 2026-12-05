@@ -54,7 +54,7 @@ def load_mujoco_hardware_config(
     with path.open("rb") as file:
         config = tomllib.load(file)
     kinematics = config.get("kinematics", {})
-    if not isinstance(kinematics, dict) or set(kinematics) - {"urdf", "base_link", "tip_links", "guards"}:
+    if not isinstance(kinematics, dict) or set(kinematics) - KinematicsConfig.model_fields.keys():
         raise ValueError("Invalid [kinematics] section")
     if set(kinematics) & {"urdf", "base_link", "tip_links"}:
         chain = KinematicsConfig.model_validate(kinematics)
@@ -176,6 +176,10 @@ class FixedBaseMuJoCoAdapter:
     @property
     def ended(self) -> bool:
         return self.outcome is not None or self.steps >= self.max_steps
+
+    @property
+    def terminated(self) -> bool:
+        return self.outcome is not None and self.steps < self.max_steps
 
     def site_pose(self, site_id: int) -> Pose:
         import mujoco
@@ -307,7 +311,7 @@ class FixedBaseMuJoCoAdapter:
         }
         return CapturedObservation(
             self.episode_id, self.steps, time.time(), self.read_state().model_dump(mode="json"),
-            frames, terminated=self.outcome is not None and self.steps < self.max_steps,
+            frames, terminated=self.terminated,
             truncated=self.steps >= self.max_steps,
         )
 

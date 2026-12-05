@@ -78,11 +78,114 @@ assert "mujoco" not in sys.modules
                 lifted = Pose(position=np.asarray(pose.position) + [0, 0, .005], quaternion=pose.quaternion)
                 self.assertEqual(flat.check_path([{"arm": lifted}], seed, current).reason, "singular_configuration")
 
+    def test_public_offline_pose_path_facade(self):
+        from evoab.embody.feasibility import check_pose_path
+        for n in (6, 7):
+            with self.subTest(dof=n):
+                ik = solver(n)
+                seed = np.array([.2, -.4, .6, .2, .6, -.3, .1][:n])
+                joints = {"arm": seed.tolist()}
+                result = check_pose_path(ik, joints, [ik.poses(seed)])
+                self.assertTrue(result.kinematically_feasible)
+                self.assertEqual(result.solved_waypoints, 1)
+
+    def test_offline_pose_path_validates_measured_joints(self):
+        from evoab.embody.feasibility import check_pose_path
+        ik = solver(7)
+        pose = ik.poses(np.zeros(7))
+        for joints in ({}, {"other": [0.] * 7}, {"arm": [0.] * 6},
+                       {"arm": [float("nan")] + [0.] * 6},
+                       {"arm": [float("inf")] + [0.] * 6}):
+            with self.subTest(joints=joints), self.assertRaises(ValueError):
+                check_pose_path(ik, joints, [pose])
+
+    def test_simulation_accepts_hardware_collision_config(self):
+        from evoab.embody.mujoco.adapter import load_mujoco_hardware_config
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "hardware.toml"
+            for enabled in ("true", "false"):
+                path.write_text(
+                    '[kinematics]\nurdf = "robot.urdf"\nbase_link = "base"\n'
+                    'tip_links = { left = "left_tip", right = "right_tip" }\n'
+                    f'capsule_self_collision = {enabled}\n'
+                    '[kinematics.guards]\nmax_joint_delta_rad = 0.12\n')
+                guards, workspace = load_mujoco_hardware_config(path, ("left", "right"))
+                self.assertEqual(guards.max_joint_delta_rad, .12)
+                self.assertEqual(workspace, {})
+            path.write_text('[kinematics]\ncapsule_self_collission = true\n')
+            with self.assertRaisesRegex(ValueError, "Invalid"):
+                load_mujoco_hardware_config(path, ("left", "right"))
+
+    def test_robot_motion_profile_tolerances_are_preserved(self):
+        from evoab.embody.pose_control import bounded_motion_profiles
+        from evoab.embody.r1_lite.interface import robot_description
+        description = robot_description(frame="world", period_s=.1, max_steps=16,
+                                        max_step_m=.025, max_step_rad=.15,
+                                        physical_hardware=False, cameras=("scene",))
+        actual = description.metadata["motion_profiles"]
+        for name, value in (("standard", .02), ("approach", .015), ("precision", .005)):
+            self.assertEqual(actual[name]["position_tolerance_m"], value)
+        defaults = bounded_motion_profiles(.025)
+        for name, value in (("standard", .015), ("approach", .008), ("precision", .004)):
+            self.assertEqual(defaults[name]["position_tolerance_m"], value)
+
     def test_reach_and_stack_speed(self):
         for hz in (10, 20):
             linear, angular = pose_step_limits(hz)
             self.assertAlmostEqual(linear * hz, .25)
             self.assertAlmostEqual(angular * hz, 1.5)
+
+
+    def test_sample_mirroring_recovers_after_storage_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        for failed_write in ("manifest", "manifest_metadata", "rgb"):
+            with self.subTest(failed_write=failed_write), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                server = ArtifactStore(root / "external")
+                local = ArtifactStore(root / "client")
+                try:
+                    snapshots = SnapshotStore(server)
+                    state = {"arms": {}, "state_version": 0, "native_steps": 0}
+                    for step in (0, 4):
+                        frame = CameraFrame(np.full((5, 8, 3), step, dtype=np.uint8))
+                        snapshots.publish(CapturedObservation("episode", step, float(step), state,
+                                                              {"scene": frame}), record=True, sampled_step=step)
+                    client = Mock(artifact_bytes=server.read_bytes, sampled_images=snapshots.sampled_images)
+                    client.attach_artifact_store.return_value = RemoteArtifactMirror(client, local)
+                    client.record.side_effect = snapshots.record
+                    description = SimpleNamespace(
+                        environment=SimpleNamespace(metadata={"image_recording_stride": 4}),
+                        capabilities=["sampled_artifact_index"], metadata={}, task="fixture")
+                    episode = Episode(client, description, local.root, artifacts=local)
+                    events = []
+                    original_write = local._atomic_write
+                    failed = False
+
+                    def write(path, data):
+                        nonlocal failed
+                        kind = ("rgb" if path.parent.name == "images" else
+                                "manifest_metadata" if path.suffix == ".json" else "manifest")
+                        if not failed and kind == failed_write:
+                            failed = True
+                            raise OSError("storage temporarily unavailable")
+                        original_write(path, data)
+
+                    with patch.object(local, "_atomic_write", write):
+                        episode.bind_events(events.append)
+                    self.assertTrue(failed)
+                    self.assertEqual(events, [])
+                    self.assertIn("sample_index", episode.storage_errors)
+                    episode._sync_samples()
+                    self.assertEqual(episode.storage_errors, {})
+                    self.assertEqual([event.native_step for event in events], [0, 4])
+                    for event in events:
+                        self.assertTrue((local.root / event.snapshot_ref).is_file())
+                        self.assertTrue((local.root / event.image_paths["scene"]).is_file())
+                finally:
+                    local.close()
+                    server.close()
 
     def test_sample_index_survives_external_service_shutdown(self):
         from types import SimpleNamespace

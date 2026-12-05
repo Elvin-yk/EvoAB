@@ -21,7 +21,6 @@ from evoab.embody.r1_lite.interface import ARMS, RGB_CAMERAS, arm_joints, robot_
 from evoab.envs.protocol.contracts import (
     ArmDescription, CameraDescription, EnvironmentDescription, PosePathCheckRequest, PosePathFailure, RequestRejected,
 )
-from evoab.envs.protocol.snapshots import image_recording_stride
 from evoab.envs.simulation import asset_root, serve_episode, server_parser
 
 GALAXEA_REVISION = "abe7f5161eeaa150e6eaffdf443af5df7f23f356"
@@ -154,7 +153,6 @@ class R1Lite(FixedBaseMuJoCoAdapter):
                 self.data.qpos[arm.finger_qpos] = self.data.ctrl[arm.finger_drives] = FINGER_TRAVEL
         mujoco.mj_forward(self.model, self.data)
         self.description = self.describe(max_steps)
-        self.description.metadata["image_recording_stride"] = image_recording_stride(self.description.control_frequency_hz)
         for camera in self.description.cameras:
             camera.has_calibration = calibrated
 
@@ -217,6 +215,10 @@ class KinematicsEpisode(R1LiteWithPoseCheck):
 
     tabletop = False
     image_size = (480, 640)
+
+    @property
+    def terminated(self) -> bool:
+        return False
 
     def describe(self, max_steps):
         return EnvironmentDescription(

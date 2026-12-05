@@ -242,7 +242,7 @@ MUJOCO_GL=egl python -m evoab.embody.openarm.mujoco_sim \
 
 From another terminal on that host, inspect the prepared service and run the
 same built-in vision-and-tools agent used for R1 Lite. Set `MODEL` to your
-configured vision model preset (for example, `mac-astra` for an Astra relay).
+configured vision model preset.
 In Studio, connect to `openarm / mujoco` at `http://127.0.0.1:18792`. Choose the
 vision model preset and the unified agent tool selection. The built-in agent
 attaches initial camera views by default. Custom recipes control this with
