@@ -2,7 +2,7 @@
 
 from evoab.embody.backend import RobotBackend
 
-MUJOCO = RobotBackend("zerith_h1", "mujoco", "zerith_h1_mujoco", __name__, False)
+MUJOCO = RobotBackend("zerith_h1", "mujoco", "zerith_h1_mujoco", __name__, False, default_port=18792)
 
 
 def get_integration_spec():

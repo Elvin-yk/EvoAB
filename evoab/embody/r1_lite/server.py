@@ -96,7 +96,7 @@ def main():
     parser.add_argument("--run-id")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=18790)
+    parser.add_argument("--port", type=int, default=HARDWARE.default_port)
     args = parser.parse_args()
     if args.enable_motion and not (args.run_id and args.output_dir and args.instruction):
         parser.error("--enable-motion requires --run-id, --output-dir and --instruction")

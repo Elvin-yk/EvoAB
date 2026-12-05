@@ -216,6 +216,11 @@ class FixedBaseMuJoCoAdapter:
     def validate_commands(self, commands: list[ActionCommand], mode: str) -> None:
         validate_pose_commands(commands, mode, self.arms.keys(), workspace=self.workspace)
 
+    def _validate_measured_workspace(self, state: EnvironmentState) -> None:
+        for side, bounds in self.workspace.items():
+            if not bounds.contains(state.arms[side].control_pose.position):
+                raise RequestRejected(f"{side} measured pose is outside its configured workspace")
+
     def _check_pose_path_impl(
         self,
         request: PosePathCheckRequest,
@@ -234,6 +239,7 @@ class FixedBaseMuJoCoAdapter:
             joint_tolerance_rad=joint_tolerance_rad,
             require_state_version=require_state_version,
         )
+        self._validate_measured_workspace(measured)
         for waypoint in request.waypoints:
             for side, bounds in self.workspace.items():
                 if side in waypoint and not bounds.contains(waypoint[side].position):
@@ -249,13 +255,11 @@ class FixedBaseMuJoCoAdapter:
             raise RequestRejected("The episode has ended")
         self.validate_commands([command], "pose")
         state = self.read_state()
+        self._validate_measured_workspace(state)
         # Validate every arm before solving IK so RequestRejected never depends on arm dict order.
         requested: dict[str, tuple[Pose | None, float | None]] = {}
         for side, target in command.arms.items():
             measured = state.arms[side].control_pose
-            bounds = self.workspace.get(side)
-            if bounds is not None and not bounds.contains(measured.position):
-                raise RequestRejected(f"{side} measured pose is outside its configured workspace")
             if isinstance(target, HoldTarget):
                 requested[side] = (None, target.gripper)
                 continue

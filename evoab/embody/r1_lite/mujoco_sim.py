@@ -246,7 +246,7 @@ class KinematicsEpisode(R1LiteWithPoseCheck):
 
 
 def main():
-    parser = server_parser(__doc__, 18790)
+    parser = server_parser(__doc__, MUJOCO.default_port)
     parser.add_argument("--max-steps", type=int, default=1200)
     parser.add_argument("--pose-path-ik", action="store_true", help="Enable the same read-only path IK check as hardware with configured kinematics")
     parser.add_argument("--hardware-config", type=Path, help="Use the IK guards from the hardware TOML's [kinematics] section")

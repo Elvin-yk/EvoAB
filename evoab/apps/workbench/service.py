@@ -111,7 +111,8 @@ class Workbench:
             "build": build_info(),
             "reasoning_efforts": REASONING_EFFORTS,
             "methods": methods(),
-            "robots": [{"robot": t.robot, "backend": t.backend, "integration": t.integration, "physical": t.physical}
+            "robots": [{"robot": t.robot, "backend": t.backend, "integration": t.integration,
+                        "physical": t.physical, "default_url": f"http://127.0.0.1:{t.default_port}"}
                        for t in ROBOT_BACKENDS.values()],
             "settings": self.settings(),
         }

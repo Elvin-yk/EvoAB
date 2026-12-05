@@ -2,8 +2,8 @@
 
 from evoab.embody.backend import RobotBackend
 
-HARDWARE = RobotBackend("r1_lite", "hardware", "r1_lite", __name__, True)
-MUJOCO = RobotBackend("r1_lite", "mujoco", "r1_lite_mujoco", __name__ + ".simulation", False)
+HARDWARE = RobotBackend("r1_lite", "hardware", "r1_lite", __name__, True, default_port=18790)
+MUJOCO = RobotBackend("r1_lite", "mujoco", "r1_lite_mujoco", __name__ + ".simulation", False, default_port=18790)
 BACKENDS = (MUJOCO, HARDWARE)
 
 

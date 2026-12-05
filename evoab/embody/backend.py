@@ -10,6 +10,7 @@ class RobotBackend:
     integration: str
     module: str
     physical: bool
+    default_port: int
 
     def check_identity(self, info) -> None:
         metadata = info.environment.metadata

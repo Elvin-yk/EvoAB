@@ -160,6 +160,29 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertEqual(summary["default_instruction"], "Pick up the black bowl and place it on the plate")
             self.assertEqual(summary["instruction"], "Move the black bowl right of the plate")
 
+    def test_samples_appended_without_monitor_or_service_are_available_once(self):
+        with TemporaryDirectory() as location:
+            root = Path(location)
+            (root / "images").mkdir()
+            (root / "artifacts").mkdir()
+            from evoab.apps.web.reader import RunReader
+
+            reader = RunReader(root)
+            self.assertFalse(reader.refresh()["frames"])
+            manifest = {"artifact_type": "environment_snapshot", "state": {"native_steps": 4},
+                        "sampled_step": 4, "state_version": 7, "captured_at": 10}
+            (root / "artifacts/s1").write_text(json.dumps(manifest))
+            Image.new("RGB", (2, 2)).save(root / "images/frame.png")
+            row = {"event_seq": 1, "type": "observation_sampled", "native_step": 4,
+                   "snapshot_ref": "artifacts/s1", "image_paths": {"left": "images/frame.png"}}
+            (root / "trajectory.jsonl").write_text(json.dumps(row) + "\n")
+            frames = reader.refresh()["frames"]
+            self.assertEqual([(f["camera"], f["snapshot_id"], f["state_version"], f["path"]) for f in frames],
+                             [("left", "s1", 7, "images/frame.png")])
+            recorded = dict(manifest, snapshot_id="s1", cameras={"left": {"path": "images/frame.png"}})
+            (root / "monitor_frames.jsonl").write_text(json.dumps(recorded) + "\n")
+            self.assertEqual(reader.refresh()["frames"], frames)
+
     def test_sampled_images_and_telemetry_in_agent_trace(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -554,6 +577,10 @@ class StudioWorkbenchTests(unittest.TestCase):
             with TestClient(app) as client:
                 home = client.get("/")
                 self.assertEqual(home.status_code, 200)
+                addresses = {r["integration"]: r["default_url"] for r in client.get("/api/config").json()["robots"]}
+                self.assertEqual(addresses["openarm_mujoco"], "http://127.0.0.1:18792")
+                self.assertEqual(addresses["openarm_gazebo"], "http://127.0.0.1:18794")
+                self.assertEqual(addresses["r1_lite_mujoco"], "http://127.0.0.1:18790")
                 self.assertNotIn("btnTheme", home.text)
                 self.assertIn('id="sidebarFilter"', home.text)
                 for asset in ("studio.css", "steps.js", "stage.js", "app.js"):

@@ -151,7 +151,7 @@ class OpenArm(FixedBaseMuJoCoAdapter):
 
 
 def main() -> None:
-    parser = server_parser(__doc__, 18792)
+    parser = server_parser(__doc__, MUJOCO.default_port)
     parser.add_argument("--max-steps", type=int, help="Control-step limit (stack_blocks: 1200, reach: 160)")
     parser.add_argument("--hardware-config", type=Path, help="Apply IK guards and control-frame workspace bounds")
     parser.add_argument("--calibrated", action=argparse.BooleanOptionalAction, default=True)
