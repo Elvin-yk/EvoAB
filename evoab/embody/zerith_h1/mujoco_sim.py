@@ -9,7 +9,7 @@ def main():
     from .adapter import TASK, ZerithH1
     from .model import REVISION
 
-    parser = server_parser(__doc__, 18792, loopback_only=True)
+    parser = server_parser(__doc__, MUJOCO.default_port, loopback_only=True)
     parser.add_argument("--max-steps", type=int, default=400)
     args = parser.parse_args()
     if args.task != TASK or args.max_steps < 1:

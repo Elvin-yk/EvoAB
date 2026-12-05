@@ -6,6 +6,7 @@ import subprocess
 import os
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -98,6 +99,30 @@ assert "mujoco" not in sys.modules
                        {"arm": [float("inf")] + [0.] * 6}):
             with self.subTest(joints=joints), self.assertRaises(ValueError):
                 check_pose_path(ik, joints, [pose])
+
+    def test_pose_path_checks_the_measured_workspace_of_a_held_arm(self):
+        from evoab.embody.mujoco.adapter import FixedBaseMuJoCoAdapter
+        from evoab.embody.pose_control import Workspace
+        from evoab.envs.protocol.contracts import (
+            ArmState, EnvironmentState, PosePathCheckRequest, RequestRejected, StateMeasurement,
+        )
+
+        pose = Pose(position=(0, 0, 0), quaternion=(1, 0, 0, 0))
+        arm = ArmState(control_pose=pose, joints=[0.0], gripper=1, gripper_command=1)
+        state = EnvironmentState(arms={"left": arm, "right": arm}, state_version=0, native_steps=0)
+        request = PosePathCheckRequest(start=StateMeasurement(state=state, measured_at=0),
+                                       waypoints=[{"left": pose}])
+        adapter = FixedBaseMuJoCoAdapter()
+        adapter.read_state = Mock(return_value=state)
+        adapter.ik = Mock()
+        adapter.ik.check_path.return_value = None
+        adapter.workspace = {"right": Workspace(lower_m=(-1, -1, .001), upper_m=(1, 1, 1))}
+        with self.assertRaisesRegex(RequestRejected, "right measured pose is outside"):
+            adapter._check_pose_path_impl(request)
+        adapter.ik.check_path.assert_not_called()
+        adapter.workspace["right"] = Workspace(lower_m=(-1, -1, 0), upper_m=(1, 1, 1))
+        self.assertIsNone(adapter._check_pose_path_impl(request))
+        adapter.ik.check_path.assert_called_once()
 
     def test_simulation_accepts_hardware_collision_config(self):
         from evoab.embody.mujoco.adapter import load_mujoco_hardware_config

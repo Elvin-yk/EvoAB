@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from evoab.records.artifacts.discovery import recording_only
+from evoab.records.artifacts.discovery import recording_only, safe_run_relpath, sampled_camera_paths
 from evoab.records.artifacts.trajectory import read_run_records
 from evoab.records.artifacts.usage import LLM_CALLS_FILE, collect_run_accounting, normalize_usage, read_run_calls, sum_usages
 
@@ -963,25 +963,6 @@ def _motion_series(
     }
 
 
-def _safe_run_relpath(run_dir: Path, candidate: str) -> str | None:
-    """Resolve a run-local path (relative or absolute inside run_dir) to a safe run-relative POSIX path."""
-    if not isinstance(candidate, str) or not candidate:
-        return None
-    root = run_dir.resolve()
-    raw = Path(candidate)
-    if not raw.is_absolute() and ".." in raw.parts:
-        return None
-    path = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
-        if raw.is_absolute() and "environment" in raw.parts:
-            idx = raw.parts.index("environment")
-            relocated = (root / Path(*raw.parts[idx:])).resolve()
-            if relocated.is_relative_to(root) and relocated.is_file():
-                return relocated.relative_to(root).as_posix()
-        return None
-    return path.relative_to(root).as_posix()
-
-
 def sampled_image_map(run_dir: Path, events: list[dict[str, Any]] | None = None) -> dict[int, dict[str, str]]:
     """Map sampled native_step -> verified run-relative camera paths from trajectory.jsonl."""
     rows = _jsonl(run_dir / "trajectory.jsonl") if events is None else events
@@ -990,14 +971,9 @@ def sampled_image_map(run_dir: Path, events: list[dict[str, Any]] | None = None)
         if event.get("type") != "observation_sampled":
             continue
         step = event.get("native_step")
-        raw = event.get("image_paths")
-        if step is None or not isinstance(raw, dict):
+        if step is None:
             continue
-        cameras = {}
-        for name, item in raw.items():
-            rel = _safe_run_relpath(run_dir, item)
-            if rel is not None:
-                cameras[name] = rel
+        cameras = sampled_camera_paths(run_dir, event)
         if cameras:
             by_step[int(step)] = cameras
     return by_step
@@ -1008,14 +984,7 @@ def _sampled_frames(run_dir: Path, events: list[dict[str, Any]]) -> list[dict[st
     for event in events:
         if event.get("type") != "observation_sampled":
             continue
-        raw = event.get("image_paths")
-        if not isinstance(raw, dict):
-            continue
-        cameras = {}
-        for name, item in raw.items():
-            rel = _safe_run_relpath(run_dir, item)
-            if rel is not None:
-                cameras[name] = rel
+        cameras = sampled_camera_paths(run_dir, event)
         if not cameras:
             continue
         captured_at = event.get("captured_at") or event.get("timestamp")
@@ -1023,7 +992,7 @@ def _sampled_frames(run_dir: Path, events: list[dict[str, Any]]) -> list[dict[st
             continue
         arms = {}
         snap_ref = event.get("snapshot_ref")
-        snap_rel = _safe_run_relpath(run_dir, snap_ref) if isinstance(snap_ref, str) else None
+        snap_rel = safe_run_relpath(run_dir, snap_ref) if isinstance(snap_ref, str) else None
         if snap_rel is not None:
             snap = _read_json(run_dir / snap_rel)
             if isinstance(snap, dict):

@@ -2371,17 +2371,23 @@ function openRobotConnectModal() {
         el("option", { value: r.backend, text: `${r.physical ? "真机" : "仿真"}（${r.backend}）` })));
       syncBackends();
       if (S.draft.robot) selBackend.value = S.draft.robot.backend;
-      selRobot.onchange = syncBackends;
-
-      const urlInput = el("input", {
-        class: "field-input", type: "url", placeholder: "http://127.0.0.1:18790",
-        value: S.draft.robot?.url || "http://127.0.0.1:18790",
-      });
+      const selectedBackend = () => robots.find((r) => r.robot === selRobot.value && r.backend === selBackend.value);
+      const urlInput = el("input", { class: "field-input", type: "url" });
+      let useDefaultUrl = !S.draft.robot || S.draft.robot.url === selectedBackend().default_url;
+      urlInput.value = S.draft.robot?.url || selectedBackend().default_url;
+      const syncUrl = () => {
+        urlInput.placeholder = selectedBackend().default_url;
+        if (useDefaultUrl) urlInput.value = urlInput.placeholder;
+      };
+      urlInput.oninput = () => { useDefaultUrl = !urlInput.value.trim(); };
+      selRobot.onchange = () => { syncBackends(); syncUrl(); };
+      selBackend.onchange = syncUrl;
+      syncUrl();
       const statusBox = el("div");
       const probeBtn = el("button", {
         class: "chip-btn primary", type: "button",
         onclick: async () => {
-          const entry = robots.find((r) => r.robot === selRobot.value && r.backend === selBackend.value);
+          const entry = selectedBackend();
           const url = urlInput.value.trim();
           if (!entry || !url) return;
           probeBtn.disabled = true;

@@ -188,8 +188,9 @@ decides success and the agent never sees the verdict.
 Studio accepts robot probes and launches from a local operator. Use the loopback
 Studio URL, or an authenticated SSH tunnel terminating on the Studio host.
 Set `EVOAB_STUDIO_ROBOT_URLS` to the comma-separated base URLs of prepared
-services before starting Studio. The defaults are `http://127.0.0.1:18790`
-and `http://127.0.0.1:18791`. The CLI and SDK use the URL selected by the
+services before starting Studio. Studio suggests the selected backend's default service URL and preserves a custom URL.
+The default allowlist covers loopback ports 18790, 18791 and 18792. Include the
+Gazebo service explicitly when using its default port 18794. The CLI and SDK use the URL selected by the
 operator directly. A Studio worker reserves its episode for the local OS user across Studio configurations.
 Use one operator host and user per prepared robot service for the duration of an episode.
 Other hosts and direct SDK clients do not share the Studio reservation.
@@ -250,7 +251,8 @@ roles.main.initial_observation.
 
 Both MuJoCo backends accept `--hardware-config FILE` for `[kinematics.guards]`
 and per-arm `[workspace.left]` or `[workspace.right]` bounds (`lower_m`,
-`upper_m` in the arm's declared control frame). Use `--calibrated` or
+`upper_m` in the arm's declared control frame). Both preview and execution require every configured
+arm, including a held arm, to start inside its workspace. Use `--calibrated` or
 `--no-calibrated` to select camera calibration. OpenArm includes calibration
 by default, and R1 Lite defaults to RGB only.
 

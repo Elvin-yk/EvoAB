@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed-base MuJoCo preview and execution both reject out-of-workspace starts.
+  Standalone replay reads sampled camera frames from the client run directory.
+  Studio uses the default port declared by each robot backend and preserves
+  manually entered URLs. Manual package publishing requires robot validation.
+
 - Integrate the OpenArm MuJoCo reach and fixed-pedestal stacking backend with the
   unified agent, CLI, SDK and Studio. The Gazebo backend and Zerith H1 remain
   registered. Native MuJoCo execution and rendering stay in optional services;

@@ -3,12 +3,12 @@ import json
 from importlib.resources import files
 import tomllib
 
+from evoab.embody.openarm import GAZEBO
 from evoab.envs.docker.container import spec_from
 from evoab.envs.docker.config import LaunchPlan, Recipe
 from evoab.envs.docker.runtime import query_python
 
 TASKS = {"reach_left": "left", "reach_right": "right"}
-DEFAULT_PORT = 18794
 
 
 def container_spec(args):
@@ -51,7 +51,7 @@ print(json.dumps({"solver": "robot_runtime.openarm_ik.solver.step", "ros": "humb
 
 def plan(args, runtime, output, run_id):
     validate(args)
-    port = args.port or DEFAULT_PORT
+    port = args.port or GAZEBO.default_port
     host = args.host
     command = (runtime.python, "-m", "evoab.embody.openarm.server",
                "--task", args.task, "--run-id", run_id, "--output-dir", str(output / "environment"),

@@ -129,7 +129,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       (inputs.publish_to == 'pypi' || inputs.publish_to == 'testpypi') &&
       github.ref_type == 'tag'
-    needs: [build, install]
+    needs: [build, install, robot-validation]
     runs-on: ubuntu-latest
     environment:
       name: ${{ inputs.publish_to }}
