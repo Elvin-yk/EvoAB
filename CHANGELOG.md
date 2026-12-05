@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add the Zerith H1 Pro MuJoCo robot with separately commanded base, torso and
+  dual arms, live body state and collision-aware motion previews. The additional
+  `base` and `torso` targets are capability-gated; existing arm clients keep their
+  arguments. A supported episode can include jaw targets in its pose-path check.
+  Update the client and simulation service together when enabling these capabilities.
+  Body moves use the caller's observed version. H1 preflight and execution
+  accept independent torso moves when a held joint settles past a soft limit.
+
 - Improve agent latency, visual/text token efficiency, VLM verifier reliability,
   and stop/custom-instruction lifecycle:
   - Enforce prefix-cache-friendly visual context pruning (`WatermarkedImagePruner`)

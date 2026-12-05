@@ -17,7 +17,6 @@ import numpy as np
 
 from evoab.envs.protocol.contracts import (
     ArmCommand,
-    CaptureRequest,
     JointCommand,
     JointTarget,
     Pose,
@@ -532,7 +531,7 @@ def execute_chunk(
             if images:
                 static_cameras = {
                     cam.name for cam in episode.description.environment.cameras
-                    if cam.role != "wrist"
+                    if not cam.moves_with_robot
                 }
                 image_metadata = snapshot_metadata(
                     snapshot,
