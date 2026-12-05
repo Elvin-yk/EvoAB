@@ -120,6 +120,9 @@ _OWNERS = {
     "capture_scene": "scene",
     "locate": "scene",
     "get_robot_status": "scene",
+    "move_base": "base",
+    "get_base_clearance": "navigation",
+    "navigate_to": "navigation",
     "finish": "episode",
     "actor_act": "hybrid",
 }

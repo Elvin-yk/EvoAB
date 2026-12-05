@@ -1,8 +1,11 @@
-"""OpenArm 2.0 Gazebo reach episodes."""
+"""OpenArm 2.0 prepared backends (MuJoCo, physical hardware, and Gazebo)."""
 
 from evoab.embody.backend import RobotBackend
 
+MUJOCO = RobotBackend("openarm", "mujoco", "openarm_mujoco", __name__ + ".simulation", False)
+HARDWARE = RobotBackend("openarm", "hardware", "openarm", __name__ + ".hardware", True)
 GAZEBO = RobotBackend("openarm", "gazebo", "openarm_gazebo", __name__, False)
+BACKENDS = (MUJOCO, HARDWARE, GAZEBO)
 
 
 def reach_instruction(side: str) -> str:

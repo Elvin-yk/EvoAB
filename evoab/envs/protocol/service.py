@@ -16,6 +16,7 @@ from evoab.envs.protocol.contracts import (
     GoalRegionRequest,
     GoalRegionReply,
     ActionReply,
+    BASE_VELOCITY,
     CaptureRequest,
     EpisodeInfo,
     FinishRequest,
@@ -131,6 +132,8 @@ class EnvironmentService:
         # Publish integration-owned static resources before any host exposes episode info.
         # This also covers prepared/batched hosts that do not use the standalone server.
         metadata = self._info.environment.metadata
+        if BASE_VELOCITY in metadata and BASE_VELOCITY not in self._info.capabilities:
+            self._info.capabilities.append(BASE_VELOCITY)
         if metadata.get("goal_region_search") and "goal_region_search" not in self._info.capabilities:
             self._info.capabilities.append("goal_region_search")
         payloads = metadata.pop("artifact_payloads", {})

@@ -3,7 +3,7 @@ from dataclasses import replace
 
 from evoab.agent.context.prompt import PromptContribution
 from evoab.runtime.scheduler import ToolExecutionPolicy
-from evoab.envs.protocol.contracts import LIVE_ROBOT_STATE, CaptureRequest, EnvironmentDescription
+from evoab.envs.protocol.contracts import BASE_VELOCITY, LIVE_ROBOT_STATE, CaptureRequest, EnvironmentDescription
 from evoab.tools.presentation import round_physical, state_for_model
 from evoab.tools.scene.perception import locate, snapshot_images, snapshot_metadata
 from evoab.tools.toolkit import ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
@@ -211,6 +211,8 @@ class SceneTools(ToolProvider):
         return ToolOutput(extra={
             "measured_at": measurement.measured_at,
             "arms": round_physical(arms),
+            **({"base_odometry": round_physical(measurement.state.metadata["base_odometry"])}
+               if "base_odometry" in measurement.state.metadata else {}),
         })
 
     def locate(self, **arguments):

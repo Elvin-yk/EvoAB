@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -13,6 +14,8 @@ from evoab.envs.protocol.contracts import (
     GoalRegionRequest,
     GoalRegionReply,
     ActionReply,
+    BaseOdometry,
+    BaseVelocityCommand,
     CaptureRequest,
     EpisodeInfo,
     FinishRequest,
@@ -40,6 +43,42 @@ class ExecutionUncertain(RuntimeError):
     """A submitted request needs reconciliation; resending it is unsafe."""
     execution_uncertain = True
 
+    def __init__(self, message: str, *, reason: str = "execution_unknown"):
+        super().__init__(message)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class _PendingRequest:
+    identity: RequestIdentity
+    step: StepRequest | None
+    native_steps: int | None
+
+    def read_step(self, data: dict) -> ActionReply:
+        reply = ActionReply.model_validate(data)
+        if reply.identity != self.identity:
+            raise ValueError("Response identity does not match the submitted request")
+        if self.step is None or not isinstance(self.step.command, BaseVelocityCommand):
+            return reply
+        if reply.execution_status == "unknown" or reply.feedback.get("execution_outcome") == "unknown":
+            raise ExecutionUncertain("Chassis execution is unconfirmed")
+        before, after = reply.state_before, reply.state_after
+        wrong_start = (
+            before.state_version != self.step.expected_state_version
+            or (self.native_steps is not None and before.native_steps != self.native_steps)
+        )
+        steps = after.native_steps - before.native_steps
+        version_delta = after.state_version - before.state_version
+        invalid_ticks = steps > 1 or (steps == 0 and not reply.partially_executed)
+        invalid_step = reply.feedback.get("accepted") and (invalid_ticks or version_delta <= 0)
+        if wrong_start or invalid_step or steps < 0 or version_delta < 0:
+            raise ExecutionUncertain("Chassis velocity step returned a stale measurement", reason="stale_odometry")
+        try:
+            BaseOdometry.model_validate(after.metadata.get("base_odometry"))
+        except ValidationError as error:
+            raise ExecutionUncertain("Chassis velocity step returned no valid odometry", reason="odometry_unavailable") from error
+        return reply
+
 
 class EnvironmentClient:
     def __init__(self, episode_url: str, *, tracer=None, timeout_s: float = 450):
@@ -53,7 +92,7 @@ class EnvironmentClient:
         self._next_sequence = 1
         self._write_lock = threading.RLock()
         self.uncertain = False
-        self._pending_identity: RequestIdentity | None = None
+        self._pending: _PendingRequest | None = None
         self._closed = False
         self._artifact_mirror: RemoteArtifactMirror | None = None
 
@@ -73,7 +112,7 @@ class EnvironmentClient:
 
     @property
     def pending_request_id(self) -> str | None:
-        return self._pending_identity.request_id if self._pending_identity else None
+        return self._pending.identity.request_id if self._pending else None
 
     def connect(self) -> EpisodeInfo:
         # Refreshing the sequence must not race a write's acknowledgement.
@@ -86,14 +125,14 @@ class EnvironmentClient:
             self._next_sequence = result.next_sequence
             return result
 
-    def step(self, request: StepRequest) -> ActionReply:
+    def step(self, request: StepRequest, *, expected_native_steps: int | None = None) -> ActionReply:
         """Execute one primitive command through the environment protocol.
 
         Tool code uses this method to implement model-level actions.  Keeping
         the call here also makes the one-shot request boundary explicit: the
         service never receives a ``move`` or ``grasp`` intent.
         """
-        return self._post("steps", request, reply_type=ActionReply)
+        return self._post("steps", request, expected_native_steps=expected_native_steps)
 
     def preview(self, request: PreviewRequest) -> dict:
         return self._post("previews", request)
@@ -151,11 +190,12 @@ class EnvironmentClient:
     def reconcile(self) -> dict | None:
         """Read an existing receipt after timeout, without submitting any action."""
         with self._write_lock:
-            if self._pending_identity is None:
+            pending = self._pending
+            if pending is None:
                 return None
-            result = self.request_status(self._pending_identity.request_id)
+            result = self.request_status(pending.identity.request_id)
             try:
-                if RequestIdentity.model_validate(result["identity"]) != self._pending_identity:
+                if RequestIdentity.model_validate(result["identity"]) != pending.identity:
                     raise ValueError("Receipt identity does not match the submitted request")
                 if result["status"] not in {"running", "completed", "failed"}:
                     raise ValueError("Unknown receipt status")
@@ -163,6 +203,8 @@ class EnvironmentClient:
                     "not_started", "partial", "unknown",
                 }:
                     raise ValueError("Failed receipt does not establish execution status")
+                if result["status"] == "completed" and pending.step is not None:
+                    pending.read_step(result["result"])
             except (KeyError, TypeError, ValueError) as error:
                 self.uncertain = True
                 raise ExecutionUncertain("Episode receipt is invalid; request cannot be replayed") from error
@@ -174,7 +216,7 @@ class EnvironmentClient:
                 return result
             self.connect()
             self.uncertain = False
-            self._pending_identity = None
+            self._pending = None
             return result
 
     def close(self) -> None:
@@ -183,7 +225,7 @@ class EnvironmentClient:
         self._closed = True
         self._transport.close()
 
-    def _post(self, path: str, payload, *, reply_type=None, exclude_none=False):
+    def _post(self, path: str, payload, *, expected_native_steps=None, exclude_none=False):
         from evoab.runtime import current_execution_id
 
         with self._write_lock:
@@ -199,20 +241,22 @@ class EnvironmentClient:
             )
             fields = payload.model_dump(mode="json", exclude_none=exclude_none)
             body = RequestEnvelope(identity=identity, payload=fields).model_dump_json().encode()
-            self._pending_identity = identity
+            pending = _PendingRequest(identity, payload if isinstance(payload, StepRequest) else None, expected_native_steps)
+            self._pending = pending
             try:
                 result = json.loads(self._request("POST", path, body))
-                if reply_type is not None:
-                    result = reply_type.model_validate(result)
-                    if result.identity != identity:
-                        raise ValueError("Response identity does not match the submitted request")
+                if pending.step is not None:
+                    result = pending.read_step(result)
                 elif not isinstance(result, dict):
                     raise ValueError("Episode response must be an object")
             except EnvironmentRequestError as error:
                 self._next_sequence = error.error.details.get("next_sequence", self._next_sequence)
                 self.uncertain = error.execution_uncertain
                 if not self.uncertain:
-                    self._pending_identity = None
+                    self._pending = None
+                raise
+            except ExecutionUncertain:
+                self.uncertain = True
                 raise
             except Exception as error:
                 self.uncertain = True

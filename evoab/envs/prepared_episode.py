@@ -13,7 +13,7 @@ from evoab.embody import ROBOT_BACKENDS
 from evoab.envs import check_episode_identity
 from evoab.envs.base import EpisodeOutcome
 from evoab.envs.composition import assemble_tools
-from evoab.envs.protocol.client import EnvironmentClient, EnvironmentRequestError
+from evoab.envs.protocol.client import EnvironmentClient, EnvironmentRequestError, ExecutionUncertain
 from evoab.envs.protocol.contracts import (
     ActionReply, CaptureRequest, EnvironmentState, FinishRequest, RequestRejected,
 )
@@ -66,6 +66,9 @@ class Episode:
         try:
             return handler(**arguments)
         except Exception as error:
+            if isinstance(error, ExecutionUncertain):
+                return ToolOutput(success=False, error=str(error),
+                                  extra={"execution_uncertain": True, "stop_reason": error.reason})
             if isinstance(error, EnvironmentRequestError):
                 status = error.error.execution_status
                 return ToolOutput(success=False, error=str(error), extra={
@@ -261,7 +264,7 @@ class PreparedEpisodeSession:
             if episode.env.uncertain:
                 try:
                     receipt = episode.env.reconcile()
-                    if receipt and receipt.get("status") == "completed":
+                    if receipt and receipt.get("status") == "completed" and not episode.env.uncertain:
                         result = receipt["result"]
                         if "state_after" in result:
                             episode.publish(ActionReply.model_validate(result))

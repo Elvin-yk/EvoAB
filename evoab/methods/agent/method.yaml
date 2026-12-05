@@ -10,7 +10,13 @@ inputs:
 roles:
   main:
     description: Plans and acts using modular motion, direct action chunk, continuous code, perception and episode tools.
-    capabilities: [scene, gripper, code, episode]
+    capabilities:
+      - scene
+      - {id: gripper, optional: true}
+      - {id: base, optional: true}
+      - {id: navigation, optional: true}
+      - code
+      - episode
     style: full
     initial_observation: true
     prompt: {append: ""}
