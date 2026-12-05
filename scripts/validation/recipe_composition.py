@@ -1141,7 +1141,8 @@ class HarnessEfficiencyTests(unittest.TestCase):
         )
         from evoab.tools.gripper.contracts import MOTION_PROFILES, MoveRequest
         from evoab.tools.gripper.motion import nominal_pose_path
-        from evoab.tools.gripper.pose import pose_waypoint, quaternion_distance, rpy_to_quaternion
+        from evoab.envs.protocol.pose import quaternion_distance, rpy_to_quaternion
+        from evoab.tools.gripper.pose import pose_waypoint
 
         self.assertLessEqual(MOTION_PROFILES["approach"].position_tolerance_m, 0.01)
         self.assertLessEqual(MOTION_PROFILES["precision"].position_tolerance_m, 0.005)

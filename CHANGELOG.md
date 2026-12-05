@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Integrate the OpenArm MuJoCo reach and fixed-pedestal stacking backend with the
+  unified agent, CLI, SDK and Studio. The Gazebo backend and Zerith H1 remain
+  registered. Native MuJoCo execution and rendering stay in optional services;
+  shared IK, pose math and hardware guards do not depend on MuJoCo.
+- Share fixed-base simulation execution and camera capture between OpenArm and
+  R1 Lite. Preserve R1 Lite sampled capsule path checks and main motion
+  tolerances. Both backends verify pinned model and mesh checksums.
+- Migration: import shared IK from evoab.embody.kinematics and use
+  load_urdf_kinematics with explicit arm joint names. Import pose math from
+  evoab.envs.protocol.pose. Robot packages provide
+  optional collision profiles. Initial images use the unified agent recipe's
+  initial_observation setting rather than the former branch's Studio checkbox.
+- Restart prepared environment services and clients together: sampled recordings
+  now advertise sampled_artifact_index and mirror portable RGB/manifest
+  references into each client run directory. Existing run evidence is retained.
+
+
 - Add the Zerith H1 Pro MuJoCo robot with separately commanded base, torso and
   dual arms, live body state and collision-aware motion previews. The additional
   `base` and `torso` targets are capability-gated; existing arm clients keep their

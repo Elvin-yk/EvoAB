@@ -58,10 +58,11 @@ include = ["evoab*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"evoab.embody.openarm" = ["*.toml", "Dockerfile", "*.sdf"]
+"evoab.embody.openarm" = ["*.toml", "Dockerfile", "*.sdf", "SHA256SUMS"]
 "evoab.apps.web" = ["static/*.html", "static/*.js", "static/*.css"]
 "evoab.apps.studio" = ["static/*.html", "static/*.js", "static/*.css", "static/model-assets/*", "static/*.txt"]
 "evoab" = ["py.typed"]
+"evoab.embody.r1_lite" = ["SHA256SUMS"]
 "evoab.methods" = ["*/method.yaml", "*/CARD.md", "*/prompts/*.md"]
 "evoab.resources" = ["prompts/**/*.md"]
 "evoab.envs.libero" = ["deployment.toml", "container.toml"]

@@ -1,7 +1,8 @@
-"""OpenArm 2.0 Gazebo reach episodes."""
+"""OpenArm 2.0 backends; native dependencies load on the service host."""
 
 from evoab.embody.backend import RobotBackend
 
+MUJOCO = RobotBackend("openarm", "mujoco", "openarm_mujoco", __name__ + ".simulation", False)
 GAZEBO = RobotBackend("openarm", "gazebo", "openarm_gazebo", __name__, False)
 
 
