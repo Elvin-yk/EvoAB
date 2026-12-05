@@ -37,13 +37,13 @@ def _read_trajectory(path: Path, root: Path, *, include_actions: bool) -> tuple[
             if event.get("type") == "SessionClosed":
                 break
             if event.get("type") == "observation_sampled":
-                manifest = read_result_json(_shared_file(Path(event["snapshot_ref"]), root))
+                manifest = read_result_json(_shared_file(path.parent / event["snapshot_ref"], root))
                 if manifest["sampled_step"] != event["native_step"]:
                     raise ValueError("Sample event and manifest disagree on native step")
                 images = event["image_paths"]
                 if not isinstance(images, dict) or not images or images.keys() != manifest["cameras"].keys():
                     raise ValueError("Sample camera paths do not match the snapshot manifest")
-                paths = {name: _shared_file(Path(filename), root) for name, filename in images.items()}
+                paths = {name: _shared_file(path.parent / filename, root) for name, filename in images.items()}
                 for path_to_image in paths.values():
                     with path_to_image.open("rb") as image:
                         if image.read(8) != b"\x89PNG\r\n\x1a\n":

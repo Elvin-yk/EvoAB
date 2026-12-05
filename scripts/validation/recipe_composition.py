@@ -128,6 +128,19 @@ class RecipeValidation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provides depth"):
             check_inputs(inputs.model_copy(update={"depth": False}), described(True))
 
+    def test_robot_initial_observation(self):
+        from evoab.apps.workbench.team import team_roles
+        from evoab.embody import ROBOT_BACKENDS
+
+        for integration in ROBOT_BACKENDS:
+            card = {"role": "actor", "tools": ["capture_scene"], "delegate_to": []}
+            with self.subTest(integration=integration):
+                self.assertFalse(team_roles(integration, [card])["main"]["initial_observation"])
+                card["initial_observation"] = True
+                self.assertTrue(team_roles(integration, [card])["main"]["initial_observation"])
+                with self.assertRaises(ValueError):
+                    team_roles(integration, [dict(card, tools=[])])
+
     def test_studio_tool_picker_writes_the_recipe(self):
         from evoab.apps.workbench.launcher import LaunchRequest, resolve_run_recipe
         request = LaunchRequest("libero", "", "m", "medium", method="tools",

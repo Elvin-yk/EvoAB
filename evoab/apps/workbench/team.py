@@ -16,6 +16,7 @@ class AgentCard(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Literal["planner", "actor"]
     model_preset: str | None = Field(default=None, min_length=1)
+    initial_observation: bool = False
     instructions: str = Field(default="", max_length=8192)
     tools: list[str]
     delegate_to: list[int]  # One-based card numbers
@@ -35,13 +36,14 @@ def team_roles(integration: str, cards: list[dict]) -> dict:
     agents = [AgentCard.model_validate(card) for card in cards]
     groups = team_catalog(integration)
     robot = ROBOT_BACKENDS.get(integration)
-    simulated_robot = robot is not None and not robot.physical
     allowed = {name for tools in groups.values() for name in tools}
     names = ["main", *(f"{card.role}_{index}" for index, card in enumerate(agents[1:], 2))]
     roles = {}
     delegation = TopologicalSorter()
     for index, card in enumerate(agents):
         selected = set(card.tools)
+        if card.initial_observation and (index != 0 or robot is None or "capture_scene" not in selected):
+            raise ValueError("Initial camera views require capture_scene on the first robot agent")
         if unknown := selected - allowed:
             raise ValueError(f"Unavailable tools: {sorted(unknown)}")
         if card.role == "planner" and (motion := selected.intersection(groups.get("gripper", ()))):
@@ -62,7 +64,7 @@ def team_roles(integration: str, cards: list[dict]) -> dict:
                 else "Execute the assigned task using the available tools and report the result.")
         instructions = "\n".join(filter(None, (duty, card.instructions.strip())))
         role = Role(description=instructions, prompt=PromptSpec(append=instructions),
-                    initial_observation=index == 0 and simulated_robot and "capture_scene" in selected,
+                    initial_observation=card.initial_observation,
                     job_tools=[name for name in groups["jobs"] if name in selected],
                     capabilities=capabilities)
         if card.model_preset:

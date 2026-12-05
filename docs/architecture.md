@@ -226,7 +226,7 @@ Tools report what an action did in `ToolOutput.action` (`executed` none/some/unk
 | **A tool for your own methods** | A `@tool` function in a file selected with `user_tools` ([guide](guide.md#methods-and-recipes)); no EvoAB code changes. |
 | **A capability** | A `ToolModule` (provider factory `create(session, selection)`, policies, selectable `tools`, typed `options`, label) whose schemas and handlers live in `tools/<family>/`; integrations that support it publish it in `tool_modules`. |
 | **An action representation** | A `Representation` in `agent/act/action/actions.py`. There is no fourth way of acting. |
-| **A robot** | Declare the backends in `embody/<robot>/` and register them in `embody/`. Each backend supplies an integration spec and an expected episode identity. The CLI, SDK and Studio use the same catalog. Native dependencies load on the service host. |
+| **A robot** | Declare the backends in `embody/<robot>/` and register them in `embody/`. Each backend supplies an integration spec and an expected episode identity. The CLI, SDK and Studio use the same catalog. Native dependencies load on the service host. Fixed-base MuJoCo backends share pose execution, bimanual preflight, capture and measured state in `embody/mujoco/`. Each robot supplies its model, gripper conversion, camera mapping and native task scoring. |
 | **A benchmark** | An integration package with `get_integration_spec()`: native execution, observations and outcome in the adapter, an accurate description (arms, frames, units, limits, cameras, calibration), the tool modules it supports, a deployment module with a `container.toml` naming a published simulator image pinned by digest (EvoAB supports only benchmarks that publish one; see `envs/docker/container.py`), optional `suites` on its spec when task IDs are `SUITE/TASK` (one `Suite(name, summary)` each; `evoab benchmarks tasks` groups the image's tasks by them), and a section in [benchmarks](benchmarks.md). Environments run only in containers. It must not define its own model tools. |
 | **An action model** | An `ActorBackend` registered in `servers/actor/registry.py`; environment-specific conversion stays in the integration's binding. |
 | **A model vendor** | Add a provider and preset with `evoab models` (or Studio, 设置 → 模型); no code changes. |
@@ -234,6 +234,7 @@ Tools report what an action did in `ToolOutput.action` (`executed` none/some/unk
 ## Validation
 
 ```bash
+python scripts/validation/robot_kinematics.py       # fixed-base 6/7-DOF guards and step limits
 python scripts/validation/recipe_composition.py     # recipes, roles, experience, run_program
 python scripts/validation/tool_composition.py       # tool schemas, visibility, prompts, act combinations
 python scripts/validation/calvin_actor.py           # CALVIN Hybrid execution against fixture services

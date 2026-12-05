@@ -182,8 +182,7 @@ decides success and the agent never sees the verdict.
 Studio accepts robot probes and launches from a local operator. Use the loopback
 Studio URL, or an authenticated SSH tunnel terminating on the Studio host.
 Set `EVOAB_STUDIO_ROBOT_URLS` to the comma-separated base URLs of prepared
-services before starting Studio. The defaults are `http://127.0.0.1:18790`
-and `http://127.0.0.1:18791`. The CLI and SDK use the URL selected by the
+services before starting Studio. The default allowlist includes loopback ports 18790, 18791 and 18792. The CLI and SDK use the URL selected by the
 operator directly. A Studio worker reserves its episode for the local OS user across Studio configurations.
 Use one operator host and user per prepared robot service for the duration of an episode.
 Other hosts and direct SDK clients do not share the Studio reservation.
@@ -227,7 +226,8 @@ Use a new output directory and run ID for each episode.
 
 ```bash
 python -m pip install -e '.[agent]' mujoco==3.3.7
-git clone --branch 3.0.0 --depth 1 https://github.com/enactic/openarm_mujoco.git ../openarm_mujoco
+git clone --no-checkout https://github.com/enactic/openarm_mujoco.git ../openarm_mujoco
+git -C ../openarm_mujoco checkout --detach d06b67e74840637e1024dbeaf84336eba79aa547
 MUJOCO_GL=egl python -m evoab.embody.openarm.mujoco_sim \
   --native-root ../openarm_mujoco --task stack_blocks --seed 0 --run-id openarm-stack-001 \
   --output-dir runs/openarm-stack-001-env --port 18792
@@ -236,10 +236,15 @@ MUJOCO_GL=egl python -m evoab.embody.openarm.mujoco_sim \
 From another terminal on that host, inspect the prepared service and run the
 same built-in vision-and-tools agent used for R1 Lite. Set `MODEL` to your
 configured vision model preset (for example, `mac-astra` for an Astra relay).
-In Studio, add the service URL to `EVOAB_STUDIO_ROBOT_URLS` and select
-`openarm / mujoco` under **连接机器人**. Select the Astra preset and include
-`capture_scene` on the first agent card. Studio then supplies the initial
-camera views automatically for either simulated robot.
+In Studio, connect to `openarm / mujoco` at `http://127.0.0.1:18792`. Choose the
+vision model preset and the tools method. Under **高级选项**, enable
+**首轮附带相机画面** to attach the initial camera views. The option defaults to off.
+
+Both MuJoCo backends accept `--hardware-config FILE` for `[kinematics.guards]`
+and per-arm `[workspace.left]` or `[workspace.right]` bounds (`lower_m`,
+`upper_m` in the arm's declared control frame). Use `--calibrated` or
+`--no-calibrated` to select camera calibration. OpenArm includes calibration
+by default, and R1 Lite defaults to RGB only.
 
 ```bash
 evoab robots probe --robot openarm --backend mujoco --env-url http://127.0.0.1:18792
@@ -259,7 +264,8 @@ The first agent turn receives the head and both wrist images. The model uses
 the shared observation and motion tools to select targets, operate the gripper
 and inspect the result. The native environment supplies camera measurements,
 executes commands and scores the released stack independently. Both robots
-use the same pose-step limits, motion profiles and guarded serial-arm IK.
+use the same 10 Hz stacking limits and guarded serial-arm IK. At 20 Hz, the
+OpenArm reach task halves the allowed pose increment to preserve the speed bound.
 
 The `reach_left` and `reach_right` tasks ask the selected wrist to rise 4 cm along world +Z while
 keeping its orientation. At finish the native evaluator checks the measured

@@ -7,9 +7,15 @@
   R1 Lite at 10 Hz. Use `evoab run --robot openarm --backend mujoco` with
   the configured vision model, `--recipe tools --set roles.main.initial_observation=true`
   and the prepared episode URL. This replaces the scripted stacking example.
-  Studio sends an initial snapshot to the first simulated robot agent when its
-  card includes `capture_scene`.
-  OpenArm uses the same native pose-step bounds and guarded serial-arm IK as R1 Lite.
+  Select initial camera views in the advanced options for a Studio robot run.
+  OpenArm and R1 Lite share guarded fixed-base pose control. The 20 Hz reach
+  task now allows 12.5 mm and 0.075 rad per step. Both simulation servers check
+  their pinned model and mesh files at startup.
+
+- Restart prepared services and clients together to use the sampled artifact
+  index. Sampled RGB and manifests now persist in the client run directory
+  with relative paths, including when the service runs on another host.
+  Existing recordings retain their original evidence paths.
 
 - Run OpenArm 2.0 with `--robot openarm --backend mujoco` and a prepared
   episode URL. The official fixed-pedestal robot supports wrist pose control, measured

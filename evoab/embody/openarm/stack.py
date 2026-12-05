@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from evoab.envs.mujoco_stack import HALF_BLOCK
+from evoab.embody.mujoco.stack import HALF_BLOCK
 
 if TYPE_CHECKING:
     import mujoco

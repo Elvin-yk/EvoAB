@@ -364,10 +364,11 @@ class CompositionChecks(unittest.TestCase):
         from evoab.envs.protocol.service import EnvironmentService
         from evoab.records.artifacts.trajectory import read_run_records
 
-        for backend, integration, physical in (("hardware", "r1_lite", True),
-                                                ("mujoco", "r1_lite_mujoco", False)):
+        from evoab.embody import ROBOT_BACKENDS
+        for entry in ROBOT_BACKENDS.values():
+            backend, integration, physical = entry.backend, entry.integration, entry.physical
             with self.subTest(backend=backend), tempfile.TemporaryDirectory() as root:
-                cfg = SessionConfig(robot="r1_lite", backend=backend, env_url="http://fixture.invalid",
+                cfg = SessionConfig(robot=entry.robot, backend=backend, env_url="http://fixture.invalid",
                                     output_dir=Path(root), instruction="Fixture instruction")
                 with self.assertRaisesRegex(ValueError, "--robot"):
                     resolve_benchmark(integration)
@@ -377,7 +378,7 @@ class CompositionChecks(unittest.TestCase):
                 env.info.environment.metadata["physical_hardware"] = not physical
                 with patch("evoab.envs.prepared_episode.EnvironmentClient", return_value=env), patch.object(
                         env, "record", side_effect=AssertionError("Read snapshot before identity validation")):
-                    with self.assertRaisesRegex(ValueError, "Expected r1_lite"):
+                    with self.assertRaisesRegex(ValueError, f"Expected {entry.robot}"):
                         Session(cfg).start()
                 self.assertTrue(env.closed)
                 env = Environment(integration)

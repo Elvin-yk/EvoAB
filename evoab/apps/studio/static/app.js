@@ -210,6 +210,7 @@ function methodLabel(value) {
 
 function cameraLabel(name, idx) {
   return ({
+    scene: "主视角", left_wrist: "左腕相机", right_wrist: "右腕相机",
     agentview: "全景视角", wrist: "腕部相机", gripper: "腕部相机", robot0_eye_in_hand: "腕部相机",
     static: "固定视角", frontview: "正面视角", sideview: "侧面视角",
   })[name] || `相机 ${idx + 1}`;
@@ -390,6 +391,7 @@ const S = {
     instruction: "",
     robot: null, // { robot, backend, integration, physical, url, info }
     showAdvanced: false,
+    initialCamera: false,
     previewCamera: "scene",
     previewCollapsed: false,
     agentOptions: {},
@@ -1412,6 +1414,11 @@ async function renderNewRun({ focusPrompt = false } = {}) {
     const agent = activeMethod.agents?.[0];
     const opts = agent?.options || [];
     advDrawer = el("div", { class: "advanced-drawer" },
+      isRobot && activeMethod.initial_camera_role ? el("label", { class: "adv-row" },
+        el("input", { type: "checkbox", checked: S.draft.initialCamera,
+          onchange: (e) => { S.draft.initialCamera = e.target.checked; } }),
+        "首轮附带相机画面",
+      ) : null,
       opts.length ? el("div", { class: "adv-row" }, ...opts.map((opt) => el("label", { class: "adv-field" },
         el("span", { class: "adv-label", text: `${opt.label}（${opt.flag}）` }),
         el("input", {
@@ -1495,6 +1502,9 @@ async function submitLaunch(button, activeTarget, activeTask, activeMethod, acti
     method: activeMethod.id,
   };
   if (isRobot) {
+    if (S.draft.initialCamera && activeMethod.initial_camera_role) {
+      payload.params = { [`roles.${activeMethod.initial_camera_role}.initial_observation`]: true };
+    }
     payload.env_url = S.draft.robot.url;
     payload.episode_id = S.draft.robot.info.episode_id;
     payload.episode_instance_id = S.draft.robot.info.episode_instance_id;
@@ -2385,6 +2395,7 @@ function prefillFromRun(run) {
   S.draft.taskId = run.task || null;
   S.draft.seed = run.seed ?? null;
   S.draft.agentOptions = {};
+  S.draft.initialCamera = false;
   if (run.method_id) S.draft.method = run.method_id;
   if (run.model) S.draft.model = run.model;
   if (run.reasoning_effort) S.draft.effort = run.reasoning_effort;

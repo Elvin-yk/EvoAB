@@ -73,10 +73,14 @@ def methods(integration: str | None = None) -> tuple[dict, ...]:
         if integration is not None and recipe.integrations is not None and integration not in recipe.integrations:
             continue
         unavailable = None
+        initial_camera_role = None
         if spec is not None:
             from evoab.recipe.compiler import compile_recipe
             try:
-                compile_recipe(recipe, spec, base_dir=method.root)
+                compiled = compile_recipe(recipe, spec, base_dir=method.root)
+                if (integration in ROBOT_BACKENDS and not compiled.entry.stateless
+                        and "capture_scene" in compiled.entry.selected_tools):
+                    initial_camera_role = recipe.loop.entry
             except ValueError as error:
                 unavailable = str(error)
         entry = recipe.entry
@@ -88,7 +92,7 @@ def methods(integration: str | None = None) -> tuple[dict, ...]:
             "status": recipe.status, "source": method.source, "integrations": recipe.integrations,
             "file": _recipe_file(method),
             "external_evaluator": False,
-            "fixed_effort": None,
+            "fixed_effort": None, "initial_camera_role": initial_camera_role,
             "act": list(entry.act), "stateless": entry.stateless, "agent": default_agent, "roles": list(recipe.roles),
             "references": [reference.model_dump(mode="json") for reference in recipe.references],
             "episodes": recipe.loop.episodes.model_dump(mode="json"),

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import time
-import tomllib
+import argparse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,22 +10,17 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from evoab.envs.mujoco_stack import HALF_BLOCK, INSTRUCTION, STABLE_STEPS, TASK, is_released_stack
-from evoab.envs.protocol.contracts import (
-    ActionCommand, ArmState, EnvironmentState, HoldTarget, JointCommand, Pose, PoseCommand,
-    PosePathCheckRequest, PosePathFailure, RequestRejected, StateMeasurement, StepReceipt,
-)
-from evoab.envs.protocol.contracts import ArmDescription, CameraDescription, EnvironmentDescription
-from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
+from evoab.embody.kinematics import IKGuards
+from evoab.embody.mujoco.adapter import FixedBaseMuJoCoAdapter, load_mujoco_hardware_config
+from evoab.embody.mujoco.stack import HALF_BLOCK, INSTRUCTION, STABLE_STEPS, TASK, is_released_stack
+from evoab.embody.pose_control import CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, Workspace
 from evoab.embody.r1_lite import MUJOCO
-from evoab.embody.r1_lite.interface import (
-    ARMS, RGB_CAMERAS, arm_joints, robot_description, select_cameras, validate_path_start, validate_pose_commands,
+from evoab.embody.r1_lite.interface import ARMS, RGB_CAMERAS, arm_joints, robot_description
+from evoab.envs.protocol.contracts import (
+    ArmDescription, CameraDescription, EnvironmentDescription, PosePathCheckRequest, PosePathFailure, RequestRejected,
 )
-from evoab.embody.kinematics import IKGuards, PosePathIK
-from evoab.embody.pose_control import CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, rejected_ik_step, same_pose, within_pose_step
-from evoab.embody.r1_lite.kinematics import KinematicsConfig
-from evoab.envs.mujoco_kinematics import arm_chain
-from evoab.envs.simulation import serve_episode, server_parser, source_root
+from evoab.envs.protocol.snapshots import image_recording_stride
+from evoab.envs.simulation import asset_root, serve_episode, server_parser
 
 GALAXEA_REVISION = "abe7f5161eeaa150e6eaffdf443af5df7f23f356"
 KINEMATICS_TASK = "kinematics_check"
@@ -135,35 +129,31 @@ class Arm:
                    np.array([model.actuator(name).id for name in finger_joints(side)]))
 
 
-class R1Lite:
+class R1Lite(FixedBaseMuJoCoAdapter):
     tabletop = True
     image_size = (CAMERA_HEIGHT, CAMERA_WIDTH)
 
-    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, guards: IKGuards | None = None):
-        self.model = build_model(asset_dir, seed, tabletop=self.tabletop)
-        self.model.vis.global_.offwidth = CAMERA_WIDTH
-        self.model.vis.global_.offheight = CAMERA_HEIGHT
-        self.data = mujoco.MjData(self.model)
-        self.arms = {side: Arm.from_model(self.model, side) for side in ARMS}
-        mujoco.mj_kinematics(self.model, self.data)
-        self.ik = PosePathIK(self.model.qpos0, {
-            side: arm_chain(self.model, self.data, site=arm.site, dofs=arm.dofs, qpos=arm.qpos, limits=arm.limits)
-            for side, arm in self.arms.items()
-        }, guards)
-        self.episode_id = episode_id
+    def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, guards: IKGuards | None = None,
+                 workspace: dict[str, Workspace] | None = None, calibrated: bool = False):
+        model = build_model(asset_dir, seed, tabletop=self.tabletop)
+        height, width = self.image_size
+        cameras = RGB_CAMERAS if self.tabletop else ("scene",)
+        self._init_mujoco(model, {side: Arm.from_model(model, side) for side in ARMS},
+                          episode_id=episode_id, max_steps=max_steps, substeps=SUBSTEPS,
+                          max_step_m=MAX_STEP_M, max_step_rad=MAX_STEP_RAD, camera_names={name: name for name in cameras},
+                          low_resolution_size=(width, height), high_resolution_size=(CAMERA_WIDTH, CAMERA_HEIGHT),
+                          calibrated=calibrated, guards=guards, workspace=workspace)
         self.seed = seed
-        self.max_steps = max_steps
-        self.steps = 0
         self.stack_steps = 0
-        self.ended = False
-        self.outcome: dict | None = None
-        self.renderer: mujoco.Renderer | None = None
         if self.tabletop:
             for side, arm in self.arms.items():
                 self.data.qpos[arm.qpos] = self.data.ctrl[arm.drives] = HOME[side]
                 self.data.qpos[arm.finger_qpos] = self.data.ctrl[arm.finger_drives] = FINGER_TRAVEL
         mujoco.mj_forward(self.model, self.data)
         self.description = self.describe(max_steps)
+        self.description.metadata["image_recording_stride"] = image_recording_stride(self.description.control_frequency_hz)
+        for camera in self.description.cameras:
+            camera.has_calibration = calibrated
 
     def describe(self, max_steps):
         description = robot_description(
@@ -177,110 +167,32 @@ class R1Lite:
         return INSTRUCTION, {"robot": MUJOCO.robot, "backend": MUJOCO.backend, "task_id": TASK, "seed": self.seed,
                              "native_revision": GALAXEA_REVISION, "simulator_version": mujoco.__version__}
 
-    def read_state(self) -> EnvironmentState:
-        arms = {}
-        for side, arm in self.arms.items():
-            quaternion = np.empty(4)
-            mujoco.mju_mat2Quat(quaternion, self.data.site_xmat[arm.site])
-            arms[side] = ArmState(
-                control_pose=Pose(position=self.data.site_xpos[arm.site], quaternion=quaternion),
-                joints=self.data.qpos[arm.qpos].tolist(),
-                gripper=float(np.clip(np.mean(self.data.qpos[arm.finger_qpos] / FINGER_TRAVEL), 0, 1)),
-                gripper_command=float(np.clip(np.mean(self.data.ctrl[arm.finger_drives] / FINGER_TRAVEL), 0, 1)),
-                metadata={"gripper_opening_measured": True},
-            )
-        return EnvironmentState(arms=arms, state_version=self.steps, native_steps=self.steps, ended=self.ended)
+    def _arm_gripper_state(self, side: str) -> tuple[float, float]:
+        arm = self.arms[side]
+        return (float(np.clip(np.mean(self.data.qpos[arm.finger_qpos] / FINGER_TRAVEL), 0, 1)),
+                float(np.clip(np.mean(self.data.ctrl[arm.finger_drives] / FINGER_TRAVEL), 0, 1)))
 
-    def measure_state(self) -> StateMeasurement:
-        state = self.read_state()
-        return StateMeasurement(state=state, measured_at=time.time())
+    def _set_gripper_control(self, control, side, opening):
+        if opening is not None:
+            control[self.arms[side].finger_drives] = opening * FINGER_TRAVEL
 
-    def validate_commands(self, commands: list[ActionCommand], mode: str) -> None:
-        validate_pose_commands(commands, mode)
-
-    def step_pose(self, command: PoseCommand) -> StepReceipt:
-        if self.ended:
-            raise RequestRejected("Episode has ended")
-        self.validate_commands([command], "pose")
-        state = self.read_state()
-        seed = self.ik.seed_from_joints({side: arm.joints for side, arm in state.arms.items()})
-        targets = {}
-        for side, target in command.arms.items():
-            if isinstance(target, HoldTarget):
-                opening = state.arms[side].gripper_command if target.gripper is None else target.gripper
-                pose = None
-            else:
-                measured = state.arms[side].control_pose
-                if not within_pose_step(measured, target.pose, MAX_STEP_M, MAX_STEP_RAD):
-                    raise RequestRejected(f"{side} requested pose exceeds the control limits")
-                pose = None if same_pose(target.pose, measured) else target.pose
-                opening = target.gripper
-            q = self.ik.solve(side, pose, seed=seed)
-            if isinstance(q, PosePathFailure):
-                return rejected_ik_step(q, state)
-            targets[side] = (q, opening)
-        for side, (joints, opening) in targets.items():
-            arm = self.arms[side]
-            self.data.ctrl[arm.drives] = joints
-            self.data.ctrl[arm.finger_drives] = opening * FINGER_TRAVEL
-        for _ in range(SUBSTEPS):
-            for arm in self.arms.values():
-                self.data.qfrc_applied[arm.dofs] = self.data.qfrc_bias[arm.dofs]
-            mujoco.mj_step(self.model, self.data)
-        mujoco.mj_forward(self.model, self.data)
-        self.steps += 1
-        self.stack_steps = self.stack_steps + 1 if is_released_stack(self.model, self.data, TABLE_HEIGHT) else 0
-        self.ended = self.steps >= self.max_steps
-        return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
-
-    step_pose_with_hold = step_pose
-
-    def step_joints(self, command: JointCommand) -> StepReceipt:
-        raise RequestRejected("Joint targets are unavailable in SDK pose control mode")
-
-    def step_native(self, command):
-        raise RequestRejected("Raw action control is unavailable")
-
-    def preview_joints(self, commands):
-        raise RequestRejected("Joint previews are unavailable")
-
-    def capture(self, cameras=None, *, high_resolution=False) -> CapturedObservation:
-        names = select_cameras(self.description, cameras)
-        if self.renderer is None:
-            height, width = self.image_size
-            self.renderer = mujoco.Renderer(self.model, height=height, width=width)
-        frames = {}
-        for name in names:
-            self.renderer.update_scene(self.data, camera=name)
-            frames[name] = CameraFrame(self.renderer.render())
-        state = self.read_state()
-        return CapturedObservation(self.episode_id, self.steps, time.time(), state.model_dump(mode="json"),
-                                   frames, terminated=self.tabletop and self.outcome is not None and self.steps < self.max_steps,
-                                   truncated=self.steps >= self.max_steps)
+    def _after_step(self):
+        stacked = is_released_stack(self.model, self.data, TABLE_HEIGHT)
+        self.stack_steps = self.stack_steps + 1 if stacked else 0
 
     def finish(self, reason: str, status: str | None = None) -> dict:
         if self.outcome is None:
-            self.ended = True
             self.outcome = {"task_success": self.stack_steps >= STABLE_STEPS, "stack_steps": self.stack_steps,
                             "native_steps": self.steps, "reason": reason,
                             "task_id": TASK, "seed": self.seed}
         return dict(self.outcome)
-
-    def close(self):
-        if self.renderer is not None:
-            self.renderer.close()
-            self.renderer = None
 
 
 class R1LiteWithPoseCheck(R1Lite):
     """Expose the same optional read-only kinematic check as configured hardware."""
 
     def check_pose_path(self, request: PosePathCheckRequest) -> PosePathFailure | None:
-        measured = self.read_state()
-        validate_path_start(request.start.state, measured)
-        seed = self.ik.seed_from_joints({side: arm.joints for side, arm in measured.arms.items()})
-        start_poses = {side: arm.control_pose for side, arm in measured.arms.items()}
-        return self.ik.check_path(request.waypoints, seed, start_poses)
+        return self._check_pose_path_impl(request)
 
 
 class KinematicsEpisode(R1LiteWithPoseCheck):
@@ -309,7 +221,6 @@ class KinematicsEpisode(R1LiteWithPoseCheck):
 
     def finish(self, reason, status=None):
         if self.outcome is None:
-            self.ended = True
             self.outcome = {"task_success": None, "native_steps": self.steps, "reason": reason,
                             "task_id": KINEMATICS_TASK, "seed": self.seed}
         return dict(self.outcome)
@@ -320,23 +231,19 @@ def main():
     parser.add_argument("--max-steps", type=int, default=1200)
     parser.add_argument("--pose-path-ik", action="store_true", help="Enable the same read-only path IK check as hardware with configured kinematics")
     parser.add_argument("--hardware-config", type=Path, help="Use the IK guards from the hardware TOML's [kinematics] section")
+    parser.add_argument("--calibrated", action=argparse.BooleanOptionalAction, default=False)
     args = parser.parse_args()
     if args.task not in {TASK, KINEMATICS_TASK} or args.seed < 0 or args.max_steps < 1 or args.depth:
         parser.error(f"Use task {TASK} or {KINEMATICS_TASK}, a nonnegative seed, a positive step limit and RGB observations")
-    root = source_root(args.native_root, GALAXEA_REVISION)
+    root = asset_root(args.native_root, GALAXEA_REVISION, Path(__file__).with_name("SHA256SUMS"))
     assets = root / "galaxea_sim" / "assets" / "r1_lite"
     backend = R1LiteWithPoseCheck if args.pose_path_ik else R1Lite
     capabilities = ("pose", "published_observations")
     if args.task == KINEMATICS_TASK:
         backend, capabilities = KinematicsEpisode, ("published_observations",)
-    guards = IKGuards()
-    if args.hardware_config is not None:
-        with args.hardware_config.open("rb") as file:
-            config = tomllib.load(file)
-        if "kinematics" not in config:
-            parser.error("--hardware-config must contain a [kinematics] section")
-        guards = KinematicsConfig.model_validate(config["kinematics"]).guards
-    serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps, guards=guards), args, MUJOCO.integration,
+    guards, workspace = load_mujoco_hardware_config(args.hardware_config, ARMS)
+    serve_episode(lambda: backend(assets, args.run_id, args.seed, args.max_steps, guards=guards,
+                                  workspace=workspace, calibrated=args.calibrated), args, MUJOCO.integration,
                   capabilities=capabilities)
 
 

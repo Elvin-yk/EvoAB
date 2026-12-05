@@ -1,17 +1,20 @@
-"""Pose-path IK for fixed-base serial arms, shared by simulators and SDK bridges."""
+"""Pose-path IK and URDF loading for fixed-base serial arms, shared by simulators and SDK bridges."""
 
 from __future__ import annotations
 
 import math
+import xml.etree.ElementTree as ET
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from numpy.typing import ArrayLike
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from evoab.embody.pose_control import same_pose
 from evoab.envs.protocol.contracts import FiniteFloat, Pose, PosePathFailure, RequestRejected
-from evoab.tools.gripper.pose import quaternion_multiply
+from evoab.envs.protocol.pose import quaternion_multiply, rotation_matrix, rpy_to_quaternion
 
 
 class IKGuards(BaseModel):
@@ -30,13 +33,22 @@ class IKGuards(BaseModel):
         return limits
 
 
-def rotation_matrix(quat: np.ndarray) -> np.ndarray:
-    w, x, y, z = quat
-    return np.array([
-        [1 - 2 * (y*y + z*z), 2 * (x*y - w*z), 2 * (x*z + w*y)],
-        [2 * (x*y + w*z), 1 - 2 * (x*x + z*z), 2 * (y*z - w*x)],
-        [2 * (x*z - w*y), 2 * (y*z + w*x), 1 - 2 * (x*x + y*y)],
-    ])
+class KinematicsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    urdf: Path
+    base_link: str = Field(min_length=1)
+    tip_links: dict[str, str] = Field(min_length=1)
+    guards: IKGuards = Field(default_factory=IKGuards)
+
+    @model_validator(mode="after")
+    def check_links(self) -> KinematicsConfig:
+        tips = list(self.tip_links.values())
+        if any(not side or not link for side, link in self.tip_links.items()):
+            raise ValueError("Configure non-empty arm names and tip link names")
+        if len({self.base_link, *tips}) != len(tips) + 1:
+            raise ValueError("Configure a distinct tip link for each arm and a common base link")
+        return self
 
 
 @dataclass(frozen=True)
@@ -93,7 +105,7 @@ class PosePathIK:
             self.controller_limits[side][i] = (lower, upper)
             self.limits[side][i] = (max(lo, lower), min(hi, upper))
 
-    def seed_from_joints(self, joints: dict[str, list[float]]) -> np.ndarray:
+    def seed_from_joints(self, joints: Mapping[str, Sequence[float]]) -> np.ndarray:
         seed = self.reference.copy()
         for side, arm in self.arms.items():
             seed[arm.qpos] = joints[side]
@@ -183,7 +195,7 @@ class PosePathIK:
         previous = start_poses
         for index, waypoint in enumerate(waypoints):
             if waypoint.keys() != self.arms.keys():
-                raise RequestRejected("Each pose waypoint must include both arms")
+                raise RequestRejected("Each pose waypoint must include all configured arms")
             next_seed = seed.copy()
             for side, arm in self.arms.items():
                 target = None if same_pose(waypoint[side], previous[side]) else waypoint[side]
@@ -194,3 +206,74 @@ class PosePathIK:
             seed = next_seed
             previous = waypoint
         return None
+
+
+def _urdf_vector(element: ET.Element | None, attribute: str, default: str) -> np.ndarray:
+    raw = default if element is None else element.get(attribute, default)
+    values = np.array([float(item) for item in raw.split()])
+    if values.shape != (3,) or not np.isfinite(values).all():
+        raise ValueError(f"Expected three finite URDF values for {attribute}, got {raw!r}")
+    return values
+
+
+def load_urdf_kinematics(
+    urdf: Path,
+    base_link: str,
+    tip_links: Mapping[str, str],
+    joint_names: Mapping[str, Sequence[str]],
+    guards: IKGuards | None = None,
+) -> PosePathIK:
+    """Read the rigid mounts, revolute axes and tip frames of fixed-base serial arms from an expanded URDF."""
+    robot = ET.parse(urdf).getroot()
+    links = {link.attrib["name"] for link in robot.findall("link")}
+    if base_link not in links or not set(tip_links.values()) <= links:
+        raise ValueError("The kinematics URDF must define the configured base and tip links")
+    by_child = {joint.find("child").attrib["link"]: joint for joint in robot.findall("joint")}
+    arms = {}
+    offset = 0
+    for side, tip_link in tip_links.items():
+        if side not in joint_names or not joint_names[side]:
+            raise ValueError(f"Configure joint names for arm {side}")
+        expected_joints = list(joint_names[side])
+        chain = {}
+        child = tip_link
+        while child != base_link:
+            if child in chain or child not in by_child or child not in links:
+                raise ValueError(f"The {side} tip must descend from the configured base in the kinematics URDF")
+            joint = by_child[child]
+            chain[child] = joint
+            child = joint.find("parent").attrib["link"]
+        active = [joint for joint in reversed(chain.values()) if joint.attrib["type"] != "fixed"]
+        if ([joint.attrib["name"] for joint in active] != expected_joints
+                or any(joint.attrib["type"] != "revolute" or joint.find("mimic") is not None for joint in active)):
+            raise ValueError(
+                f"The {side} tip chain must contain the {len(expected_joints)} configured arm joints in order, with fixed mounts"
+            )
+
+        position = np.zeros(3)
+        orientation = np.array([1., 0., 0., 0.])
+        anchors, axes, limits = [], [], []
+        for joint in reversed(chain.values()):
+            origin = joint.find("origin")
+            position = position + rotation_matrix(orientation) @ _urdf_vector(origin, "xyz", "0 0 0")
+            orientation = quaternion_multiply(orientation, rpy_to_quaternion(_urdf_vector(origin, "rpy", "0 0 0")))
+            if joint.attrib["type"] == "fixed":
+                continue
+            axis = _urdf_vector(joint.find("axis"), "xyz", "1 0 0")
+            length = np.linalg.norm(axis)
+            if length == 0:
+                raise ValueError(f"The {side} joint {joint.attrib['name']} has a zero axis")
+            limit = joint.find("limit")
+            if limit is None or not {"lower", "upper"} <= limit.attrib.keys():
+                raise ValueError(f"The {side} arm joints require finite position limits in the kinematics URDF")
+            lower, upper = float(limit.attrib["lower"]), float(limit.attrib["upper"])
+            if not (math.isfinite(lower) and math.isfinite(upper) and lower < upper):
+                raise ValueError(f"The {side} arm joints require finite position limits in the kinematics URDF")
+            anchors.append(position)
+            axes.append(rotation_matrix(orientation) @ (axis / length))
+            limits.append((lower, upper))
+        qpos = np.arange(offset, offset + len(active))
+        arms[side] = KinematicArm.from_reference(qpos, limits, anchors, axes, position, orientation,
+                                                 joint_names=tuple(expected_joints))
+        offset += len(active)
+    return PosePathIK(np.zeros(offset), arms, guards)

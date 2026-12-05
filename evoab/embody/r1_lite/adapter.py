@@ -28,33 +28,15 @@ from evoab.envs.protocol.contracts import (
     RequestRejected,
     StateMeasurement,
     StepReceipt,
-    Vector3,
 )
 from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
 
 from evoab.embody.pose_control import (
     CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, rejected_ik_step, within_pose_step,
 )
-from .interface import (
-    ARMS, robot_description, select_cameras, validate_path_start, validate_pose_commands,
-)
-from .kinematics import KinematicsConfig, load_hardware_kinematics
-
-
-class Workspace(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    lower_m: Vector3
-    upper_m: Vector3
-
-    @model_validator(mode="after")
-    def check_bounds(self):
-        if any(lower >= upper for lower, upper in zip(self.lower_m, self.upper_m)):
-            raise ValueError("Each lower bound must be below the corresponding upper bound")
-        return self
-
-    def contains(self, position: Vector3) -> bool:
-        return all(lo <= value <= hi for lo, value, hi in zip(self.lower_m, position, self.upper_m))
+from evoab.embody.kinematics import KinematicsConfig, load_urdf_kinematics
+from evoab.embody.pose_control import Workspace, select_cameras, validate_pose_commands, validate_path_start
+from .interface import ARMS, robot_description
 
 
 class HardwareConfig(BaseModel):
@@ -79,6 +61,8 @@ class HardwareConfig(BaseModel):
     def check_setup(self):
         if self.feedback_timeout_s <= self.control_period_s:
             raise ValueError("The feedback timeout must exceed the control period")
+        if self.kinematics and set(self.kinematics.tip_links) != set(ARMS):
+            raise ValueError("Configure a tip link for each SDK arm")
         topics = list(self.camera_topics.values())
         if len(set(topics)) != len(topics) or any(not t.startswith("/") or not t.endswith("/compressed") for t in topics):
             raise ValueError("Use a distinct absolute ROS CompressedImage topic for each camera")
@@ -136,7 +120,7 @@ class R1LiteHardware:
         )
         if config.kinematics is not None:
             model = config.kinematics
-            self._ik = load_hardware_kinematics(
+            self._ik = load_urdf_kinematics(
                 model.urdf, model.base_link, model.tip_links,
                 {arm.name: arm.joint_names for arm in self.description.arms}, model.guards,
             )
@@ -207,13 +191,7 @@ class R1LiteHardware:
         return self._ik.check_path(request.waypoints, self._kinematics_seed(feedback), start_poses)
 
     def validate_commands(self, commands: list[ActionCommand], mode: str) -> None:
-        for command in validate_pose_commands(commands, mode):
-            for side, target in command.arms.items():
-                if not isinstance(target, ArmCommand):
-                    continue
-                workspace = self.config.workspace.get(side)
-                if workspace is not None and not workspace.contains(target.pose.position):
-                    raise RequestRejected(f"{side} target is outside its configured workspace")
+        validate_pose_commands(commands, mode, ARMS, workspace=self.config.workspace)
 
     def step_pose(self, command: PoseCommand) -> StepReceipt:
         if self.ended:
