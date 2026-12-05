@@ -6,7 +6,7 @@ or for one run:
     --set 'roles.main.capabilities=[scene, gripper, episode, {id: user_tools, options: {file: examples/tools/lift.py}}]'
 """
 from evoab import tool
-from evoab.tools.gripper.pose import quaternion_to_rpy
+from evoab.envs.protocol.pose import quaternion_to_rpy
 
 
 @tool(readonly=True)

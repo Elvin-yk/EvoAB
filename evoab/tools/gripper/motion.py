@@ -45,14 +45,14 @@ from evoab.tools.gripper.contracts import (
     StationaryRequest,
     motion_profiles,
 )
-from evoab.tools.gripper.pose import (
-    pose_waypoint,
+from evoab.envs.protocol.pose import (
     quaternion,
     quaternion_distance,
     rpy_to_quaternion,
     quaternion_to_rpy,
     vector,
 )
+from evoab.tools.gripper.pose import pose_waypoint
 
 
 from evoab.tools.gripper.opening import opening_tracker

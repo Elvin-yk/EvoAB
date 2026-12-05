@@ -171,7 +171,7 @@ class EnvironmentService:
         if self._image_stride is not None and (type(self._image_stride) is not int or self._image_stride < 1):
             raise ValueError("Image recording stride must be a positive native step count")
         if self._image_stride and artifacts.root is not None:
-            self._info.capabilities.append("sampled_image_index")
+            self._info.capabilities.append("sampled_artifact_index")
         self._next_image_step = 0
         self._last_sampled_step = -1
         self._current_state_version = 0

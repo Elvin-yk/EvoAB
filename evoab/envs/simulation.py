@@ -1,5 +1,6 @@
 """Assembly helpers for externally prepared gripper simulations."""
 import argparse
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -47,15 +48,14 @@ def materialized_asset(path: Path) -> bool:
     return size > 0 and not path.read_bytes().startswith(b"version https://git-lfs.github.com/spec/")
 
 
-def source_root(path, revision):
-    """Reject a different or modified native implementation before importing it."""
+def _pinned_root(path, revision):
+    """Resolve a pinned native checkout or image."""
     root = path.expanduser().resolve(strict=True)
     marker = root / ".evoab-revision"
     if marker.is_file():
         # Container images drop or re-initialize .git; their recipe records the pinned revision at build time.
         if marker.read_text().strip() != revision:
             raise ValueError(f"Native image must be built from {revision}; found {marker.read_text().strip()}")
-        sys.path.insert(0, str(root))
         return root
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     if head != revision:
@@ -63,6 +63,26 @@ def source_root(path, revision):
     dirty = subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"], text=True)
     if dirty:
         raise ValueError("Native checkout has tracked modifications")
+    return root
+
+
+def asset_root(path: Path, revision: str, checksums: Path) -> Path:
+    """Verify the materialized files used by an asset-only native backend."""
+    root = _pinned_root(path, revision)
+    for line in checksums.read_text().splitlines():
+        expected, name = line.split("  ", 1)
+        asset = root / name
+        if not materialized_asset(asset):
+            raise ValueError(f"Missing or unmaterialized robot asset: {name}")
+        with asset.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError(f"Robot asset checksum mismatch: {name}")
+    return root
+
+
+def source_root(path, revision):
+    """Verify the native implementation before making it importable."""
+    root = _pinned_root(path, revision)
     sys.path.insert(0, str(root))
     return root
 

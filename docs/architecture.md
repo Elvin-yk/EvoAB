@@ -245,6 +245,14 @@ Tools report what an action did in `ToolOutput.action` (`executed` none/some/unk
 
 ### Adapting a robot simulation
 
+Shared serial-arm IK and URDF loading live in embody/kinematics.py; workspace
+and pose-step guards live in embody/pose_control.py, and quaternion math lives
+in envs/protocol/pose.py. These modules use NumPy and typed environment contracts,
+without a simulator runtime. Fixed-base MuJoCo backends share their native
+execution and rendering adapter in embody/mujoco/. Robot packages supply model,
+gripper, camera and task bindings. MuJoCo is installed only in the service
+environment; CLI discovery, recipe validation and hardware bridges do not need it.
+
 1. Pin the model revision and identify the controllable groups, units, frames,
    joint order and permitted combinations.
 2. Verify actuators, joint limits, collision shapes and contacts in the native
@@ -277,7 +285,7 @@ lock, and returns the first failed waypoint without sending motion commands.
 For offline callers, use
 `evoab.embody.feasibility.check_pose_path(model, joints, waypoints)` with a
 configured `OpenArmKinematics(side)` or the R1 Lite model returned by
-`load_hardware_kinematics(...)` from their respective kinematics modules.
+`evoab.embody.kinematics.load_urdf_kinematics(...)`.
 Supply joint angles in radians in the configured joint order and complete
 waypoints keyed by arm. Targets are expressed in the model's base frame
 (`arm_origin` for OpenArm, configured URDF base link for R1 Lite), with metre
@@ -292,6 +300,7 @@ before solving.
 ```bash
 python scripts/validation/recipe_composition.py     # recipes, roles, experience, write_code/run_code, move_chunk
 python scripts/validation/tool_composition.py       # tool schemas, visibility, 3-layer prompts, startup ordering
+python scripts/validation/robot_kinematics.py       # simulator-free serial IK and sampled artifact mirroring
 python scripts/validation/body_motion.py            # body tools and receipts; set H1_NATIVE_ROOT for MuJoCo limit checks
 python scripts/validation/calvin_actor.py           # CALVIN Hybrid execution against fixture services
 python scripts/validation/libero_actor.py           # LIBERO policy observation and native action binding

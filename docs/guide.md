@@ -217,6 +217,80 @@ The SDK accepts `SessionConfig(robot=robot, backend=backend, env_url=url, instru
 A robot run with a different instruction from the prepared task preserves the scene verdict as evidence.
 Its task outcome is unverified unless a matching evaluation is available.
 
+### OpenArm 2.0 in MuJoCo
+
+Select `--robot openarm --backend mujoco` to run Enactic's OpenArm 2.0 on its fixed pedestal.
+The `v2/pedestal/pedestal.xml` scene includes the base plate, column, chest cover
+and camera mount of the official [OpenArm URDF](https://github.com/enactic/openarm_description/blob/8e9e367e9313b7752be4308a7ebd5a528dfa7d8a/assets/robot/openarm_v2.0/urdf/example/v2.urdf).
+The backend loads the official bimanual MJCF, its home keyframe, seven position
+drives per arm and two mirrored grippers. Both arms speak EvoAB's normal
+`move` and read-only `check_move_feasibility` tools. Wrist poses use the
+MJCF control sites in world metres. `capture_scene` returns synchronized,
+calibrated RGB from the head (`scene`) and both wrist cameras.
+
+On the remote Linux simulation host, prepare the model and launch one episode.
+Use a new output directory and run ID for each episode.
+
+```bash
+python -m pip install -e '.[agent]' mujoco==3.3.7
+git clone --no-checkout https://github.com/enactic/openarm_mujoco.git ../openarm_mujoco
+git -C ../openarm_mujoco checkout --detach d06b67e74840637e1024dbeaf84336eba79aa547
+MUJOCO_GL=egl python -m evoab.embody.openarm.mujoco_sim \
+  --native-root ../openarm_mujoco --task stack_blocks --seed 0 --run-id openarm-stack-001 \
+  --output-dir runs/openarm-stack-001-env --port 18792
+```
+
+From another terminal on that host, inspect the prepared service and run the
+same built-in vision-and-tools agent used for R1 Lite. Set `MODEL` to your
+configured vision model preset.
+In Studio, connect to `openarm / mujoco` at `http://127.0.0.1:18792`. Choose the
+vision model preset and the unified agent tool selection. The built-in agent
+attaches initial camera views by default. Custom recipes control this with
+roles.main.initial_observation.
+
+Both MuJoCo backends accept `--hardware-config FILE` for `[kinematics.guards]`
+and per-arm `[workspace.left]` or `[workspace.right]` bounds (`lower_m`,
+`upper_m` in the arm's declared control frame). Use `--calibrated` or
+`--no-calibrated` to select camera calibration. OpenArm includes calibration
+by default, and R1 Lite defaults to RGB only.
+
+```bash
+evoab robots probe --robot openarm --backend mujoco --env-url http://127.0.0.1:18792
+evoab run --robot openarm --backend mujoco --env-url http://127.0.0.1:18792 \
+  --recipe agent --model "$MODEL" --set roles.main.initial_observation=true
+```
+
+With `stack_blocks`, the pedestal is fixed and the two 46 mm cubes rest on a
+0.38 m table. The seed varies their initial positions. The OpenArm and R1 Lite
+tasks share the same evaluator: the red cube must touch only the blue cube,
+both cubes must be upright and nearly still, and the blue cube must rest at
+table height. Both simulations require 10 consecutive stable control steps at
+10 Hz (one simulated second). OpenArm
+defaults to 1200 steps for stacking and 160 for the wrist reach tasks.
+
+The first agent turn receives the head and both wrist images. The model uses
+the shared observation and motion tools to select targets, operate the gripper
+and inspect the result. The native environment supplies camera measurements,
+executes commands and scores the released stack independently. Both robots
+use the same 10 Hz stacking limits and guarded serial-arm IK. At 20 Hz, the
+OpenArm reach task halves the allowed pose increment to preserve the speed bound.
+
+The `reach_left` and `reach_right` tasks ask the selected wrist to rise 4 cm along world +Z while
+keeping its orientation. At finish the native evaluator checks the measured
+site against the goal within 5 mm and 0.05 rad. Both grippers start closed in the official home keyframe.
+They report 0 closed and 1 open on either side. The kinematic preview solves the requested
+waypoints within the model's joint and actuator ranges. The simulation uses
+Enactic's [OpenArm MuJoCo 3.0.0 assets](https://github.com/enactic/openarm_mujoco/tree/d06b67e74840637e1024dbeaf84336eba79aa547/v2).
+
+For a left-wrist reach check, start a fresh `reach_left` episode and exercise
+the same tools with the SDK example. It measures the wrist lift
+and both gripper endpoints and writes a normal EvoAB run record.
+
+```bash
+python examples/sdk/openarm_reach.py --env-url http://127.0.0.1:18792 --side left
+```
+
+
 ### Zerith H1 in MuJoCo
 
 The `zerith_h1` robot has a `mujoco` backend built from the H1 **Pro** model.
@@ -530,7 +604,7 @@ with the `user_tools` capability; it works with any environment and tool set.
 
 ```python
 from evoab import tool
-from evoab.tools.gripper.pose import quaternion_to_rpy
+from evoab.envs.protocol.pose import quaternion_to_rpy
 
 @tool
 def lift_by(robot, arm: str, height_m: float = 0.05) -> str:
