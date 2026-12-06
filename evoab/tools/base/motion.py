@@ -162,7 +162,7 @@ class BaseMotion:
     def _drive(self) -> str:
         best_error = math.inf
         stagnant_steps = 0
-        stall_steps = math.ceil(0.8 / self.dt)
+        stall_steps = math.ceil(self.limits.stall_timeout_s / self.dt)
         while not self.at_goal:
             if self.remaining <= self.limits.braking_steps:
                 self.stop_evidence.update(remaining_steps_at_brake=self.remaining,

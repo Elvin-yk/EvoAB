@@ -30,6 +30,8 @@ GEAR_CRAB = 8
 CAN_ID_CTRL_CMD = 0x98C4D1D0
 CAN_ID_CTRL_FB = 0x98C4D1EF
 CAN_ID_IO_FB = 0x98C4DAEF
+CAN_ID_FRONT_ANGLE_FB = 0x98C4DCEF
+CAN_ID_REAR_ANGLE_FB = 0x98C4DDEF
 CAN_ID_BMS_FB = 0x98C4E1EF
 CAN_ID_BMS_FLAG_FB = 0x98C4E2EF
 CAN_FRAME_FMT = "<IB3x8s"
@@ -180,6 +182,15 @@ def decode_bms_soc(payload: bytes) -> int | None:
     return int(payload[0])
 
 
+def decode_angle_pair_deg(payload: bytes) -> tuple[float, float] | None:
+    """Decode left/right steering angles in degrees from 0x98C4DCEF or 0x98C4DDEF."""
+    if len(payload) < 8 or _xor_checksum(payload) != payload[7]:
+        return None
+    left_deg = _to_int16((payload[1] << 8) | payload[0]) / 100.0
+    right_deg = _to_int16((payload[3] << 8) | payload[2]) / 100.0
+    return left_deg, right_deg
+
+
 def pack_can_frame(can_id: int, payload: bytes) -> bytes:
     if len(payload) != 8:
         raise ValueError("CAN payload must be exactly 8 bytes")
@@ -252,6 +263,8 @@ class FWMiniCanBus:
         self._latest_io: IoFeedback | None = None
         self._latest_bms: BmsFeedback | None = None
         self._latest_soc_pct: int | None = None
+        self._front_angles_deg: tuple[float, float] | None = None
+        self._rear_angles_deg: tuple[float, float] | None = None
         self._last_integ_ts: float | None = None
 
         self._reader = threading.Thread(target=self._read_loop, name=f"fwmini-{interface}", daemon=True)
@@ -296,6 +309,16 @@ class FWMiniCanBus:
                 if bms is not None:
                     with self._lock:
                         self._latest_bms = bms
+            elif can_id == CAN_ID_FRONT_ANGLE_FB:
+                angles = decode_angle_pair_deg(payload)
+                if angles is not None:
+                    with self._lock:
+                        self._front_angles_deg = angles
+            elif can_id == CAN_ID_REAR_ANGLE_FB:
+                angles = decode_angle_pair_deg(payload)
+                if angles is not None:
+                    with self._lock:
+                        self._rear_angles_deg = angles
             elif can_id == CAN_ID_BMS_FLAG_FB:
                 soc = decode_bms_soc(payload)
                 if soc is not None:
@@ -334,6 +357,14 @@ class FWMiniCanBus:
         if io is None:
             return None
         return io, time.monotonic() - io.received_monotonic
+
+    def read_wheel_angles_deg(self) -> tuple[float, float, float, float] | None:
+        with self._lock:
+            front = self._front_angles_deg
+            rear = self._rear_angles_deg
+        if front is None or rear is None:
+            return None
+        return (front[0], front[1], rear[0], rear[1])
 
     def read_bms_feedback(self) -> tuple[BmsFeedback, int | None, float] | None:
         with self._lock:

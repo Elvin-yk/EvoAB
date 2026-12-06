@@ -25,6 +25,7 @@ from evoab.embody.openarm.fw_mini_can import (
     FWMiniCanBus,
     _xor_checksum,
     decode_bms_fb,
+    decode_angle_pair_deg,
     decode_bms_soc,
     decode_ctrl_fb,
     decode_io_fb,
@@ -182,6 +183,11 @@ class TestFWMiniProtocol(unittest.TestCase):
         soc = decode_bms_soc(bytes.fromhex("64 00 00 A0 0F FA 00 31"))
         self.assertEqual(soc, 100)
 
+        front = decode_angle_pair_deg(bytes.fromhex("36 15 C0 EA 00 00 40 49"))
+        rear = decode_angle_pair_deg(bytes.fromhex("C0 EA 40 15 00 00 40 3F"))
+        self.assertEqual(front, (54.30, -54.40))
+        self.assertEqual(rear, (-54.40, 54.40))
+
     def test_select_drive_command_modes(self) -> None:
         self.assertEqual(select_drive_command(0.0, 0.0, 0.0), (GEAR_PARK, 0.0, 0.0, 0.0))
         self.assertEqual(select_drive_command(0.1, 0.0, 0.0), (GEAR_FOUR_WHEEL_STEER, 0.1, 0.0, 0.0))
@@ -263,6 +269,7 @@ class TestOpenArmHardwareIntegration(unittest.TestCase):
             self.assertEqual(state.metadata["chassis_rc_mode"], False)
             self.assertAlmostEqual(state.metadata["battery_voltage_v"], 29.35, places=2)
             self.assertEqual(state.metadata["battery_soc_pct"], 100)
+            self.assertEqual(adapter.limits.stall_timeout_s, 4.0)
 
             with tempfile.TemporaryDirectory() as td:
                 info = EpisodeInfo(

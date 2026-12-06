@@ -140,6 +140,7 @@ class BaseMotionLimits(Contract):
     max_linear_mps: FiniteFloat = Field(gt=0)
     max_angular_radps: FiniteFloat = Field(gt=0)
     braking_steps: int = Field(ge=1)
+    stall_timeout_s: FiniteFloat = Field(default=0.8, ge=0.2, le=10.0)
 
 
 class BaseOdometry(Contract):

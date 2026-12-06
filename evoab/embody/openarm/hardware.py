@@ -76,6 +76,8 @@ class ChassisConfig(BaseModel):
     max_linear_mps: FiniteFloat = Field(default=0.15, gt=0.0, le=0.30)
     max_angular_radps: FiniteFloat = Field(default=0.45, gt=0.0, le=0.90)
     braking_steps: int = Field(default=6, ge=2, le=20)
+    # 4-wheel independent steering needs ~1.5-3s to unpark from +-54 deg before rolling.
+    stall_timeout_s: FiniteFloat = Field(default=4.0, ge=0.5, le=10.0)
 
 
 class NavigationGeometryConfig(BaseModel):
@@ -239,6 +241,7 @@ class OpenArmHardware:
             max_linear_mps=config.chassis.max_linear_mps,
             max_angular_radps=config.chassis.max_angular_radps,
             braking_steps=config.chassis.braking_steps,
+            stall_timeout_s=config.chassis.stall_timeout_s,
         )
         self.bus = FWMiniCanBus(
             interface=config.chassis.can_interface,
@@ -328,6 +331,9 @@ class OpenArmHardware:
                     chassis_rc_online=io.joypad_online,
                     chassis_charging=io.charge_state,
                 )
+        wheel_angles = self.bus.read_wheel_angles_deg()
+        if wheel_angles is not None:
+            metadata["wheel_angles_deg"] = [round(a, 2) for a in wheel_angles]
         bms_state = self.bus.read_bms_feedback()
         if bms_state is not None:
             bms, soc_pct, _ = bms_state
