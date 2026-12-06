@@ -21,7 +21,7 @@ import tomllib
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from evoab.embody.openarm import HARDWARE
 from evoab.embody.openarm.fw_mini_can import CanTransport, FWMiniCanBus
@@ -97,7 +97,7 @@ class CameraConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     backend: Literal["zed", "opencv", "none"] = "zed"
-    device_index: int = Field(default=0, ge=0)
+    device_index: int | str = Field(default=0)
     width: int = Field(default=640, ge=160)
     height: int = Field(default=480, ge=120)
     enable_depth: bool = True
@@ -106,6 +106,17 @@ class CameraConfig(BaseModel):
     optical_in_base_xyz_rpy: tuple[
         FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat
     ] = (0.06, 0.0, 1.22, -2.2689, 0.0, -1.5708)
+
+    @field_validator("device_index", mode="before")
+    @classmethod
+    def _validate_device_index(cls, value: int | str) -> int | str:
+        if isinstance(value, bool):
+            raise ValueError("device_index must be a non-negative integer or device path")
+        if isinstance(value, int) and value < 0:
+            raise ValueError("device_index integer must be >= 0")
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("device_index path must be non-empty")
+        return value
 
 
 class OpenArmHardwareConfig(BaseModel):
@@ -302,16 +313,33 @@ class OpenArmHardware:
 
     def read_state(self) -> EnvironmentState:
         odom, fb, age_s = self.bus.read_odometry()
+        metadata: dict = {
+            "base_odometry": odom.model_dump(),
+            "chassis_gear": fb.gear,
+            "feedback_age_s": round(age_s, 4),
+        }
+        io_state = self.bus.read_io_feedback()
+        if io_state is not None:
+            io, io_age_s = io_state
+            if io_age_s <= self.config.chassis.feedback_max_age_s:
+                metadata.update(
+                    chassis_estop=io.estop,
+                    chassis_rc_mode=io.joypad_ctrl,
+                    chassis_rc_online=io.joypad_online,
+                    chassis_charging=io.charge_state,
+                )
+        bms_state = self.bus.read_bms_feedback()
+        if bms_state is not None:
+            bms, soc_pct, _ = bms_state
+            metadata["battery_voltage_v"] = round(bms.voltage_v, 2)
+            if soc_pct is not None:
+                metadata["battery_soc_pct"] = soc_pct
         return EnvironmentState(
             arms={},
             state_version=self.steps,
             native_steps=self.steps,
             ended=self.ended,
-            metadata={
-                "base_odometry": odom.model_dump(),
-                "chassis_gear": fb.gear,
-                "feedback_age_s": round(age_s, 4),
-            },
+            metadata=metadata,
         )
 
     def measure_state(self) -> StateMeasurement:
@@ -328,15 +356,24 @@ class OpenArmHardware:
         speed = math.hypot(command.vx_mps, command.vy_mps)
         if speed > self.limits.max_linear_mps + 1e-9 or abs(command.wz_radps) > self.limits.max_angular_radps + 1e-9:
             raise RequestRejected("Requested chassis velocity exceeds configured hardware safety limits")
-        if (speed or command.wz_radps) and self.config.max_episode_steps - self.steps <= self.limits.braking_steps:
+        nonzero = speed > 0.0 or abs(command.wz_radps) > 0.0
+        if nonzero and self.config.max_episode_steps - self.steps <= self.limits.braking_steps:
             raise RequestRejected("Remaining episode steps are reserved for braking")
+        if nonzero:
+            rejection = self.bus.check_motion_ready()
+            if rejection is not None:
+                raise RequestRejected(rejection)
 
-        odom = self.bus.send_velocity_period(
-            command.vx_mps,
-            command.vy_mps,
-            command.wz_radps,
-            duration_s=self.config.chassis.control_period_s,
-        )
+        try:
+            odom = self.bus.send_velocity_period(
+                command.vx_mps,
+                command.vy_mps,
+                command.wz_radps,
+                duration_s=self.config.chassis.control_period_s,
+            )
+        except BaseException:
+            self.bus.park()
+            raise
         self.steps += 1
         self.ended = self.steps >= self.config.max_episode_steps
         return StepReceipt(
@@ -480,6 +517,7 @@ def main() -> None:
     if args.probe:
         adapter = factory()
         try:
+            time.sleep(0.15)
             obs = adapter.capture()
             summary = {
                 "state": obs.state,

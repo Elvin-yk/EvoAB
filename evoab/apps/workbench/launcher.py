@@ -339,7 +339,8 @@ def _narrow_entry_tools(recipe: Recipe, compiled, chosen: set[str]) -> Recipe:
     capabilities = []
     for capability in entry.role.capabilities:
         if capability.id not in available:
-            capabilities.append(capability)
+            if not capability.optional:
+                capabilities.append(capability)
             continue
         kept = [name for name in available[capability.id] if name in chosen]
         if kept:

@@ -25,10 +25,21 @@ def tool_policies():
 
 def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibrated_cameras=None,
                scene_geometry=False):
+    cameras = list(cameras)
+    if not cameras:
+        return [
+            ToolSpec(
+                "view_env_state",
+                "Read completed robot state records without advancing physics (step=-1 latest, step=0 initial). "
+                "No cameras are configured in this session.",
+                schema({"step": {"type": "integer", "minimum": -1, "default": -1}}),
+                True,
+            )
+        ]
     calibrated_cameras = list(cameras) if calibrated_cameras is None else list(calibrated_cameras)
     depth_cameras = list(cameras) if depth_cameras is None else list(depth_cameras)
     depth_cameras = [name for name in depth_cameras if name in calibrated_cameras]
-    camera = {"type": "string", "enum": list(cameras)}
+    camera = {"type": "string", "enum": cameras}
     views = {"type": "array", "items": camera, "minItems": 1,
              "maxItems": len(cameras), "uniqueItems": True}
     specs = [
@@ -155,12 +166,15 @@ class SceneTools(ToolProvider):
         if "pixels" in methods and "triangulate" not in methods:
             method_description = "segment and pixels" if "segment" in methods else "pixels only"
         parts = [f"Scene tools: {', '.join(spec.name for spec in specs)}."]
-        if methods:
-            parts.append(f"Available `locate` methods: {method_description}.")
-        parts.append(
-            "Captured snapshots are immutable; re-capture after motion. "
-            "Initial observation and `capture_scene` already include full robot `state`—do not call `get_robot_status` alongside them."
-        )
+        if self.episode.description.environment.cameras:
+            if methods:
+                parts.append(f"Available `locate` methods: {method_description}.")
+            parts.append(
+                "Captured snapshots are immutable; re-capture after motion. "
+                "Initial observation and `capture_scene` already include full robot `state`—do not call `get_robot_status` alongside them."
+            )
+        else:
+            parts.append("No cameras are configured in this session; inspect robot state with `view_env_state` or `get_robot_status`.")
         return (PromptContribution(system=" ".join(parts), source="tools/scene"),)
 
     def get_tools(self):
