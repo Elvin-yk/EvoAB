@@ -386,6 +386,8 @@ class FWMiniCanBus:
             return "FW-mini E-stop is active; release the E-stop before commanding motion"
         if io.joypad_ctrl:
             return "FW-mini is in RC remote mode; switch RC toggle 5 down to Command mode"
+        if io.charger_connected or io.charge_state:
+            return "FW-mini charger is connected; unplug the manual charger before commanding motion"
         return None
 
     def _send_once(self, gear: int, vx_mps: float, vy_mps: float, wz_radps: float) -> None:

@@ -433,6 +433,103 @@ that state at the robot before starting a new episode. SDK topics do not give
 this adapter per-command acknowledgements or a confirmed stop. The adapter
 leaves native task success unknown until an evaluator is provided.
 
+### OpenArm 2.0 + FW-mini in MuJoCo
+
+The ROS-free MuJoCo mobile-manipulation backend (`openarm / mujoco`) mounts the
+bimanual OpenArm 2.0 arms on a planar FW-mini chassis with a calibrated head
+ZED RGB-D camera (`scene`) and dual wrist RGB cameras (`left_wrist`,
+`right_wrist`). Point `--assets-root` (or `OPENARM_ASSETS_ROOT`) at a directory
+containing `openarm_v2.0/`:
+
+```bash
+python -m evoab.embody.openarm.mujoco_sim \
+  --assets-root /path/to/assets \
+  --task approach_and_stack \
+  --run-id openarm-sim-1 \
+  --output-dir runs/openarm-sim-1
+```
+
+Available tasks are `approach_and_stack`, `tabletop_manipulation`, `reach_left`,
+and `reach_right`. Connect via Studio (**连接外部机器人服务…** → `openarm` /
+`mujoco`) or the CLI (`evoab run --robot openarm --backend mujoco --env-url
+http://127.0.0.1:18792 ...`).
+
+### OpenArm 2.0 + FW-mini physical chassis hardware
+
+The physical chassis backend (`openarm / hardware`) drives the YHS FW-mini
+omnidirectional base directly over Linux SocketCAN with pure Python (no ROS 2
+required). It supports `GEAR_FOUR_WHEEL_STEER` (6) for forward/turn motion,
+`GEAR_CRAB` (8) for lateral motion with automatic `GEAR_PARK` (1) transitions,
+and passive decoding of `ctrl_fb` (`0x18C4D1EF`), `io_fb` (`0x18C4DAEF`),
+wheel steering angles (`0x18C4DCEF`/`0x18C4DDEF`), and BMS voltage/SOC
+(`0x18C4E1EF`/`0x18C4E2EF`). Arms remain disabled (`arms=[]`) and isolated from
+`openarm_l` / `openarm_r`.
+
+**1. Bring up the chassis SocketCAN interface (CAN 2.0B, 500 kbps):**
+
+```bash
+sudo ip link set can0 type can bitrate 500000
+sudo ip link set can0 up
+timeout 2 candump -n 10 can0   # Expect 18C4D1EF / 18C4DAEF frames
+```
+
+**2. Prepare a local TOML config** from
+`evoab/embody/openarm/hardware.example.toml` (keep machine-local files
+untracked). Set `can_interface = "can0"`, start with conservative velocity
+limits (for example `max_linear_mps = 0.05`, `max_angular_radps = 0.436`), keep
+`stall_timeout_s = 4.0` so the four steering wheels have time to unpark from
+`±54.4°`, and choose `[camera].backend`:
+- `"none"` for chassis-only `move_base` testing (`capture_scene` and depth
+  navigation tools are hidden automatically);
+- `"opencv"` for USB RGB preview (`device_index` accepts an integer index or a
+  `/dev/v4l/by-id/...` path; requires `opencv-python-headless`);
+- `"zed"` for calibrated Stereolabs ZED RGB-D (`get_base_clearance` and
+  `navigate_to`; requires USB 3.0 and `pyzed`).
+
+**3. Physical pre-flight checklist and read-only `--probe`:**
+- Clear 1–2 m around the chassis and keep cables away from the wheels.
+- **Unplug the manual charger** (`chassis_charger_connected: false`; FW-mini
+  locks wheel motion while the charger is connected).
+- Release E-stop (`chassis_estop: false`) and switch RC toggle 5 down to
+  **Command mode** (`chassis_rc_mode: false`), keeping the RC transmitter in
+  hand to flip toggle 5 up for immediate manual override.
+
+```bash
+python -m evoab.embody.openarm.hardware \
+  --hardware-config hardware.local.toml --probe
+```
+
+**4. Start a supervised episode (`--enable-motion`) and connect Studio:**
+
+```bash
+# Terminal 1 (robot host): start one supervised episode (Ctrl+C sends GEAR_PARK)
+python -m evoab.embody.openarm.hardware \
+  --hardware-config hardware.local.toml \
+  --enable-motion \
+  --host 127.0.0.1 --port 18791 \
+  --run-id openarm-hw-1 \
+  --output-dir /tmp/openarm_hw_1
+
+# Terminal 2 (robot host): start loopback Studio (requires evoab[agent])
+evoab studio --host 127.0.0.1 --port 8080
+```
+
+For remote operators, open an authenticated loopback tunnel from your local
+machine (`ssh -L 8080:127.0.0.1:8080 user@<robot-host>`) and open
+`http://127.0.0.1:8080/`. In Studio, connect `openarm` / `hardware` at
+`http://127.0.0.1:18791`, probe the service, and run a bounded instruction
+(for example `Use move_base with dx_m=0.10, profile="standard", max_steps=80 to
+move forward 10 cm, verify reached=true and stop_confirmed=true, then call
+finish.`). Each `--enable-motion` server owns one episode: after `finish`, press
+`Ctrl+C` in Terminal 1 and start a fresh server before probing again in Studio.
+
+Run the offline hardware protocol and safety regressions without touching real
+hardware:
+
+```bash
+python -m unittest scripts/validation/openarm_hardware.py -v
+```
+
 ## Methods and recipes
 
 Everything in EvoAB is a tool inside one unified agent session. The single

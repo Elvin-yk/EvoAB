@@ -55,9 +55,20 @@ from evoab.tools.navigation import provider as nav_provider
 from evoab.tools.scene import provider as scene_provider
 
 
-def _make_io_payload(*, estop: bool = False, joypad_ctrl: bool = False, joypad_online: bool = False) -> bytes:
+def _make_io_payload(
+    *,
+    estop: bool = False,
+    joypad_ctrl: bool = False,
+    charger_connected: bool = False,
+    joypad_online: bool = False,
+) -> bytes:
     d = bytearray(8)
-    flags = (0x01 if estop else 0) | (0x02 if joypad_ctrl else 0) | (0x20 if joypad_online else 0)
+    flags = (
+        (0x01 if estop else 0)
+        | (0x02 if joypad_ctrl else 0)
+        | (0x08 if charger_connected else 0)
+        | (0x20 if joypad_online else 0)
+    )
     d[5] = flags
     d[7] = _xor_checksum(d)
     return bytes(d)
@@ -66,10 +77,18 @@ def _make_io_payload(*, estop: bool = False, joypad_ctrl: bool = False, joypad_o
 class FakeCanTransport:
     """In-memory SocketCAN double that echoes commanded motion into ctrl_fb frames."""
 
-    def __init__(self, *, estop: bool = False, joypad_ctrl: bool = False, fail_send_after: int | None = None):
+    def __init__(
+        self,
+        *,
+        estop: bool = False,
+        joypad_ctrl: bool = False,
+        charger_connected: bool = False,
+        fail_send_after: int | None = None,
+    ):
         self.sent: list[tuple[int, bytes]] = []
         self.estop = estop
         self.joypad_ctrl = joypad_ctrl
+        self.charger_connected = charger_connected
         self.fail_send_after = fail_send_after
         self._lock = threading.Lock()
         self._queue: deque[bytes] = deque()
@@ -112,7 +131,12 @@ class FakeCanTransport:
             if mod == 2:
                 return pack_can_frame(
                     CAN_ID_IO_FB,
-                    _make_io_payload(estop=self.estop, joypad_ctrl=self.joypad_ctrl, joypad_online=True),
+                    _make_io_payload(
+                        estop=self.estop,
+                        joypad_ctrl=self.joypad_ctrl,
+                        charger_connected=self.charger_connected,
+                        joypad_online=True,
+                    ),
                 )
             if mod == 3:
                 return pack_can_frame(CAN_ID_BMS_FB, bytes.fromhex("77 0B 00 00 D0 07 00 AB"))
@@ -221,6 +245,7 @@ class TestFWMiniCanBusSafety(unittest.TestCase):
         for kwargs, msg in (
             ({"estop": True}, "E-stop"),
             ({"joypad_ctrl": True}, "RC remote"),
+            ({"charger_connected": True}, "charger is connected"),
         ):
             ft = FakeCanTransport(**kwargs)
             bus = FWMiniCanBus("can0", motion_enabled=True, transport=ft)

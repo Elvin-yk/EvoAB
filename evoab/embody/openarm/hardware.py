@@ -330,6 +330,7 @@ class OpenArmHardware:
                     chassis_rc_mode=io.joypad_ctrl,
                     chassis_rc_online=io.joypad_online,
                     chassis_charging=io.charge_state,
+                    chassis_charger_connected=io.charger_connected,
                 )
         wheel_angles = self.bus.read_wheel_angles_deg()
         if wheel_angles is not None:
