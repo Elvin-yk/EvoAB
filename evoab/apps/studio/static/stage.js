@@ -412,7 +412,7 @@
       el("div", { class: "task-banner-text", text: instruction }),
       !run.recording_only ? el("div", {
         class: "task-banner-ref",
-        text: `场景初始环境：${runTarget(run)}${run.task ? ` / ${run.task}` : ""}`,
+        text: `场景初始环境：${runTarget(run)}${run.task ? ` / ${runTaskTitle(run)}` : ""}`,
       }) : null,
     );
 
@@ -1557,12 +1557,12 @@
     const hz = tr?.control_hz;
 
     const envRows = [
-      ["Benchmark", `${runTarget(run)}${run.benchmark ? ` · ${run.benchmark}` : ""}`],
-      run.task ? ["场景任务", run.task, true] : null,
+      [(run.integration === "robot_sim" || run.robot) ? "机器人环境" : "标准评测集", `${runTarget(run)}${run.benchmark ? ` · ${run.benchmark}` : ""}`],
+      run.task ? ["场景任务", runTaskTitle(run), runTaskTitle(run) === run.task] : null,
       run.embodiment ? ["机器人本体", run.embodiment] : null,
       tr?.deployment?.image ? ["容器镜像", tr.deployment.image, true] : null,
       hz ? ["控制频率", `${hz} Hz`] : null,
-      camList.length ? ["相机视角", `${camList.join(" · ")}（共 ${tr?.frames?.length || 0} 帧）`] : null,
+      camList.length ? ["相机视角", `${camList.map((c, i) => cameraLabel(c, i)).join(" · ")}（共 ${tr?.frames?.length || 0} 帧）`] : null,
       run.directory ? ["运行目录", run.directory, true] : null,
     ].filter(Boolean);
 

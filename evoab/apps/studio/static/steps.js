@@ -246,11 +246,16 @@
         since: null,
       };
     }
+    const isRobotRun = Boolean(run && (run.integration === "robot_sim" || run.robot));
     if (!run.id) {
       return {
-        short: "拉起容器与进程",
-        headline: `启动中：正在拉起 ${runTarget(run)} 仿真容器与运行进程`,
-        detail: "正在初始化运行目录并启动环境容器，右侧实时同步启动日志。",
+        short: isRobotRun ? (run.robot ? "连接机器人" : "启动仿真环境") : "拉起容器与进程",
+        headline: isRobotRun
+          ? (run.robot ? `启动中：正在连接 ${runTarget(run)}` : `启动中：正在启动 ${runTarget(run)}`)
+          : `启动中：正在拉起 ${runTarget(run)} 仿真容器与运行进程`,
+        detail: isRobotRun
+          ? (run.robot ? "正在连接机器人服务并初始化运行记录。" : "正在初始化运行目录并启动仿真环境，右侧实时同步启动日志。")
+          : "正在初始化运行目录并启动环境容器，右侧实时同步启动日志。",
         since: run.started_at,
         prefix: "已耗时 ",
       };
@@ -261,18 +266,18 @@
     if (deploy?.status === "running") {
       const img = deploy.detail?.image;
       return {
-        short: "启动仿真容器",
-        headline: `启动中：正在拉起 ${runTarget(run)} 仿真容器`,
-        detail: img ? `Docker 镜像 ${img} 启动中，等待环境 RPC 服务就绪。` : "正在启动环境服务并校验场景身份。",
+        short: isRobotRun ? "启动仿真环境" : "启动仿真容器",
+        headline: isRobotRun ? `启动中：正在启动 ${runTarget(run)}` : `启动中：正在拉起 ${runTarget(run)} 仿真容器`,
+        detail: img ? `Docker 镜像 ${img} 启动中，等待环境服务就绪。` : "正在启动环境服务并校验场景。",
         since: deploy.at || run.started_at,
         prefix: "已耗时 ",
       };
     }
     if (prompt?.status === "running") {
       return {
-        short: "组装提示词与工具",
-        headline: "初始化中：正在组装三层系统提示词与工具清单",
-        detail: "正在按 Benchmark / 本体 / 传感器三层结构组装静态提示词，并绑定已启用的工具。",
+        short: "准备指令与工具",
+        headline: "初始化中：正在准备任务指令与控制工具",
+        detail: "正在组装系统提示词，并绑定当前已启用的控制工具。",
         since: deploy?.end || run.started_at,
         prefix: "已耗时 ",
       };
@@ -399,22 +404,24 @@
     if (deployDur) deployKV.push(["启动耗时", deployDur]);
     if (depDetail.error) deployKV.push(["错误信息", depDetail.error]);
 
+    const isRobotRun = Boolean(run && (run.integration === "robot_sim" || run.robot));
     const deployActions = [];
     if (depDetail.has_service_log) {
-      deployActions.push({ label: "查看容器日志 (service.log)", onClick: () => openFileModal(run, "service.log") });
+      deployActions.push({ label: depDetail.image ? "查看容器日志 (service.log)" : "查看仿真日志 (service.log)", onClick: () => openFileModal(run, "service.log") });
     }
     if (run.launch_id && window.StageUI?.openLaunchLogModal) {
       deployActions.push({ label: "查看启动日志", onClick: () => window.StageUI.openLaunchLogModal(run) });
     }
+    const envTargetText = isRobotRun ? runTarget(run) : `${runTarget(run)} 仿真容器`;
     const deployTitle = deployRunning
-      ? `正在启动 ${runTarget(run)} 仿真容器`
+      ? `正在启动 ${envTargetText}`
       : deployFailed
-        ? `${runTarget(run)} 仿真容器启动失败`
+        ? `${envTargetText} 启动失败`
         : deployInterrupted
-          ? `${runTarget(run)} 仿真容器启动已中断`
+          ? `${envTargetText} 启动已中断`
           : depDetail.image
             ? `启动 ${runTarget(run)} 仿真容器`
-            : `连接 ${runTarget(run)} 环境服务`;
+            : (run.integration === "robot_sim" ? `启动 ${runTarget(run)}` : `连接 ${runTarget(run)} 环境服务`);
 
     items.push({
       id: "s-deploy",
@@ -1183,8 +1190,9 @@
   }
 
   function renderStartingTimeline(container, run, launchLog, uiState) {
+    const isRobotRun = Boolean(run && (run.integration === "robot_sim" || run.robot));
     const tl = el("div", { class: "timeline" });
-    tl.append(el("div", { class: "tl-hint", text: "实时启动追踪 · 正在拉起仿真容器与运行环境" }));
+    tl.append(el("div", { class: "tl-hint", text: isRobotRun ? "实时启动追踪 · 正在准备机器人运行环境" : "实时启动追踪 · 正在拉起仿真容器与运行环境" }));
     if (run.started_at) tl.append(el("div", { class: "tl-time-sep", text: fmtHourMin(run.started_at) }));
 
     const failed = run.status === "failed";
@@ -1212,9 +1220,19 @@
       el("div", { class: "tl-row-btn" },
         el("div", { class: "tl-summary-wrap" },
           el("div", { class: "tl-summary" },
-            el("span", { class: "tl-lead", text: failed ? `${runTarget(run)} 启动失败` : `正在启动 ${runTarget(run)} 评测进程与容器` }),
+            el("span", {
+              class: "tl-lead",
+              text: failed
+                ? `${runTarget(run)} 启动失败`
+                : (isRobotRun ? `正在启动 ${runTarget(run)}` : `正在启动 ${runTarget(run)} 评测进程与容器`),
+            }),
           ),
-          el("div", { class: "tl-note-line", text: failed ? (run.error || "请查看启动日志排查原因") : "正在创建运行目录、拉起容器并等待仿真服务就绪…" }),
+          el("div", {
+            class: "tl-note-line",
+            text: failed
+              ? (run.error || "请查看启动日志排查原因")
+              : (isRobotRun ? "正在创建运行目录、启动机器人环境并等待画面就绪…" : "正在创建运行目录、拉起容器并等待仿真服务就绪…"),
+          }),
         ),
         right,
       ),
