@@ -358,6 +358,7 @@ const traceFileUrl = (runId, relPath, width) =>
   `/api/trace/${encodeURIComponent(runId)}/files/${relPath}${width ? `?width=${width}` : ""}`;
 
 function runTarget(run) {
+  if (run.integration === "robot_sim") return `${run.profile} / MuJoCo`;
   if (run.robot) return `${run.robot} / ${run.backend}`;
   const custom = run.integration === "custom";
   const bench = S.benchmarks.find((b) => b.integration === run.integration && (!custom || b.name === run.profile));
@@ -1473,19 +1474,19 @@ async function renderNewRun({ focusPrompt = false, forceToolsReload = false } = 
             el("div", { class: "scene-preview-info" },
               el("div", { class: "scene-preview-top" },
                 el("span", { class: "scene-preview-name", text: `${rb.robot} · ${rb.physical ? "真机" : "仿真"} (${rb.backend})` }),
-                el("span", { class: "scene-preview-tag", text: rb.info.episode_id }),
+                el("span", { class: "scene-preview-tag", text: rb.profile ? rb.info.title : rb.info.episode_id }),
               ),
-              el("div", { class: "scene-preview-default", text: `服务 ${rb.url} · 相机：${(rb.info.cameras || []).join("、") || "无"}` }),
+              el("div", { class: "scene-preview-default", text: rb.profile ? rb.info.instruction : `服务 ${rb.url} · 相机：${(rb.info.cameras || []).join("、") || "无"}` }),
             ),
             el("div", { class: "scene-preview-actions" },
-              el("button", { class: "use-default-btn", type: "button", onclick: openRobotConnectModal, text: "重新检测" }),
+              el("button", { class: "use-default-btn", type: "button", onclick: openRobotConnectModal, text: rb.profile ? "选择场景" : "重新检测" }),
             ),
           )
         : el("div", { class: "scene-preview-card" },
             el("div", { class: "scene-emblem" }, ico("cube")),
             el("div", { class: "scene-preview-info" },
-              el("div", { class: "scene-preview-top" }, el("span", { class: "scene-preview-name", text: "连接外部机器人服务" })),
-              el("div", { class: "scene-preview-default", text: "选择机器人后端并填写本机可达的回合服务地址，只读检测通过后即可下发指令。" }),
+              el("div", { class: "scene-preview-top" }, el("span", { class: "scene-preview-name", text: "真机调试 / 仿真" })),
+              el("div", { class: "scene-preview-default", text: "选择已配置的 MuJoCo 场景，或检测外部机器人服务。" }),
             ),
             el("button", { class: "use-default-btn", type: "button", onclick: openRobotConnectModal, text: "配置并检测" }),
           ));
@@ -1496,7 +1497,7 @@ async function renderNewRun({ focusPrompt = false, forceToolsReload = false } = 
         el("div", { class: "scene-emblem" }, ico("cube")),
         el("div", { class: "scene-preview-info" },
           el("div", { class: "scene-preview-top" }, el("span", { class: "scene-preview-name", text: "暂无已部署的 Benchmark 场景" })),
-          el("div", { class: "scene-preview-default", text: "请先前往「评测集管理」部署或导入 Docker 镜像，也可以连接外部机器人服务。" }),
+          el("div", { class: "scene-preview-default", text: "请先前往「评测集管理」部署或导入 Docker 镜像，也可以进入「真机调试 / 仿真」选择场景。" }),
         ),
         el("div", { class: "scene-preview-actions" },
           el("button", { class: "use-default-btn", type: "button", onclick: () => { location.hash = "#settings/benchmarks"; }, text: "前往部署评测集" }),
@@ -1531,7 +1532,7 @@ async function renderNewRun({ focusPrompt = false, forceToolsReload = false } = 
     onclick: (e) => openBenchmarkPopover(e.currentTarget, targets),
   },
     ico("cube"),
-    el("span", { class: "pill-text", text: isRobot ? (S.draft.robot ? `${S.draft.robot.robot} (外部)` : "外部机器人") : (activeTarget?.title || "选择 Benchmark") }),
+    el("span", { class: "pill-text", text: isRobot ? (S.draft.robot ? (S.draft.robot.profile || `${S.draft.robot.robot} (外部)`) : "真机调试 / 仿真") : (activeTarget?.title || "选择 Benchmark") }),
     el("span", { class: "pill-chev" }, ico("chevDown")),
   );
 
@@ -1717,7 +1718,7 @@ async function submitLaunch(
   const chosenTools = toolSel.selected;
   const payload = {
     integration: isRobot ? S.draft.robot.integration : activeTarget.integration,
-    profile: isRobot ? S.draft.robot.backend : activeTarget.profile,
+    profile: isRobot ? (S.draft.robot.profile || S.draft.robot.backend) : activeTarget.profile,
     task: isRobot ? (S.draft.robot.info.task || "") : activeTask.task,
     instruction,
     model: activePreset.name,
@@ -1733,11 +1734,11 @@ async function submitLaunch(
       [`roles.${entryRole}.capabilities.gripper.options.chunk_representation`]: S.draft.chunkRepresentation,
     };
   }
-  if (isRobot) {
+  if (isRobot && !S.draft.robot.profile) {
     payload.env_url = S.draft.robot.url;
     payload.episode_id = S.draft.robot.info.episode_id;
     payload.episode_instance_id = S.draft.robot.info.episode_instance_id;
-  } else if (S.draft.seed != null) {
+  } else if (!isRobot && S.draft.seed != null) {
     payload.seed = S.draft.seed;
   }
   const agentOpts = pruneAgentOptions(activeMethod);
@@ -1845,7 +1846,7 @@ function openBenchmarkPopover(anchor, targets) {
   }));
   const cur = S.draft.mode === "benchmark" ? `${S.draft.integration}::${S.draft.profile}` : null;
   const foot = [
-    ...(S.config?.robots?.length ? [{ label: "连接外部机器人服务…", onClick: openRobotConnectModal }] : []),
+    ...(S.config?.robots?.length ? [{ label: "真机调试 / 仿真…", onClick: openRobotConnectModal }] : []),
     { label: "管理 / 部署更多评测集…", onClick: () => { location.hash = "#settings/benchmarks"; } },
   ];
   openSimplePopover(anchor, "选择 Benchmark 场景库", items, cur, (val) => {
@@ -2359,74 +2360,129 @@ function openDemoModal(task) {
 
 function openRobotConnectModal() {
   const robots = S.config?.robots || [];
-  if (!robots.length) { toast("当前未注册外部机器人后端", true); return; }
   openModal({
-    title: "连接外部机器人服务",
-    render: (body, _tabs, close) => {
-      const robotNames = [...new Set(robots.map((r) => r.robot))];
-      const selRobot = el("select", { class: "field-input" }, ...robotNames.map((n) => el("option", { value: n, text: n })));
-      if (S.draft.robot) selRobot.value = S.draft.robot.robot;
-      const selBackend = el("select", { class: "field-input" });
-      const syncBackends = () => put(selBackend, ...robots.filter((r) => r.robot === selRobot.value).map((r) =>
-        el("option", { value: r.backend, text: `${r.physical ? "真机" : "仿真"}（${r.backend}）` })));
-      syncBackends();
-      if (S.draft.robot) selBackend.value = S.draft.robot.backend;
-      const selectedBackend = () => robots.find((r) => r.robot === selRobot.value && r.backend === selBackend.value);
-      const urlInput = el("input", { class: "field-input", type: "url" });
-      let useDefaultUrl = !S.draft.robot || S.draft.robot.url === selectedBackend().default_url;
-      urlInput.value = S.draft.robot?.url || selectedBackend().default_url;
-      const syncUrl = () => {
-        urlInput.placeholder = selectedBackend().default_url;
-        if (useDefaultUrl) urlInput.value = urlInput.placeholder;
+    title: "真机调试 / 仿真",
+    render: (body, tabs, close) => {
+      const show = (managed) => {
+        put(tabs, ...["本地 MuJoCo 仿真", "连接外部服务"].map((label, index) =>
+          el("button", { class: "chip-btn" + (managed === (index === 0) ? " primary" : ""),
+            type: "button", text: label, onclick: () => show(index === 0) })));
+        if (managed) renderRobotSimPicker(body, close);
+        else renderExternalRobotPicker(body, close, robots);
       };
-      urlInput.oninput = () => { useDefaultUrl = !urlInput.value.trim(); };
-      selRobot.onchange = () => { syncBackends(); syncUrl(); };
-      selBackend.onchange = syncUrl;
-      syncUrl();
-      const statusBox = el("div");
-      const probeBtn = el("button", {
-        class: "chip-btn primary", type: "button",
-        onclick: async () => {
-          const entry = selectedBackend();
-          const url = urlInput.value.trim();
-          if (!entry || !url) return;
-          probeBtn.disabled = true;
-          put(statusBox, el("div", { class: "s-muted", text: "正在只读检测回合服务…" }));
-          try {
-            const info = await api("/api/episodes/probe", {
-              method: "POST", json: { integration: entry.integration, profile: entry.backend, env_url: url },
-            });
-            if (!statusBox.isConnected) return;
-            if (info.lifecycle !== "active") throw new Error("此回合已结束，请先准备新回合。");
-            S.draft.mode = "robot";
-            S.draft.robot = { ...entry, url, info };
-            if (!S.draft.instruction && info.instruction) S.draft.instruction = info.instruction;
-            close();
-            toast(`已连接 ${entry.robot} 回合 ${info.episode_id}`);
-            renderNewRun();
-          } catch (err) {
-            if (!statusBox.isConnected) return;
-            put(statusBox, el("div", { class: "notice error", text: `检测失败：${err.message}` }));
-            probeBtn.disabled = false;
-          }
-        },
-        text: "只读检测并连接",
-      });
-
-      put(body,
-        el("div", { class: "form-grid" },
-          el("label", { class: "field" }, el("span", { class: "field-label", text: "机器人" }), selRobot),
-          el("label", { class: "field" }, el("span", { class: "field-label", text: "后端" }), selBackend),
-        ),
-        el("label", { class: "field" },
-          el("span", { class: "field-label", text: "环境服务 URL（须在 EVOAB_STUDIO_ROBOT_URLS 白名单内）" }),
-          urlInput,
-        ),
-        el("div", { style: "display:flex;justify-content:flex-end;gap:8px;" }, probeBtn),
-        statusBox,
-      );
+      show(!S.draft.robot || Boolean(S.draft.robot.profile));
     },
   });
+}
+
+function robotSimSelection(profile, task) {
+  return { profile: profile.id, integration: "robot_sim", robot: profile.robot, backend: "mujoco",
+    info: { task: task.id, title: task.title, instruction: task.instruction, cameras: profile.cameras } };
+}
+
+function renderRobotSimPicker(body, close) {
+  const rows = S.config?.robot_sims || [];
+  const profiles = rows.filter((row) => !row.error);
+  const errors = rows.filter((row) => row.error).map((row) =>
+    el("div", { class: "notice error", text: row.id + " · " + row.error }));
+  if (!profiles.length) {
+    put(body, ...errors, el("p", { text: "请在仿真主机的 ~/.config/evoab/robots/ 放入 TOML 配置，再刷新页面。示例见 examples/robot_sim/openarm_debug.toml。" }));
+    return;
+  }
+  const profile = el("select", { class: "field-input" }, ...profiles.map((p) => el("option", { value: p.id, text: p.title })));
+  const task = el("select", { class: "field-input" });
+  const instruction = el("p");
+  const current = () => profiles.find((p) => p.id === profile.value);
+  const scene = () => current().tasks.find((t) => t.id === task.value);
+  const refreshTask = () => { instruction.textContent = scene().instruction; };
+  const refreshProfile = () => {
+    put(task, ...current().tasks.map((t) => el("option", { value: t.id, text: t.title })));
+    if (current().id === S.draft.robot?.profile && current().tasks.some((t) => t.id === S.draft.robot.info.task)) {
+      task.value = S.draft.robot.info.task;
+    }
+    refreshTask();
+  };
+  if (profiles.some((p) => p.id === S.draft.robot?.profile)) profile.value = S.draft.robot.profile;
+  profile.onchange = refreshProfile;
+  task.onchange = refreshTask;
+  refreshProfile();
+  put(body, ...errors,
+    el("label", { class: "field" }, el("span", { text: "机器人配置" }), profile),
+    el("label", { class: "field" }, el("span", { text: "任务场景" }), task), instruction,
+    el("button", { class: "chip-btn primary", type: "button", text: "使用此场景", onclick: () => {
+      const p = current(), t = scene();
+      S.draft.robot = robotSimSelection(p, t);
+      S.draft.mode = "robot";
+      S.draft.instruction = t.instruction;
+      close();
+      renderNewRun();
+    } }));
+}
+
+function renderExternalRobotPicker(body, close, robots) {
+  const external = S.draft.robot?.url ? S.draft.robot : null;
+  const robotNames = [...new Set(robots.map((r) => r.robot))];
+  const selRobot = el("select", { class: "field-input" }, ...robotNames.map((n) => el("option", { value: n, text: n })));
+  if (external) selRobot.value = external.robot;
+  const selBackend = el("select", { class: "field-input" });
+  const syncBackends = () => put(selBackend, ...robots.filter((r) => r.robot === selRobot.value).map((r) =>
+    el("option", { value: r.backend, text: `${r.physical ? "真机" : "仿真"}（${r.backend}）` })));
+  syncBackends();
+  if (external) selBackend.value = external.backend;
+  const selectedBackend = () => robots.find((r) => r.robot === selRobot.value && r.backend === selBackend.value);
+  const urlInput = el("input", { class: "field-input", type: "url" });
+  let useDefaultUrl = !external || external.url === selectedBackend().default_url;
+  urlInput.value = external?.url || selectedBackend().default_url;
+  const syncUrl = () => {
+    urlInput.placeholder = selectedBackend().default_url;
+    if (useDefaultUrl) urlInput.value = urlInput.placeholder;
+  };
+  urlInput.oninput = () => { useDefaultUrl = !urlInput.value.trim(); };
+  selRobot.onchange = () => { syncBackends(); syncUrl(); };
+  selBackend.onchange = syncUrl;
+  syncUrl();
+  const statusBox = el("div");
+  const probeBtn = el("button", {
+    class: "chip-btn primary", type: "button",
+    onclick: async () => {
+      const entry = selectedBackend();
+      const url = urlInput.value.trim();
+      if (!entry || !url) return;
+      probeBtn.disabled = true;
+      put(statusBox, el("div", { class: "s-muted", text: "正在只读检测回合服务…" }));
+      try {
+        const info = await api("/api/episodes/probe", {
+          method: "POST", json: { integration: entry.integration, profile: entry.backend, env_url: url },
+        });
+        if (!statusBox.isConnected) return;
+        if (info.lifecycle !== "active") throw new Error("此回合已结束，请先准备新回合。");
+        if (!S.draft.instruction || S.draft.robot?.profile) S.draft.instruction = info.instruction || "";
+        S.draft.mode = "robot";
+        S.draft.robot = { ...entry, url, info };
+        close();
+        toast(`已连接 ${entry.robot} 回合 ${info.episode_id}`);
+        renderNewRun();
+      } catch (err) {
+        if (!statusBox.isConnected) return;
+        put(statusBox, el("div", { class: "notice error", text: `检测失败：${err.message}` }));
+        probeBtn.disabled = false;
+      }
+    },
+    text: "只读检测并连接",
+  });
+
+  put(body,
+    el("div", { class: "form-grid" },
+      el("label", { class: "field" }, el("span", { class: "field-label", text: "机器人" }), selRobot),
+      el("label", { class: "field" }, el("span", { class: "field-label", text: "后端" }), selBackend),
+    ),
+    el("label", { class: "field" },
+      el("span", { class: "field-label", text: "环境服务 URL（须在 EVOAB_STUDIO_ROBOT_URLS 白名单内）" }),
+      urlInput,
+    ),
+    el("div", { style: "display:flex;justify-content:flex-end;gap:8px;" }, probeBtn),
+    statusBox,
+  );
 }
 
 // ── Settings Views (#settings/models | benchmarks | overview) ───────────────
@@ -2814,7 +2870,15 @@ async function route() {
 }
 
 function prefillFromRun(run) {
-  S.draft.mode = "benchmark";
+  if (run.integration === "robot_sim") {
+    const p = S.config?.robot_sims?.find((row) => row.id === run.profile);
+    const t = p?.tasks?.find((task) => task.id === run.task);
+    if (!t) { toast("此机器人配置或任务已不可用，请重新选择场景", true); return; }
+    S.draft.mode = "robot";
+    S.draft.robot = robotSimSelection(p, t);
+  } else {
+    S.draft.mode = "benchmark";
+  }
   S.draft.integration = run.integration;
   S.draft.profile = run.profile || "default";
   S.draft.taskId = run.task || null;

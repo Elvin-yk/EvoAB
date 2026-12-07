@@ -12,6 +12,7 @@ from evoab import __version__
 from evoab.config import (
     REASONING_EFFORTS,
     _nonnegative,
+    _positive,
     public_config,
     resolve_config,
 )
@@ -30,13 +31,15 @@ WORKBENCH_COMMANDS = {
 }
 
 
-def add_target_arguments(parser, *, required=False):
+def add_target_arguments(parser, *, required=False, robot_sim=False):
     target = parser.add_mutually_exclusive_group(required=required)
     target.add_argument(
         "--benchmark", metavar="NAME",
         help="Benchmark: libero, libero_pro, calvin or a registered custom benchmark (evoab benchmarks list)",
     )
     target.add_argument("--robot", help="Robot name (evoab robots list)")
+    if robot_sim:
+        target.add_argument("--robot-sim", metavar="PROFILE", help="Launch an installed robot simulation profile")
     parser.add_argument("--backend", help="Expected robot backend (required with --robot)")
 
 
@@ -83,14 +86,16 @@ def _probe_integration_name(argv: list[str] | None = None) -> str | None:
     probe.add_argument("command", nargs="?")
     probe.add_argument("--benchmark")
     probe.add_argument("--robot")
+    probe.add_argument("--robot-sim")
     probe.add_argument("--backend")
     args = probe.parse_known_args(argv)[0]
     return selected_integration(args)
 
 
 def selected_integration(args) -> str | None:
-    if args.benchmark or args.robot or args.backend:
-        return resolve_target(args.benchmark, args.robot, args.backend)[0]
+    robot_sim = getattr(args, "robot_sim", None)
+    if args.benchmark or args.robot or args.backend or robot_sim is not None:
+        return resolve_target(args.benchmark, args.robot, args.backend, robot_sim=robot_sim)[0]
     return None
 
 
@@ -103,7 +108,7 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     agent = common.add_argument_group("Agent")
-    add_target_arguments(agent, required=True)
+    add_target_arguments(agent, required=True, robot_sim=True)
     agent.add_argument(
         "--recipe", metavar="METHOD",
         help="Method id from the method library (evoab methods) or a recipe file; "
@@ -162,7 +167,11 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
         command.add_argument("--episode-timeout-s", type=_nonnegative, default=timeout,
                              help="Episode wall-clock budget; excludes environment startup; 0 disables")
         from evoab.embody import ROBOT_BACKENDS
-        if integration_spec and integration_spec.name in ROBOT_BACKENDS:
+        if integration_spec and integration_spec.name == "robot_sim":
+            command.add_argument("--seed", type=_nonnegative, default=0)
+            command.add_argument("--startup-timeout-s", type=_positive, default=90)
+            command.add_argument("--shutdown-timeout-s", type=_positive, default=10)
+        elif integration_spec and integration_spec.name in ROBOT_BACKENDS:
             command.add_argument("--seed", type=int, help="Optional expected episode seed")
             command.add_argument("--episode-instance-id", help="Pin the service instance returned by the robot probe")
         else:
@@ -247,7 +256,7 @@ def main(argv=None, *, _supervised=False) -> None:
     if args.command is None:
         parser.print_help()
         raise SystemExit(1)
-    if getattr(args, "benchmark", None) or getattr(args, "robot", None):
+    if any(getattr(args, name, None) is not None for name in ("benchmark", "robot", "robot_sim")):
         try:
             apply_target(args)
         except ValueError as error:
@@ -291,10 +300,13 @@ def main(argv=None, *, _supervised=False) -> None:
     if args.command == "run" and args.recipe.loop.episodes.repeat > 1:
         from evoab.recipe.episodes import run_sequence
         raise SystemExit(run_sequence(argv, args))
-    if args.command == "run" and args.deploy == "local":
+    if args.command == "run" and (args.deploy == "local" or args.robot_sim is not None):
         from evoab.envs.docker.manager import run_evaluation
         from evoab.envs.docker.process import enable_child_reaping
         enable_child_reaping()
+        if args.robot_sim is not None:
+            from evoab.embody.mujoco.deployment import RobotSimDeployment
+            raise SystemExit(run_evaluation(args, service_factory=RobotSimDeployment))
         raise SystemExit(run_evaluation(args))
     if args.command == "run" and args.episode_timeout_s and not _supervised:
         import shutil

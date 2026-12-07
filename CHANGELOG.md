@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Studio robot debugging and `evoab run --robot-sim PROFILE --task TASK` can
+  launch a host-configured MuJoCo scene and release it after the run. To use
+  automatic startup, install a robot profile on the simulation host. Existing
+  benchmark and external-service commands require no migration.
+
 - Fixed-base MuJoCo preview and execution both reject out-of-workspace starts.
   Standalone replay reads sampled camera frames from the client run directory.
   Studio uses the default port declared by each robot backend and preserves

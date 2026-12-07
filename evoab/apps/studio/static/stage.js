@@ -320,7 +320,7 @@
       canRerun ? el("button", {
         class: "chip-btn",
         type: "button",
-        title: "保留当前 Benchmark、场景、方法与模型，重新编辑指令再运行一次",
+        title: "保留当前环境、场景、方法与模型，重新编辑指令再运行一次",
         onclick: () => {
           stopPlayback();
           App.prefillFromRun(run);

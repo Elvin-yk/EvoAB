@@ -22,6 +22,7 @@ from typing import Any
 from evoab.agent.loop import agent_launch
 from evoab.agent.models.contracts import PresetCompatibilityError
 from evoab.embody import ROBOT_BACKENDS
+from evoab.embody.mujoco.manifest import catalog as robot_sim_catalog
 from evoab.apps.workbench.build import build_info
 from evoab.apps.workbench import benchmarks, jobs, recordings, trace
 from evoab.apps.workbench.launcher import (
@@ -111,6 +112,7 @@ class Workbench:
             "build": build_info(),
             "reasoning_efforts": REASONING_EFFORTS,
             "methods": methods(),
+            "robot_sims": robot_sim_catalog(),
             "robots": [{"robot": t.robot, "backend": t.backend, "integration": t.integration,
                         "physical": t.physical, "default_url": f"http://127.0.0.1:{t.default_port}"}
                        for t in ROBOT_BACKENDS.values()],
@@ -681,7 +683,7 @@ class Workbench:
         try:
             request = LaunchRequest(**payload)
             # Robot probes and launches use their own instance lock and need no Docker image lock.
-            admission = nullcontext() if request.integration in ROBOT_BACKENDS else _admission
+            admission = nullcontext() if request.integration == "robot_sim" or request.integration in ROBOT_BACKENDS else _admission
         except TypeError as error:
             raise Invalid(str(error)) from error
         with admission:
@@ -710,7 +712,7 @@ class Workbench:
 
     def stop(self, launch_id: str, *, authorize_robot: Callable[[], None] | None = None) -> dict[str, Any]:
         record = self._launch_record(launch_id)
-        if record.get("integration") in ROBOT_BACKENDS and authorize_robot is not None:
+        if (record.get("integration") == "robot_sim" or record.get("integration") in ROBOT_BACKENDS) and authorize_robot is not None:
             authorize_robot()
         if not jobs.is_running(record):
             raise Conflict("run is not running")

@@ -132,17 +132,17 @@ def evaluator_entry():
     run(args)
 
 
-def run_evaluation(args):
-    if args.deploy == 'local':
-        adapter = adapter_for(args)
-    else:
-        adapter = None
+def run_evaluation(args, *, service_factory=None):
     output, run_id = output_directory(args, args.integration)
     args._session_dir = str(output)
     child = None
     monitor = None
     obs_proxy = None
-    service = Deployment(args, adapter, output, run_id) if adapter is not None else None
+    service = None
+    if service_factory is not None:
+        service = service_factory(args, output, run_id)
+    elif args.deploy == 'local':
+        service = Deployment(args, adapter_for(args), output, run_id)
     status = dict(state='deploying', episode_exit_code=None)
     code = 1
     with cancellation_signals():

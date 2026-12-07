@@ -218,6 +218,51 @@ The SDK accepts `SessionConfig(robot=robot, backend=backend, env_url=url, instru
 A robot run with a different instruction from the prepared task preserves the scene verdict as evidence.
 Its task outcome is unverified unless a matching evaluation is available.
 
+### Launch a user-configured MuJoCo scene
+
+In Studio, open **真机调试 / 仿真 → 本地 MuJoCo 仿真**, select a profile and
+task, then launch the run. The Studio host starts a fresh loopback service with
+the profile's interpreter. The ordinary agent sees camera observations and
+uses its selected tools. The run directory contains `service.log`, native
+artifacts under `environment/`, and the supervisor and deployment records.
+Stopping the run also stops its service. Docker benchmarks have their own
+catalog. For an operator-managed service, choose **连接外部服务** in the dialog.
+
+Install profiles in `~/.config/evoab/robots/<id>.toml` on the simulation host
+(`$EVOAB_CONFIG_DIR/robots` when set). Refresh Studio after editing a profile.
+The filename stem must match its ID. The web client only selects installed
+profiles and tasks. Install evaluator scripts and configure runtime environment
+variables as the host operator. Relative filenames resolve beside the TOML.
+The interpreter needs this version of EvoAB, its HTTP service dependencies,
+MuJoCo and working offscreen rendering.
+
+**OpenArm example.** Prepare the official pedestal assets described in the
+next section on your simulation host. Copy the example and its evaluator,
+then set `runtime.python` and both `scene_xml` entries to your installation.
+
+```bash
+mkdir -p ~/.config/evoab/robots
+cp examples/robot_sim/{openarm_debug.toml,eval_hooks.py} ~/.config/evoab/robots/
+evoab run --robot-sim openarm_debug --task reach_left --model "$MODEL"
+```
+
+| Profile binding | Asset contract |
+|---|---|
+| `robot_model.arms.<name>` | One or two fixed-base serial arms. List bounded hinge joints in base-to-wrist order and their direct, unit-gear position actuators in the same order. Joint and control ranges must overlap. Poses use metres, world coordinates and radians. |
+| `ee_site` | End-effector control site on the last link. Use `grasp_site_description` to describe its offset from the pinch point. |
+| Gripper | List the driven finger joint first, then any fingers coupled at the same coordinate. One bounded position actuator drives the first joint. Opening is normalized between the common range endpoints, with the endpoint nearest zero closed. Set `gripper_closed` and `gripper_open` when the physical endpoints differ. |
+| Cameras | Map the required `scene` camera and optional wrist cameras to named MJCF cameras. Set viewpoint and field of view to match the physical installation. `calibrated` publishes the simulated intrinsics and camera transforms. |
+| Initialization | Define the named keyframe (default `home`) with joint positions and actuator controls. Choose a control period that is an integer multiple of the physics timestep. Optional `hardware_config` imports IK guards and per-arm workspace limits. |
+| `tasks` | Each ID has a title, complete scene XML, instruction and optional control-step budget. MJCF includes may share the robot and meshes. For contact tasks, supply collision geometry, mass, friction, initial object poses and a camera view that lets the agent distinguish the objects and goal. The scene and keyframe determine the initial state. |
+
+To use a physical success criterion, set `evaluator = "eval_hooks.py:check_lift"`.
+At finalization the host calls `check_lift(model, data, step)`; return a boolean
+or a dictionary with a boolean `task_success` and JSON-compatible measurements.
+A scene without a hook records an unknown native verdict. By default EvoAB uses
+the selected vision model to verify that run. Set `--verifier-model none` for
+manual replay review. An overridden instruction preserves the native scene
+verdict as evidence for the original task.
+
 ### OpenArm 2.0 in MuJoCo
 
 Select `--robot openarm --backend mujoco` to run Enactic's OpenArm 2.0 on its fixed pedestal.
