@@ -1083,6 +1083,151 @@ sys.exit(code)
         self.assertTrue(injected["done"])
         self.assertEqual(proc_mod._deferred_signals, 0)
 
+    def test_environment_service_close_drains_artifacts_on_cleanup_failures(self):
+        import json
+        import threading
+        from unittest.mock import patch
+        from evoab.envs.protocol.contracts import (
+            ArmDescription,
+            EnvironmentDescription,
+            EpisodeInfo,
+            FinishRequest,
+            RequestIdentity,
+        )
+        from evoab.envs.protocol.service import EnvironmentService, ServiceError
+
+        def make_info() -> EpisodeInfo:
+            return EpisodeInfo(
+                episode_id="ep_shutdown",
+                task="fixture task",
+                integration="robot_sim",
+                environment=EnvironmentDescription(
+                    arms=[ArmDescription(name="left", control_frame="base_link",
+                                         grasp_site_description="ee", rotation_radius_m=0.05)],
+                    control_frequency_hz=20.0,
+                    max_episode_steps=100,
+                ),
+            )
+
+        for mode in (
+            "finish_raises_cached_evaluator_error",
+            "finish_and_backend_close_both_raise",
+            "snapshot_publisher_close_raises",
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifacts = ArtifactStore(root / "env")
+                write_gate = threading.Event()
+                orig_atomic_write = artifacts._atomic_write
+
+                def gated_write(path, data):
+                    write_gate.wait(timeout=5)
+                    return orig_atomic_write(path, data)
+
+                artifacts._atomic_write = gated_write
+                retained_ref = artifacts.put_json({"step": 1, "marker": "must_reach_disk"})
+                artifacts.put_bytes(b"ephemeral", "application/octet-stream", retain=False)
+                self.assertIsNotNone(artifacts._temporary)
+                temp_dir = Path(artifacts._temporary.name)
+                self.assertTrue(temp_dir.is_dir())
+                retained_path = artifacts.root / artifacts.relative_path(retained_ref["artifact_id"])
+                self.assertFalse(retained_path.exists())
+                self.assertGreaterEqual(artifacts.status()["pending"], 1)
+
+                state = {"hook_calls": 0, "close_calls": 0, "cached_error": None}
+
+                class FakeBackend:
+                    def finish(self, reason, status=None):
+                        if mode == "snapshot_publisher_close_raises":
+                            state["hook_calls"] += 1
+                            return {"task_success": False, "reason": reason}
+                        if state["cached_error"] is not None:
+                            raise state["cached_error"]
+                        state["hook_calls"] += 1
+                        err = (
+                            ValueError("invalid evaluator json")
+                            if mode == "finish_raises_cached_evaluator_error"
+                            else RuntimeError("evaluator boom")
+                        )
+                        state["cached_error"] = err
+                        raise err
+
+                    def close(self):
+                        state["close_calls"] += 1
+                        write_gate.set()
+                        if mode == "finish_and_backend_close_both_raise":
+                            raise RuntimeError("native close boom")
+
+                service = EnvironmentService(FakeBackend(), make_info(), artifacts)
+                real_pub_close = service._snapshot_publisher.close
+                try:
+                    if mode == "finish_raises_cached_evaluator_error":
+                        with self.assertRaisesRegex(ValueError, "invalid evaluator json"):
+                            service.finish(
+                                RequestIdentity(episode_id="ep_shutdown", request_id="fin1", sequence=1),
+                                FinishRequest(reason="done"),
+                            )
+                        self.assertEqual(state["hook_calls"], 1)
+                        self.assertEqual(service.info().lifecycle, "failed")
+                        with self.assertRaisesRegex(ValueError, "invalid evaluator json"):
+                            service.close("server_shutdown")
+                        self.assertEqual(state["hook_calls"], 1)
+                        self.assertEqual(state["close_calls"], 1)
+                        # Verify real async writer drained and temporary dir cleaned before checking lifecycle.
+                        self.assertFalse(artifacts._writer._accepting, "artifacts.close() was skipped on cached finish error")
+                        self.assertFalse(artifacts._writer._worker.is_alive())
+                        self.assertFalse(temp_dir.exists())
+                        self.assertEqual(service.info().lifecycle, "failed")
+                        with self.assertRaises(ServiceError) as out_err:
+                            service.outcome()
+                        self.assertEqual(out_err.exception.code, "not_finished")
+                        with self.assertRaises(ServiceError) as closed_err:
+                            service.finish(
+                                RequestIdentity(episode_id="ep_shutdown", request_id="fin2", sequence=2),
+                                FinishRequest(reason="retry"),
+                            )
+                        self.assertEqual(closed_err.exception.code, "episode_closed")
+                        self.assertEqual(state["hook_calls"], 1)
+                    elif mode == "finish_and_backend_close_both_raise":
+                        with self.assertRaisesRegex(RuntimeError, "evaluator boom"):
+                            service.close("server_shutdown")
+                        self.assertEqual(state["hook_calls"], 1)
+                        self.assertEqual(state["close_calls"], 1)
+                        self.assertEqual(service.info().lifecycle, "failed")
+                        with self.assertRaises(ServiceError):
+                            service.outcome()
+                    else:
+                        with patch.object(
+                            service._snapshot_publisher,
+                            "close",
+                            side_effect=RuntimeError("snapshot close boom"),
+                        ):
+                            with self.assertRaisesRegex(RuntimeError, "snapshot close boom"):
+                                service.close("server_shutdown")
+                        self.assertEqual(state["hook_calls"], 1)
+                        self.assertEqual(state["close_calls"], 1)
+                        self.assertEqual(service.info().lifecycle, "finished")
+                        out = service.outcome()
+                        self.assertFalse(out["outcome"]["task_success"])
+                        out_path = artifacts.root / artifacts.relative_path(out["artifact"]["artifact_id"])
+                        self.assertTrue(out_path.is_file())
+
+                    # Real async artifact writer must have drained to disk and cleaned temporary storage.
+                    self.assertFalse(artifacts._writer._accepting)
+                    self.assertFalse(artifacts._writer._worker.is_alive())
+                    self.assertEqual(artifacts.status()["pending"], 0)
+                    self.assertEqual(artifacts.status()["failed"], 0)
+                    self.assertTrue(retained_path.is_file())
+                    self.assertEqual(
+                        json.loads(retained_path.read_text(encoding="utf-8")),
+                        {"step": 1, "marker": "must_reach_disk"},
+                    )
+                    self.assertFalse(temp_dir.exists())
+                finally:
+                    write_gate.set()
+                    real_pub_close()
+                    artifacts.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

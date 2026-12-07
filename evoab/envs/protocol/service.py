@@ -358,18 +358,37 @@ class EnvironmentService:
     def close(self, reason: str = "server_shutdown") -> None:
         """Host shutdown waits for the episode's current action before releasing it."""
         with self._motion_lock:
-            self._snapshot_publisher.close()
-            if not self._closed:
+            errors: list[Exception] = []
+            try:
                 try:
-                    if self._outcome is None:
-                        outcome = self.backend.finish(reason, None)
-                        ref, error = self._archive(outcome)
-                        self._outcome = {"outcome": outcome, "artifact": ref, "artifact_error": error}
-                finally:
-                    self.backend.close()
-                    self._closed = True
-                    self._lifecycle = "finished"
-            self.artifacts.close()
+                    self._snapshot_publisher.close()
+                except Exception as error:
+                    errors.append(error)
+                if not self._closed:
+                    try:
+                        if self._outcome is None:
+                            outcome = self.backend.finish(reason, None)
+                            ref, error = self._archive(outcome)
+                            with self._state_lock:
+                                self._outcome = {"outcome": outcome, "artifact": ref, "artifact_error": error}
+                    except Exception as error:
+                        errors.append(error)
+                    finally:
+                        try:
+                            self.backend.close()
+                        except Exception as error:
+                            errors.append(error)
+                        finally:
+                            with self._state_lock:
+                                self._closed = True
+                                self._lifecycle = "finished" if self._outcome is not None else "failed"
+            finally:
+                try:
+                    self.artifacts.close()
+                except Exception as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
 
     def _begin(self, identity: RequestIdentity, *, finishing: bool = False) -> None:
         with self._state_lock:
@@ -380,7 +399,7 @@ class EnvironmentService:
             if identity.sequence != self._next_sequence:
                 raise ServiceError("sequence_mismatch", "Unexpected request sequence",
                                    details={"next_sequence": self._next_sequence})
-            if self._lifecycle != "active" and not (finishing and self._lifecycle == "failed"):
+            if self._closed or (self._lifecycle != "active" and not (finishing and self._lifecycle == "failed")):
                 raise ServiceError("episode_closed", "The episode no longer accepts requests")
             self._next_sequence += 1
             self._requests[identity.request_id] = {"status": "running", "identity": identity.model_dump()}
