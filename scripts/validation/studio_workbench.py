@@ -1976,6 +1976,62 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertFalse(clean["cleanup_failed"])
             self.assertIsNone(clean["cleanup_error"])
 
+            # Startup failure combined with cleanup failure preserves BOTH startup error and cleanup_error.
+            both_run = root / "robot_sim_1796000502_cccc3333"
+            both_run.mkdir(parents=True)
+            (both_run / "deployment.json").write_text(json.dumps({
+                "owned": True,
+                "runtime": "mujoco",
+                "profile": "openarm_debug",
+                "task": "reach_left",
+                "state": "failed",
+                "closed": False,
+                "error": "readiness timed out",
+                "cleanup_error": "Process group 6666 remained active after SIGKILL",
+            }), encoding="utf-8")
+            (both_run / "supervisor.json").write_text(json.dumps({
+                "state": "cleanup_failed",
+                "run_state": "deployment_failed",
+                "episode_exit_code": 1,
+                "error": "readiness timed out",
+                "cleanup_error": "deployment: Process group 6666 remained active after SIGKILL",
+            }), encoding="utf-8")
+            both = runs.summarize_run(both_run)
+            self.assertEqual(both["status"], "error")
+            self.assertTrue(both["cleanup_failed"])
+            self.assertIn("readiness timed out", both["error"])
+            self.assertIn("6666", both["error"])
+            self.assertIn("6666", both["cleanup_error"])
+            # Backfills CLI robot_sim identity from deployment.json so Studio can offer same-scene rerun.
+            self.assertEqual(both["integration"], "robot_sim")
+            self.assertEqual(both["profile"], "openarm_debug")
+            self.assertEqual(both["task"], "reach_left")
+
+            # Plain CLI robot_sim startup failure (deployment_failed) also backfills identity and error status.
+            cli_fail = root / "robot_sim_1796000503_dddd4444"
+            cli_fail.mkdir(parents=True)
+            (cli_fail / "deployment.json").write_text(json.dumps({
+                "owned": True,
+                "runtime": "mujoco",
+                "profile": "openarm_debug",
+                "task": "reach_right",
+                "state": "failed",
+                "closed": True,
+                "error": "runner exited early",
+            }), encoding="utf-8")
+            (cli_fail / "supervisor.json").write_text(json.dumps({
+                "state": "deployment_failed",
+                "episode_exit_code": 1,
+                "error": "runner exited early",
+            }), encoding="utf-8")
+            cli_sum = runs.summarize_run(cli_fail)
+            self.assertEqual(cli_sum["status"], "error")
+            self.assertFalse(cli_sum["cleanup_failed"])
+            self.assertEqual(cli_sum["integration"], "robot_sim")
+            self.assertEqual(cli_sum["profile"], "openarm_debug")
+            self.assertEqual(cli_sum["task"], "reach_right")
+            self.assertIn("runner exited early", cli_sum["error"])
+
     def test_studio_config_redacts_robot_sim_errors_for_non_operator(self):
         from fastapi.testclient import TestClient
         from evoab.apps.studio.server import create_app
@@ -2037,6 +2093,7 @@ class StudioWorkbenchTests(unittest.TestCase):
         if not node:
             self.skipTest("node is required to execute Studio frontend state tests")
         app_js = Path(__file__).resolve().parents[2] / "evoab" / "apps" / "studio" / "static" / "app.js"
+        stage_js = Path(__file__).resolve().parents[2] / "evoab" / "apps" / "studio" / "static" / "stage.js"
         harness = r"""
 const fs = require("fs");
 const vm = require("vm");
@@ -2048,6 +2105,7 @@ class FakeClassList {
   _save(s) { this.node.className = [...s].join(" "); }
   add(...names) { const s = this._set(); names.forEach((n) => s.add(n)); this._save(s); }
   remove(...names) { const s = this._set(); names.forEach((n) => s.delete(n)); this._save(s); }
+  toggle(n, force) { const s = this._set(); const on = force === undefined ? !s.has(n) : Boolean(force); if (on) s.add(n); else s.delete(n); this._save(s); }
   contains(n) { return this._set().has(n); }
 }
 
@@ -2068,6 +2126,9 @@ class FakeNode {
     this._text = "";
     this.innerHTML = "";
     this.dataset = {};
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
   }
   get isConnected() {
     let cur = this;
@@ -2129,6 +2190,17 @@ class FakeNode {
     this._text = "";
     this.append(...kids);
   }
+  replaceWith(replacement) {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx < 0) return;
+    if (replacement instanceof FakeNode) {
+      if (replacement.parentNode) replacement.parentNode.removeChild(replacement);
+      replacement.parentNode = this.parentNode;
+    }
+    this.parentNode.children.splice(idx, 1, replacement);
+    this.parentNode = null;
+  }
   getBoundingClientRect() { return { left: 0, top: 0, bottom: 32, width: 320, height: 32 }; }
   focus() {}
   _walk(out = []) {
@@ -2152,7 +2224,9 @@ const docBody = new FakeNode("body");
 const byId = new Map();
 for (const id of [
   "toast", "modalRoot", "popoverRoot", "centerHeader", "centerTitleWrap",
-  "centerHeaderRight", "centerBody", "inspector", "sidebarList", "sidebarMeta",
+  "centerHeaderRight", "centerBody", "inspector", "inspectorBody", "inspectorMeta",
+  "inspectorStatus", "inspectorDetails", "inspectorStopWrap", "btnFilterKey",
+  "btnToggleDetails", "btnToLatest", "sidebarList", "sidebarMeta",
   "lightbox", "lightboxTitle", "lightboxImg",
 ]) {
   const n = new FakeNode("div");
@@ -2176,6 +2250,8 @@ const ctx = vm.createContext({
   location: { hash: "#new", origin: "http://127.0.0.1:8770" },
   Stage: {},
   StageUI: { closeRun() {}, openRun() {}, renderInspector() {} },
+  Steps: { describeLiveActivity: () => ({}), render: () => {}, renderSteps: () => {}, renderTimeline: () => {} },
+  history: { replaceState: () => {} },
   document: {
     body: docBody,
     hidden: false,
@@ -2432,6 +2508,55 @@ async function run() {
     "Stale task picker option must not write deleted task instruction into draft"
   );
   docBody.removeChild(simPanel);
+
+  // 10) Review 6220867421 A5: StageUI.syncRun() must re-render outcome card when cleanup_failed/cleanup_error changes on a terminal run.
+  const stageSource = fs.readFileSync(process.env.EVOAB_STAGE_JS, "utf8");
+  vm.runInContext(stageSource, ctx, { filename: "stage.js" });
+  ctx.Stage = ctx.window.Stage;
+  ctx.StageUI = ctx.window.StageUI;
+  const Stage = ctx.window.Stage;
+  const StageUI = ctx.window.StageUI;
+  const terminalRun = {
+    key: "run/robot_sim_1",
+    id: "robot_sim_1",
+    launch_id: "launch_1",
+    status: "success",
+    task_success: true,
+    integration: "robot_sim",
+    profile: "openarm_debug",
+    task: "task_a",
+    instruction: "Task A instruction",
+    elapsed_s: 12,
+    cleanup_failed: false,
+    cleanup_error: null,
+  };
+  Stage.run = terminalRun;
+  Stage.trace = { live: false, calls: [], frames: [], stages: [], ending: { chain: [] } };
+  Stage.videos = [];
+  Stage.finalTraceFetchedKey = terminalRun.key;
+  const bodyNode = byId.get("centerBody");
+  bodyNode.replaceChildren(
+    vm.runInContext(`el("div", { class: "run-stage" }, el("div", { class: "outcome-card" }, "执行完成：任务成功"))`, ctx)
+  );
+  assert.ok(!bodyNode.textContent.includes("环境清理失败"));
+  StageUI.syncRun({
+    ...terminalRun,
+    cleanup_failed: true,
+    cleanup_error: "deployment: Process group 7777 remained active after SIGKILL",
+  });
+  const outcomeCard = bodyNode.querySelector(".outcome-card");
+  assert.ok(outcomeCard, "Outcome card must remain rendered after syncRun()");
+  assert.ok(outcomeCard.textContent.includes("任务成功"), "Task verdict must be preserved");
+  assert.ok(
+    outcomeCard.textContent.includes("环境清理失败") && outcomeCard.textContent.includes("7777"),
+    "StageUI.syncRun() must re-render outcome card when cleanup_failed/cleanup_error changes"
+  );
+  assert.ok(
+    outcomeCard.textContent.includes("查看启动日志"),
+    "StageUI.syncRun() must expose launch log action when cleanup_failed becomes true"
+  );
+
+  console.log("FRONTEND_REGRESSIONS_OK");
 }
 
 run().then(() => process.exit(0)).catch((err) => {
@@ -2441,10 +2566,11 @@ run().then(() => process.exit(0)).catch((err) => {
 """
         res = subprocess.run(
             [node, "-e", harness],
-            env={**os.environ, "EVOAB_APP_JS": str(app_js)},
-            capture_output=True, text=True,
+            env={**os.environ, "EVOAB_APP_JS": str(app_js), "EVOAB_STAGE_JS": str(stage_js)},
+            capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("FRONTEND_REGRESSIONS_OK", res.stdout)
 
 
 if __name__ == "__main__":

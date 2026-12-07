@@ -104,6 +104,7 @@ class Deployment:
         else:
             self.record.pop('cleanup_error', None)
             self.record.pop('cleanup_error_type', None)
+            self.record['closed'] = True
             self._closed = True
         self.save()
         if errors:

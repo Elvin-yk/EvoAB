@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import runpy
 import sys
@@ -145,6 +146,7 @@ class RobotSimulation(FixedBaseMuJoCoAdapter):
                 result = {"task_success": value} if isinstance(value, bool) else value
                 if not isinstance(result, dict) or not isinstance(result.get("task_success"), bool):
                     raise ValueError("Evaluator must return bool or a dict with boolean task_success")
+                json.dumps(result, ensure_ascii=False, allow_nan=False, sort_keys=True)
             except Exception as error:
                 self._finish_error = error
                 raise

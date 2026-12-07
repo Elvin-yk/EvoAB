@@ -21,13 +21,16 @@ def enable_child_reaping():
             raise OSError(ctypes.get_errno(), 'Cannot enable deployment child reaping')
 
 
+_deferred_signals = 0
+
+
 @contextmanager
 def cancellation_signals():
     triggered = False
 
     def interrupt(signum, frame):
         nonlocal triggered
-        if not triggered:
+        if not triggered and _deferred_signals == 0:
             triggered = True
             raise KeyboardInterrupt
 
@@ -44,10 +47,13 @@ def cancellation_signals():
 @contextmanager
 def defer_cancellation_signals():
     """Shield bounded cleanup from SIGINT/SIGTERM without inheriting SIG_IGN in helper subprocesses."""
+    global _deferred_signals
+
     def ignore(signum, frame):
         return None
 
     previous = {}
+    _deferred_signals += 1
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, ignore)
@@ -55,6 +61,7 @@ def defer_cancellation_signals():
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        _deferred_signals -= 1
 
 
 def gpu_environment(index):

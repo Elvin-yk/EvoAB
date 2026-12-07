@@ -445,6 +445,13 @@ assert "mujoco" not in sys.modules
             root = Path(tmp)
             ready_file = root / "ready.txt"
             service_pid_file = root / "service.pid"
+            child_pid_file = root / "child.pid"
+            child_closing_file = root / "child_closing.txt"
+            sigint2_sent_file = root / "sigint2_sent.txt"
+            handshake2_file = root / "handshake2.txt"
+            service_closing_file = root / "service_closing.txt"
+            sigint3_sent_file = root / "sigint3_sent.txt"
+            handshake3_file = root / "handshake3.txt"
             supervisor_script = f"""
 import os, sys, time
 from pathlib import Path
@@ -465,21 +472,22 @@ signal.signal(signal.SIGTERM, on_term)
 Path(sys.argv[1]).write_text(str(os.getpid()))
 while not stop:
     time.sleep(0.02)
-time.sleep(0.25)
+time.sleep(0.05)
 '''
 
 CHILD_CODE = '''
-import signal, sys, time
+import os, signal, sys, time
 from pathlib import Path
 stop = False
 def on_int(signum, frame):
     global stop
     stop = True
 signal.signal(signal.SIGINT, on_int)
+Path(sys.argv[2]).write_text(str(os.getpid()))
 Path(sys.argv[1]).write_text("ready")
 while not stop:
     time.sleep(0.02)
-time.sleep(0.25)
+time.sleep(0.05)
 sys.exit(130)
 '''
 
@@ -502,6 +510,11 @@ class DummyService:
         write_json_atomic(self.output / "deployment.json", self.record)
 
     def close(self):
+        Path({str(service_closing_file)!r}).write_text("closing")
+        deadline = time.monotonic() + 5
+        while not Path({str(sigint3_sent_file)!r}).is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        Path({str(handshake3_file)!r}).write_text("ok" if Path({str(sigint3_sent_file)!r}).is_file() else "timeout")
         if self.process is not None:
             self.process.close()
         self.record["closed"] = True
@@ -510,9 +523,21 @@ class DummyService:
 RealOwnedProcess = OwnedProcess
 class TestOwnedProcess(RealOwnedProcess):
     def __init__(self, command, **kwargs):
-        if len(command) >= 3 and "evaluator_entry" in str(command[2]):
-            command = [sys.executable, "-c", CHILD_CODE, {str(ready_file)!r}]
+        self._is_eval_child = len(command) >= 3 and "evaluator_entry" in str(command[2])
+        if self._is_eval_child:
+            command = [sys.executable, "-c", CHILD_CODE, {str(ready_file)!r}, {str(child_pid_file)!r}]
         super().__init__(command, **kwargs)
+
+    def close(self, *, sig=None):
+        if self._is_eval_child:
+            Path({str(child_closing_file)!r}).write_text("closing")
+            deadline = time.monotonic() + 5
+            while not Path({str(sigint2_sent_file)!r}).is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            Path({str(handshake2_file)!r}).write_text("ok" if Path({str(sigint2_sent_file)!r}).is_file() else "timeout")
+        if sig is None:
+            return super().close()
+        return super().close(sig=sig)
 
 args = SimpleNamespace(
     integration="robot_sim",
@@ -538,31 +563,41 @@ sys.exit(code)
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
-                if service_pid_file.is_file():
-                    try:
-                        os.killpg(int(service_pid_file.read_text().strip()), signal.SIGKILL)
-                    except (OSError, ValueError):
-                        pass
+                for pid_file in (service_pid_file, child_pid_file):
+                    if pid_file.is_file():
+                        try:
+                            os.killpg(int(pid_file.read_text().strip()), signal.SIGKILL)
+                        except (OSError, ValueError):
+                            pass
 
-            try:
+            def _wait_file(marker, label):
                 deadline = time.monotonic() + 8
-                while not (ready_file.is_file() and service_pid_file.is_file()):
+                while not marker.is_file():
                     if proc.poll() is not None:
                         out, err = proc.communicate(timeout=5)
-                        self.fail(f"Supervisor exited early ({proc.returncode}): stdout={out!r} stderr={err!r}")
-                    self.assertLess(time.monotonic(), deadline, "Timed out waiting for supervisor ready")
-                    time.sleep(0.05)
+                        self.fail(f"Supervisor exited early while waiting for {label} ({proc.returncode}): stdout={out!r} stderr={err!r}")
+                    self.assertLess(time.monotonic(), deadline, f"Timed out waiting for {label}")
+                    time.sleep(0.02)
+
+            try:
+                _wait_file(ready_file, "evaluator ready")
+                _wait_file(service_pid_file, "service pid")
+                _wait_file(child_pid_file, "evaluator pid")
 
                 service_pid = int(service_pid_file.read_text().strip())
-                # Send repeated SIGINTs while child.close() and service.close() are running.
+                # Send SIGINT #1 to enter cleanup, then send SIGINT #2 inside child.close() and #3 inside service.close().
                 proc.send_signal(signal.SIGINT)
-                time.sleep(0.10)
+                _wait_file(child_closing_file, "child.close() entry")
                 proc.send_signal(signal.SIGINT)
-                time.sleep(0.15)
+                sigint2_sent_file.write_text("sent")
+                _wait_file(service_closing_file, "service.close() entry")
                 proc.send_signal(signal.SIGINT)
+                sigint3_sent_file.write_text("sent")
 
                 stdout, stderr = proc.communicate(timeout=10)
                 self.assertEqual(proc.returncode, 130, f"Unexpected exit {proc.returncode}: stdout={stdout!r} stderr={stderr!r}")
+                self.assertEqual(handshake2_file.read_text().strip(), "ok", "SIGINT #2 handshake timed out")
+                self.assertEqual(handshake3_file.read_text().strip(), "ok", "SIGINT #3 handshake timed out")
 
                 run_dirs = list((root / "runs").iterdir())
                 self.assertEqual(len(run_dirs), 1)
@@ -588,6 +623,7 @@ sys.exit(code)
             root = Path(tmp)
             cleanup_entered_file = root / "cleanup_entered.txt"
             signal_sent_file = root / "signal_sent.txt"
+            handshake_status_file = root / "handshake_status.txt"
             service_pid_file = root / "service.pid"
             supervisor_script = f"""
 import os, sys, time
@@ -623,6 +659,9 @@ class SlowCloseProcess(OwnedProcess):
         deadline = time.monotonic() + 5
         while not Path({str(signal_sent_file)!r}).is_file() and time.monotonic() < deadline:
             time.sleep(0.02)
+        Path({str(handshake_status_file)!r}).write_text(
+            "ok" if Path({str(signal_sent_file)!r}).is_file() else "timeout"
+        )
         if sig is None:
             return super().close()
         return super().close(sig=sig)
@@ -687,6 +726,7 @@ sys.exit(code)
 
                 stdout, stderr = proc.communicate(timeout=10)
                 self.assertEqual(proc.returncode, 1, f"Expected deployment_failed exit 1: rc={proc.returncode} err={stderr!r}")
+                self.assertEqual(handshake_status_file.read_text().strip(), "ok", "Cleanup SIGINT handshake timed out")
 
                 run_dirs = list((root / "runs").iterdir())
                 self.assertEqual(len(run_dirs), 1)
@@ -845,6 +885,36 @@ sys.exit(code)
             self.assertIn("remained active", rec["cleanup_error"])
             self.assertFalse(dep._closed)
 
+        # E) Docker Deployment.close() retry after pre-process container cleanup failure sets closed=True.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            dep = manager.Deployment(SimpleNamespace(), SimpleNamespace(), out, "docker_retry_closed")
+            dep.container = "evoab-preproc-container"
+            dep.container_python = "python3"
+            dep.process = None
+            attempts = {"n": 0}
+
+            def flaky_remove(name):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("docker rm timed out")
+
+            with (
+                patch("evoab.envs.docker.container.remove", side_effect=flaky_remove),
+                patch("evoab.envs.docker.container.hand_back"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "docker rm timed out"):
+                    dep.close()
+                rec1 = json.loads((out / "deployment.json").read_text(encoding="utf-8"))
+                self.assertFalse(rec1["closed"])
+                self.assertFalse(dep._closed)
+
+                dep.close()
+                rec2 = json.loads((out / "deployment.json").read_text(encoding="utf-8"))
+                self.assertTrue(rec2["closed"])
+                self.assertNotIn("cleanup_error", rec2)
+                self.assertTrue(dep._closed)
+
     def test_robot_sim_manifest_missing_file_omits_resolved_host_path(self):
         from unittest.mock import patch
         from evoab.embody.mujoco import manifest
@@ -939,10 +1009,79 @@ sys.exit(code)
                 self.assertEqual(first, second)
                 self.assertTrue(first["task_success"])
                 self.assertEqual(calls["n"], 1)
+
+                # 4) Non-JSON measurement value (set) is rejected and cached without re-invoking hook.
+                calls["n"] = 0
+
+                def bad_set_hook(model, data, steps):
+                    calls["n"] += 1
+                    return {"task_success": True, "contact_ids": {1, 2}}
+
+                sim4 = make_sim(bad_set_hook)
+                with self.assertRaises(TypeError):
+                    sim4.finish("done")
+                with self.assertRaises(TypeError):
+                    sim4.finish("server_shutdown")
+                self.assertEqual(calls["n"], 1)
+                self.assertIsNone(sim4.outcome)
+
+                # 5) Non-finite JSON value (NaN / Inf / -Inf) is rejected and cached without re-invoking hook.
+                for bad_num in (float("nan"), float("inf"), float("-inf")):
+                    calls["n"] = 0
+
+                    def bad_float_hook(model, data, steps, val=bad_num):
+                        calls["n"] += 1
+                        return {"task_success": True, "error_m": val}
+
+                    sim5 = make_sim(bad_float_hook)
+                    with self.assertRaises(ValueError):
+                        sim5.finish("done")
+                    with self.assertRaises(ValueError):
+                        sim5.finish("server_shutdown")
+                    self.assertEqual(calls["n"], 1)
+                    self.assertIsNone(sim5.outcome)
+
+                # 6) Mixed non-string dict keys that fail sorted JSON archival are rejected and cached.
+                calls["n"] = 0
+
+                def bad_key_hook(model, data, steps):
+                    calls["n"] += 1
+                    return {"task_success": True, 1: "x"}
+
+                sim6 = make_sim(bad_key_hook)
+                with self.assertRaises(TypeError):
+                    sim6.finish("done")
+                with self.assertRaises(TypeError):
+                    sim6.finish("server_shutdown")
+                self.assertEqual(calls["n"], 1)
+                self.assertIsNone(sim6.outcome)
         finally:
             sys.modules.pop("evoab.embody.mujoco.runner", None)
             if saved_runner is not None:
                 sys.modules["evoab.embody.mujoco.runner"] = saved_runner
+
+    def test_defer_cancellation_signals_blocks_sigint_during_handler_swap(self):
+        import signal
+        from unittest.mock import patch
+        from evoab.envs.docker import process as proc_mod
+
+        real_signal = signal.signal
+        injected = {"done": False}
+
+        def swap_with_mid_sigint(sig, handler):
+            prev = real_signal(sig, handler)
+            if sig == signal.SIGTERM and not injected["done"]:
+                injected["done"] = True
+                # First SIGINT arrives after SIGTERM swap but before SIGINT swap completes.
+                os.kill(os.getpid(), signal.SIGINT)
+            return prev
+
+        with proc_mod.cancellation_signals():
+            with patch.object(proc_mod.signal, "signal", side_effect=swap_with_mid_sigint):
+                with proc_mod.defer_cancellation_signals():
+                    pass
+        self.assertTrue(injected["done"])
+        self.assertEqual(proc_mod._deferred_signals, 0)
 
 
 if __name__ == "__main__":

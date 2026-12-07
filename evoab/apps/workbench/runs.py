@@ -110,6 +110,8 @@ def summarize_run(
     outcome = run.native_outcome or {}
     supervisor = _read_json(run_dir / "supervisor.json") or {}
     monitor = _read_json(run_dir / "monitor.json") or {}
+    deployment = _read_json(run_dir / "deployment.json") or {}
+    mujoco_deployment = deployment if deployment.get("runtime") == "mujoco" else {}
     first = _first_event(run_dir)
     config = (result or {}).get("config") or {}
     instruction = (result or {}).get("instruction") or launch.get("instruction")
@@ -117,6 +119,8 @@ def summarize_run(
         instruction = monitor.get("instruction") or first.get("instruction")
     integration = (result or {}).get("integration") or config.get("integration") or launch.get("integration")
     integration = integration or monitor.get("integration") or first.get("integration")
+    if not integration and mujoco_deployment:
+        integration = "robot_sim"
     target = ROBOT_BACKENDS.get(integration)
     finished = result is not None
     verification = (result or {}).get("verification") if isinstance((result or {}).get("verification"), dict) else None
@@ -160,7 +164,7 @@ def summarize_run(
         else:
             status = "failure"
             verdict_source = "native"
-    elif supervisor.get("state") in ("evaluator_failed", "cleanup_failed"):
+    elif supervisor.get("state") in ("evaluator_failed", "deployment_failed", "cleanup_failed"):
         status = "error"
     elif movie_archive and not launch.get("alive"):
         status = "unverified"
@@ -198,6 +202,20 @@ def summarize_run(
     )
     cleanup_failed = supervisor.get("state") == "cleanup_failed"
     cleanup_error = supervisor.get("cleanup_error") if cleanup_failed else None
+    supervisor_error = (
+        supervisor.get("error")
+        if supervisor.get("state") in ("evaluator_failed", "deployment_failed", "cleanup_failed")
+        else None
+    )
+    primary_error = (result or {}).get("error") or supervisor_error or launch.get("error")
+    if not finished and cleanup_error:
+        summary_error = (
+            f"{primary_error} ({cleanup_error})"
+            if primary_error and cleanup_error not in primary_error
+            else (primary_error or cleanup_error)
+        )
+    else:
+        summary_error = primary_error
     return {
         "id": run_dir.name,
         # Same id as the replay monitor's ``#run/<id>`` route.
@@ -210,9 +228,14 @@ def summarize_run(
         "instruction": instruction,
         "default_instruction": default_instruction,
         "custom_instruction": custom_instruction,
-        "task": (result or {}).get("task_id") or launch.get("task"),
+        "task": (result or {}).get("task_id") or launch.get("task") or mujoco_deployment.get("task"),
         "integration": integration,
-        "profile": launch.get("profile") or config.get("robot_sim") or config.get("runtime_profile"),
+        "profile": (
+            launch.get("profile")
+            or config.get("robot_sim")
+            or config.get("runtime_profile")
+            or mujoco_deployment.get("profile")
+        ),
         "benchmark": (result or {}).get("suite") or launch.get("benchmark"),
         "embodiment": launch.get("embodiment"),
         "robot": target.robot if target else None,
@@ -241,9 +264,7 @@ def summarize_run(
         "verification": verification,
         "verifying": verifying,
         "agent_message": (result or {}).get("agent_message"),
-        "error": (result or {}).get("error") or (
-            supervisor.get("error") if supervisor.get("state") == "evaluator_failed" else None
-        ) or (cleanup_error if not finished else None) or launch.get("error"),
+        "error": summary_error,
         **accounting,
         "timing": (result or {}).get("timing"),
     }

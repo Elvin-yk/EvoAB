@@ -136,6 +136,8 @@
     if (!same) return;
     const promoted = !Stage.run.id && Boolean(run.id);
     const wasLive = isLive(Stage.run);
+    const prevCleanupFailed = Boolean(Stage.run.cleanup_failed);
+    const prevCleanupError = Stage.run.cleanup_error || null;
     Stage.run = run;
     syncLiveTick();
     if (promoted) {
@@ -156,9 +158,18 @@
       const staleLiveTrace = !isLive(run) && Boolean(Stage.trace?.live) && Stage.finalTraceFetchedKey !== run.key;
       const stalePendingVerif = Stage.trace?.ending?.verification?.status === "pending"
         && run.verification && run.verification.status !== "pending";
+      const cleanupChanged = prevCleanupFailed !== Boolean(run.cleanup_failed)
+        || prevCleanupError !== (run.cleanup_error || null);
       if (becameTerminal || staleLiveTrace || stalePendingVerif) {
         clearTracePoll();
         loadTraceForRun(run, { force: true, finalRefresh: !isLive(run) });
+      } else if (cleanupChanged) {
+        const existingCard = $("centerBody")?.querySelector(".outcome-card");
+        if (existingCard && existingCard.parentNode) {
+          existingCard.replaceWith(buildOutcomeCard(run, Stage.trace));
+        } else {
+          renderCenterStage();
+        }
       }
       loadVideosForRun(run);
       renderHeaderAndInspector(true);
@@ -1255,7 +1266,7 @@
     if (!run.verifying && run.agent_message && !lines.some((l) => l.includes(run.agent_message))) {
       lines.push(run.agent_message);
     }
-    if (run.error && !lines.some((l) => l.includes(run.error))) {
+    if (run.error && (!run.cleanup_failed || run.error !== run.cleanup_error) && !lines.some((l) => l.includes(run.error))) {
       lines.push(run.error);
     }
     if (!lines.length && !isLive(run)) {
