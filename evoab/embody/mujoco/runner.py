@@ -96,6 +96,7 @@ class RobotSimulation(FixedBaseMuJoCoAdapter):
         mujoco.mj_resetDataKeyframe(model, self.data, model.key(spec.keyframe).id)
         mujoco.mj_forward(model, self.data)
         self.evaluator = None
+        self._finish_error: Exception | None = None
         if task.evaluator:
             filename, _, name = task.evaluator.rpartition(":")
             self.evaluator = runpy.run_path(filename).get(name)
@@ -133,14 +134,21 @@ class RobotSimulation(FixedBaseMuJoCoAdapter):
                                           joint_tolerance_rad=0, require_state_version=True)
 
     def finish(self, reason: str, status: str | None = None) -> dict:
-        if self.outcome is None:
-            result = {"task_success": None}
-            if self.evaluator is not None:
+        if self.outcome is not None:
+            return self.outcome
+        if self._finish_error is not None:
+            raise self._finish_error
+        result = {"task_success": None}
+        if self.evaluator is not None:
+            try:
                 value = self.evaluator(self.model, self.data, self.steps)
                 result = {"task_success": value} if isinstance(value, bool) else value
                 if not isinstance(result, dict) or not isinstance(result.get("task_success"), bool):
                     raise ValueError("Evaluator must return bool or a dict with boolean task_success")
-            self.outcome = {**result, "native_steps": self.steps, "reason": reason}
+            except Exception as error:
+                self._finish_error = error
+                raise
+        self.outcome = {**result, "native_steps": self.steps, "reason": reason}
         return self.outcome
 
 

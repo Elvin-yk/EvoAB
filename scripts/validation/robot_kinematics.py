@@ -876,6 +876,74 @@ sys.exit(code)
                     manifest.load_profile("missing_profile")
                 self.assertNotIn("secret_host_cfg", str(ctx.exception))
 
+    def test_robot_sim_finish_evaluator_runs_at_most_once(self):
+        import importlib
+        import types
+        from unittest.mock import patch
+
+        fake_mujoco = types.ModuleType("mujoco")
+        fake_mujoco.MjModel = object
+        saved_runner = sys.modules.pop("evoab.embody.mujoco.runner", None)
+        try:
+            with patch.dict(sys.modules, {"mujoco": fake_mujoco}):
+                runner = importlib.import_module("evoab.embody.mujoco.runner")
+
+                def make_sim(hook):
+                    sim = object.__new__(runner.RobotSimulation)
+                    sim.model = object()
+                    sim.data = object()
+                    sim.steps = 7
+                    sim.outcome = None
+                    sim._finish_error = None
+                    sim.evaluator = hook
+                    return sim
+
+                # 1) Raising hook is called once; retry re-raises the cached error without re-invoking hook.
+                calls = {"n": 0}
+
+                def boom(model, data, steps):
+                    calls["n"] += 1
+                    raise RuntimeError("hook failed")
+
+                sim = make_sim(boom)
+                with self.assertRaisesRegex(RuntimeError, "hook failed"):
+                    sim.finish("done")
+                with self.assertRaisesRegex(RuntimeError, "hook failed"):
+                    sim.finish("server_shutdown")
+                self.assertEqual(calls["n"], 1)
+
+                # 2) Invalid return value is cached as ValueError; retry does not re-invoke hook.
+                calls["n"] = 0
+
+                def bad_return(model, data, steps):
+                    calls["n"] += 1
+                    return "not-a-bool"
+
+                sim2 = make_sim(bad_return)
+                with self.assertRaisesRegex(ValueError, "boolean task_success"):
+                    sim2.finish("done")
+                with self.assertRaisesRegex(ValueError, "boolean task_success"):
+                    sim2.finish("server_shutdown")
+                self.assertEqual(calls["n"], 1)
+
+                # 3) Valid return value is cached and reused without re-invoking hook.
+                calls["n"] = 0
+
+                def ok_hook(model, data, steps):
+                    calls["n"] += 1
+                    return {"task_success": True, "score": 1.0}
+
+                sim3 = make_sim(ok_hook)
+                first = sim3.finish("done")
+                second = sim3.finish("server_shutdown")
+                self.assertEqual(first, second)
+                self.assertTrue(first["task_success"])
+                self.assertEqual(calls["n"], 1)
+        finally:
+            sys.modules.pop("evoab.embody.mujoco.runner", None)
+            if saved_runner is not None:
+                sys.modules["evoab.embody.mujoco.runner"] = saved_runner
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -257,9 +257,12 @@ evoab run --robot-sim openarm_debug --task reach_left --model "$MODEL"
 | `tasks` | Each ID has a title, complete scene XML, instruction and optional control-step budget. MJCF includes may share the robot and meshes. For contact tasks, supply collision geometry, mass, friction, initial object poses and a camera view that lets the agent distinguish the objects and goal. The scene and keyframe determine the initial state. |
 
 To use a physical success criterion, set `evaluator = "eval_hooks.py:check_lift"`.
-At finalization the host calls `check_lift(model, data, step)`; return a boolean
-or a dictionary with a boolean `task_success` and JSON-compatible measurements.
-A scene without a hook records an unknown native verdict. By default EvoAB uses
+At finalization the host calls `check_lift(model, data, step)` at most once; keep
+the hook read-only with respect to `model` and `data` (no side effects), and return
+a boolean or a dictionary with a boolean `task_success` and JSON-compatible
+measurements. If the hook raises or returns an invalid value, finalization fails
+and subsequent finish attempts re-raise the cached error instead of re-running
+the hook. A scene without a hook records an unknown native verdict. By default EvoAB uses
 the selected vision model to verify that run. Set `--verifier-model none` for
 manual replay review. An overridden instruction preserves the native scene
 verdict as evidence for the original task.
