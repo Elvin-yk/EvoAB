@@ -112,8 +112,6 @@ description (an After screenshot is sufficient for brand-new UI). Remove
 credentials, API keys, conversation content, and personal data from logs and
 screenshots before uploading.
 
-CodeRabbit provides advisory automated reviews on pull requests to `main` for
-suggestions and reference only; it does not approve, block, or merge pull
-requests. GitHub enforces the package build and four installation checks,
+GitHub enforces the package build and four installation checks,
 dismisses stale approvals on push, and restricts merging to repository
 maintainers. Apply the `do-not-merge` label when a pull request should be held.
