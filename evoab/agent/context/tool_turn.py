@@ -1,0 +1,415 @@
+"""Select the transcript visible to a tool-calling role on each model request."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from typing import Any
+
+from nanobot.agent.context_governance import ContextGovernor, ModelRequestState
+from nanobot.providers.base import ProviderCallContext
+
+Message = dict[str, Any]
+
+
+def arm_control_frames(environment: Any) -> dict[str, str]:
+    """Map each declared arm name to its registered control frame."""
+    arms = getattr(environment, "arms", None) or ()
+    return {arm.name: arm.control_frame for arm in arms if getattr(arm, "name", None) and getattr(arm, "control_frame", None)}
+
+
+def _decode_tool_payload(content: Any) -> dict[str, Any] | None:
+    """Decode the leading JSON object from a successful tool message."""
+    if not isinstance(content, str):
+        return None
+    text = content.lstrip()
+    if not text.startswith("{"):
+        return None
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(text)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("call_ok") is not True or payload.get("error"):
+        return None
+    return payload
+
+
+def _format_arm_state(
+    arm_data: Mapping[str, Any],
+    *,
+    control_frame: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {}
+    frame = arm_data.get("control_frame") or control_frame
+    if isinstance(frame, str) and frame:
+        entry["control_frame"] = frame
+    control_pose = arm_data.get("control_pose")
+    if isinstance(control_pose, Mapping) and "position" in control_pose and "quaternion" in control_pose:
+        entry["pose"] = {
+            "position_m": control_pose["position"],
+            "quaternion_wxyz": control_pose["quaternion"],
+        }
+    joints = arm_data.get("joints")
+    if isinstance(joints, list) and joints:
+        entry["joints_rad"] = joints
+    else:
+        joint_angles = arm_data.get("joint_angles_rad")
+        if isinstance(joint_angles, Mapping) and joint_angles:
+            entry["joints_rad"] = list(joint_angles.values())
+    gripper: dict[str, Any] = {}
+    if arm_data.get("gripper") is not None:
+        gripper["opening"] = arm_data["gripper"]
+    elif arm_data.get("gripper_opening") is not None:
+        gripper["opening"] = arm_data["gripper_opening"]
+    if arm_data.get("gripper_command") is not None:
+        gripper["command"] = arm_data["gripper_command"]
+    metadata = arm_data.get("metadata")
+    if isinstance(metadata, Mapping) and metadata.get("gripper_opening_m") is not None:
+        gripper["opening_m"] = metadata["gripper_opening_m"]
+    if gripper:
+        entry["gripper"] = gripper
+    return entry
+
+
+def _extract_state_entry(
+    payload: Mapping[str, Any],
+    *,
+    source: str,
+    frames: Mapping[str, str],
+) -> tuple[int | None, float | None, dict[str, Any]] | None:
+    """Normalize a state-bearing tool payload into the embodiment-adaptive robot_state schema."""
+    state = payload.get("state")
+    if isinstance(state, Mapping) and isinstance(state.get("arms"), Mapping) and state["arms"]:
+        arms = {
+            name: _format_arm_state(data, control_frame=frames.get(name))
+            for name, data in state["arms"].items()
+            if isinstance(data, Mapping)
+        }
+        if not arms:
+            return None
+        step = state.get("native_steps")
+        state_version = state.get("state_version")
+        if not isinstance(state_version, int) or isinstance(state_version, bool):
+            fallback = payload.get("state_version")
+            state_version = fallback if isinstance(fallback, int) and not isinstance(fallback, bool) else None
+        record: dict[str, Any] = {"frame": "world"}
+        if isinstance(step, int) and not isinstance(step, bool):
+            record["step"] = step
+        if state_version is not None:
+            record["state_version"] = state_version
+        record["source"] = source
+        record["arms"] = arms
+        if isinstance(state.get("base"), Mapping):
+            record["base"] = dict(state["base"])
+        if isinstance(state.get("torso"), Mapping):
+            record["torso"] = dict(state["torso"])
+        return state_version, None, record
+
+    raw_arms = payload.get("arms")
+    measured_at = payload.get("measured_at")
+    if isinstance(raw_arms, Mapping) and raw_arms and isinstance(measured_at, (int, float)) and not isinstance(measured_at, bool):
+        arms = {
+            name: _format_arm_state(data, control_frame=frames.get(name))
+            for name, data in raw_arms.items()
+            if isinstance(data, Mapping)
+        }
+        if not arms:
+            return None
+        record = {
+            "frame": "world",
+            "measured_at": measured_at,
+            "source": source,
+            "arms": arms,
+        }
+        if isinstance(payload.get("base"), Mapping):
+            record["base"] = dict(payload["base"])
+        if isinstance(payload.get("torso"), Mapping):
+            record["torso"] = dict(payload["torso"])
+        return None, float(measured_at), record
+
+    return None
+
+
+def _iter_maintained_blocks(messages: list[Message]):
+    """Yield previously projected maintained state blocks carried forward by the runner."""
+    for message in messages:
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        texts = (
+            [content] if isinstance(content, str)
+            else [block.get("text") for block in content if isinstance(block, Mapping) and block.get("type") == "text"]
+            if isinstance(content, list) else []
+        )
+        for text in texts:
+            if not isinstance(text, str):
+                continue
+            stripped = text.strip()
+            if not stripped.startswith("{") or not stripped.endswith("}"):
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                continue
+            if (isinstance(parsed, dict) and parsed
+                    and set(parsed) <= {"robot_state", "located_objects"}):
+                yield parsed
+
+
+def latest_robot_state(
+    messages: list[Message],
+    *,
+    arm_control_frames: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Return the newest observed robot_state from maintained blocks and tool messages, preventing rollback."""
+    frames = arm_control_frames or {}
+    max_version: int | None = None
+    max_measured_at: float | None = None
+    latest: dict[str, Any] | None = None
+
+    def _merge(version: int | None, measured_at: float | None, record: dict[str, Any]) -> None:
+        nonlocal max_version, max_measured_at, latest
+        if version is not None:
+            if max_version is not None and version < max_version:
+                return
+            max_version = version
+            latest = record
+        elif measured_at is not None:
+            if max_measured_at is not None and measured_at < max_measured_at:
+                return
+            max_measured_at = measured_at
+            latest = record
+        else:
+            latest = record
+
+    for block in _iter_maintained_blocks(messages):
+        prior = block.get("robot_state")
+        if not isinstance(prior, Mapping) or not isinstance(prior.get("arms"), Mapping):
+            continue
+        raw_version = prior.get("state_version")
+        version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
+        raw_measured = prior.get("measured_at")
+        measured = float(raw_measured) if isinstance(raw_measured, (int, float)) and not isinstance(raw_measured, bool) else None
+        _merge(version, measured, dict(prior))
+
+    for message in messages:
+        if message.get("role") != "tool":
+            continue
+        payload = _decode_tool_payload(message.get("content"))
+        if payload is None:
+            continue
+        source = str(message.get("name") or "tool")
+        extracted = _extract_state_entry(payload, source=source, frames=frames)
+        if extracted is None:
+            continue
+        _merge(*extracted)
+    return latest
+
+
+def _normalize_target_key(name: Any) -> str | None:
+    if not isinstance(name, str):
+        return None
+    normalized = " ".join(name.strip().lower().split())
+    return normalized or None
+
+
+def _extract_locate_entry(payload: Mapping[str, Any]) -> tuple[str, int | None, dict[str, Any]] | None:
+    """Normalize a successful locate payload into one maintained located_objects entry."""
+    method = payload.get("method")
+    if method not in ("pixels", "segment", "triangulate"):
+        return None
+    key = _normalize_target_key(payload.get("target") or (payload.get("prompt") if method == "segment" else None))
+    if key is None:
+        return None
+    raw_version = payload.get("state_version")
+    state_version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
+    snapshot_id = payload.get("snapshot_id")
+    base: dict[str, Any] = {"method": method}
+    if isinstance(payload.get("camera"), str) and payload["camera"]:
+        base["camera"] = payload["camera"]
+    if state_version is not None:
+        base["state_version"] = state_version
+    if isinstance(snapshot_id, str) and snapshot_id:
+        base["snapshot_id"] = snapshot_id
+
+    if method == "pixels":
+        geometry = payload.get("geometry")
+        if not isinstance(geometry, Mapping):
+            return None
+        valid_count = geometry.get("valid_count")
+        median = geometry.get("median_xyz")
+        if not isinstance(valid_count, int) or valid_count <= 0 or median is None:
+            return None
+        entry = {"frame": "world", **base, "position_m": median}
+        if isinstance(geometry.get("bounds_xyz"), Mapping):
+            entry["bounds_m"] = dict(geometry["bounds_xyz"])
+        if isinstance(geometry.get("z_percentiles"), Mapping):
+            entry["z_m"] = dict(geometry["z_percentiles"])
+        if isinstance(geometry.get("points_xyz"), list) and geometry["points_xyz"]:
+            entry["points_m"] = geometry["points_xyz"]
+        return key, state_version, entry
+
+    if method == "segment":
+        if payload.get("found") is not True:
+            return None
+        geometry = payload.get("geometry")
+        has_3d = (
+            isinstance(geometry, Mapping)
+            and geometry.get("median_xyz") is not None
+            and payload.get("geometry_valid") is not False
+        )
+        if has_3d:
+            entry = {"frame": "world", **base, "position_m": geometry["median_xyz"]}
+            if isinstance(geometry.get("bounds_xyz"), Mapping):
+                entry["bounds_m"] = dict(geometry["bounds_xyz"])
+            if isinstance(geometry.get("z_percentiles"), Mapping):
+                entry["z_m"] = dict(geometry["z_percentiles"])
+        elif isinstance(payload.get("box"), list) and len(payload["box"]) == 4:
+            entry = {"frame": "image", **base}
+        else:
+            return None
+        if isinstance(payload.get("box"), list) and len(payload["box"]) == 4:
+            entry["box_xyxy"] = payload["box"]
+        if isinstance(payload.get("score"), (int, float)) and not isinstance(payload.get("score"), bool):
+            entry["score"] = payload["score"]
+        return key, state_version, entry
+
+    # method == "triangulate"
+    geometry = payload.get("geometry")
+    if isinstance(geometry, Mapping):
+        if geometry.get("valid") is not True or geometry.get("point_xyz") is None:
+            return None
+        observations = payload.get("observations")
+        cameras = [
+            item["camera"] for item in observations
+            if isinstance(item, Mapping) and isinstance(item.get("camera"), str)
+        ] if isinstance(observations, list) else []
+        entry = {"frame": "world", **base}
+        if cameras:
+            entry["cameras"] = cameras
+        entry["position_m"] = geometry["point_xyz"]
+        return key, state_version, entry
+
+    batch = payload.get("points")
+    if isinstance(batch, list) and batch:
+        valid_points = [
+            item["geometry"]["point_xyz"]
+            for item in batch
+            if isinstance(item, Mapping)
+            and isinstance(item.get("geometry"), Mapping)
+            and item["geometry"].get("valid") is True
+            and item["geometry"].get("point_xyz") is not None
+        ]
+        if not valid_points:
+            return None
+        entry = {"frame": "world", **base, "points_m": valid_points}
+        if isinstance(payload.get("table_plane"), Mapping):
+            entry["table_plane"] = dict(payload["table_plane"])
+        return key, state_version, entry
+
+    return None
+
+
+def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]:
+    """Maintain per-object locate results across compacted turns without rolling back."""
+    objects: dict[str, dict[str, Any]] = {}
+    versions: dict[str, int] = {}
+
+    def _merge(key: str, version: int | None, entry: dict[str, Any]) -> None:
+        if version is not None:
+            prev = versions.get(key)
+            if prev is not None and version < prev:
+                return
+            versions[key] = version
+        objects[key] = entry
+
+    for block in _iter_maintained_blocks(messages):
+        prior = block.get("located_objects")
+        if not isinstance(prior, Mapping):
+            continue
+        for raw_key, value in prior.items():
+            key = _normalize_target_key(raw_key)
+            if key is None or not isinstance(value, Mapping):
+                continue
+            raw_version = value.get("state_version")
+            version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
+            _merge(key, version, dict(value))
+
+    for message in messages:
+        if message.get("role") != "tool" or message.get("name") != "locate":
+            continue
+        payload = _decode_tool_payload(message.get("content"))
+        if payload is None:
+            continue
+        extracted = _extract_locate_entry(payload)
+        if extracted is None:
+            continue
+        _merge(*extracted)
+    return objects
+
+
+def maintained_state_message(
+    robot_state: Mapping[str, Any] | None,
+    located_objects: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Message | None:
+    """Encode the maintained robot_state and located_objects slots into one user message."""
+    payload: dict[str, Any] = {}
+    if robot_state is not None:
+        payload["robot_state"] = dict(robot_state)
+    if located_objects:
+        payload["located_objects"] = {key: dict(value) for key, value in located_objects.items()}
+    if not payload:
+        return None
+    return {
+        "role": "user",
+        "content": json.dumps(payload, ensure_ascii=False),
+    }
+
+
+def latest_tool_turn(
+    initial: list[Message],
+    messages: list[Message],
+    *,
+    arm_control_frames: Mapping[str, str] | None = None,
+) -> list[Message]:
+    """Keep the fixed prompt, maintained state slots, and newest tool-call batch."""
+    state = latest_robot_state(messages, arm_control_frames=arm_control_frames)
+    objects = latest_located_objects(messages)
+    slot = maintained_state_message(state, objects)
+    prefix = [*initial, slot] if slot is not None else list(initial)
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            return [*prefix, *messages[index:]]
+    return [*prefix, *messages[len(initial):]] if slot is not None else messages
+
+
+async def no_history_summary(history: list[Message], previous_summary: str | None) -> None:
+    """The SDK reports a context limit if the fixed prompt and one turn cannot fit."""
+    return None
+
+
+class ToolTurnContext(ContextGovernor):
+    """Project each request before SDK normalization, budget checks and retries."""
+
+    def __init__(
+        self,
+        initial: list[Message],
+        *,
+        arm_control_frames: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__()
+        self.initial_messages = initial
+        self.arm_control_frames = dict(arm_control_frames or {})
+
+    async def prepare_request(
+        self, state: ModelRequestState, messages: list[Message], *,
+        tool_definitions: list[Message] | None, transcript: list[Message] | None = None,
+    ) -> tuple[list[Message], ProviderCallContext | None]:
+        window = latest_tool_turn(
+            self.initial_messages,
+            messages,
+            arm_control_frames=self.arm_control_frames,
+        )
+        # A provider continuation could bring older turns back into the request.
+        return await super().prepare_request(state, window, tool_definitions=tool_definitions, transcript=None)

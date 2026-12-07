@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Bound tool-calling agent requests to the fixed initial prompt, an in-place
+  maintained state block (`robot_state` adapted to the connected embodiment plus
+  per-object `located_objects` keyed by `locate`'s new `target` argument), and
+  only the most recent tool turn (including parallel calls, receipts, and
+  images). State slots start absent, persist across turns without duplicating
+  earlier state history, and update monotonically by `state_version` or live
+  `measured_at`. Full transcripts are still recorded for replay.
+
 - Fixed-base MuJoCo preview and execution both reject out-of-workspace starts.
   Standalone replay reads sampled camera frames from the client run directory.
   Studio uses the default port declared by each robot backend and preserves

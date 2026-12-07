@@ -17,7 +17,7 @@ method as a **recipe** over them:
 | Policies | A VLA/WAM or other policy as one callable tool, or none | `hybrid` capability (`actor_act`) |
 | Roles | One agent, or roles that delegate to each other | `delegate` capability |
 | Experience | Programs carried across episodes | `loop.episodes.carry: [programs]` (RAX) |
-| Context | Persistent conversation history with automatic compaction and optional Step 0 initial observation | per role |
+| Context | Fixed initial prompt, in-place `robot_state` / `located_objects` slots, and latest tool turn | per role |
 
 If a paper does not fit, the missing tool capability is added to EvoAB rather than
 special-cased in the method.
@@ -124,8 +124,15 @@ checked against:
 
 - **Chunk representations** (`gripper.options.chunk_representation` for `move_chunk`):
   `abs_eef`, `delta_eef` (through the environment's IK), `joint_abs`.
-- **Context**: unified agent sessions keep their transcript (the built-in agent
-  consolidates long histories automatically).
+- **Context**: each tool-calling request sends the fixed initial prompt
+  (instructions, task, and any initial observation), a maintained state block
+  containing in-place updated `robot_state` (embodiment-adaptive `arms`,
+  optional `base` and `torso`) and per-object `located_objects` (keyed by
+  `locate`'s `target`), plus only the latest assistant tool-call batch, its
+  receipts, and its images. Both slots start absent, persist across compacted
+  turns, and update monotonically by `state_version` (or live `measured_at`) so
+  historical lookups or failed calls never roll them back. Full round history is
+  still recorded on disk for replay.
 - **Loops**: single episode, or an episode sequence that carries programs.
 
 Perception: `locate` uses SAM3 when the recipe enables `segmentation` (the run
