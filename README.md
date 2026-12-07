@@ -15,7 +15,7 @@ An open framework for building, reproducing and composing robot-use agents
 
 > The `stable` branch focuses on functional stability and architectural design.
 > Use a tagged issue to propose bringing a change from `main` to `stable`.
-> Maintainers review and merge pull requests to `main`, with advisory CodeRabbit feedback.
+> Maintainers review and merge pull requests to `main`.
 
 **EvoAB turns any LLM-agent robotics method into a short YAML recipe** that runs
 on any model, in any supported simulator, and composes freely
