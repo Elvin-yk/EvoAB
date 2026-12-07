@@ -1532,6 +1532,7 @@ async function refreshRobotSimsCatalog(triggerBtn = null) {
     const curSimInstr = S.draft.instructions.sim.trim();
 
     S.config = nextConfig;
+    if (S.route.page === "new" && $("popoverRoot")) closePopover();
     const nextSims = validRobotSims();
     if (nextSims.length) {
       const cur = nextSims.find((p) => p.id === prevProfileId) || nextSims[0];
@@ -1886,8 +1887,13 @@ function buildRobotDebugPanel({ onSetInstruction }) {
           };
         }),
         onPick: (profileId) => {
-          const picked = profiles.find((p) => p.id === profileId);
-          if (!picked || picked.id === profile.id) return;
+          const picked = validRobotSims().find((p) => p.id === profileId);
+          if (!picked) {
+            toast("机器人配置已更新，请重新选择", true);
+            renderNewRun();
+            return;
+          }
+          if (picked.id === S.draft.robotSimProfileId) return;
           selectRobotSim(picked, picked.tasks[0], { overwriteInstruction: true });
           renderNewRun();
         },
@@ -1913,13 +1919,18 @@ function buildRobotDebugPanel({ onSetInstruction }) {
           searchText: `${t.id} ${t.title} ${t.instruction}`,
         })),
         onPick: (taskId) => {
-          const picked = tasks.find((t) => t.id === taskId);
-          if (!picked) return;
-          if (picked.id === task?.id) {
+          const liveProfile = validRobotSims().find((p) => p.id === profile.id);
+          const picked = liveProfile?.tasks?.find((t) => t.id === taskId);
+          if (!liveProfile || !picked) {
+            toast("任务列表已更新，请重新选择", true);
+            renderNewRun();
+            return;
+          }
+          if (picked.id === S.draft.robotSimTaskId && liveProfile.id === S.draft.robotSimProfileId) {
             if (!getDraftInstruction().trim() && picked.instruction) onSetInstruction(picked.instruction);
             return;
           }
-          selectRobotSim(profile, picked, { overwriteInstruction: true });
+          selectRobotSim(liveProfile, picked, { overwriteInstruction: true });
           renderNewRun();
         },
         footerActions: [

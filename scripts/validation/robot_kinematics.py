@@ -544,38 +544,271 @@ sys.exit(code)
                     except (OSError, ValueError):
                         pass
 
-            self.addCleanup(_cleanup_processes)
+            try:
+                deadline = time.monotonic() + 8
+                while not (ready_file.is_file() and service_pid_file.is_file()):
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=5)
+                        self.fail(f"Supervisor exited early ({proc.returncode}): stdout={out!r} stderr={err!r}")
+                    self.assertLess(time.monotonic(), deadline, "Timed out waiting for supervisor ready")
+                    time.sleep(0.05)
 
-            deadline = time.monotonic() + 8
-            while not (ready_file.is_file() and service_pid_file.is_file()):
-                if proc.poll() is not None:
-                    out, err = proc.communicate(timeout=5)
-                    self.fail(f"Supervisor exited early ({proc.returncode}): stdout={out!r} stderr={err!r}")
-                self.assertLess(time.monotonic(), deadline, "Timed out waiting for supervisor ready")
-                time.sleep(0.05)
+                service_pid = int(service_pid_file.read_text().strip())
+                # Send repeated SIGINTs while child.close() and service.close() are running.
+                proc.send_signal(signal.SIGINT)
+                time.sleep(0.10)
+                proc.send_signal(signal.SIGINT)
+                time.sleep(0.15)
+                proc.send_signal(signal.SIGINT)
 
-            service_pid = int(service_pid_file.read_text().strip())
-            # Send repeated SIGINTs while child.close() and service.close() are running.
-            proc.send_signal(signal.SIGINT)
-            time.sleep(0.10)
-            proc.send_signal(signal.SIGINT)
-            time.sleep(0.15)
-            proc.send_signal(signal.SIGINT)
+                stdout, stderr = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 130, f"Unexpected exit {proc.returncode}: stdout={stdout!r} stderr={stderr!r}")
 
-            stdout, stderr = proc.communicate(timeout=10)
-            self.assertEqual(proc.returncode, 130, f"Unexpected exit {proc.returncode}: stdout={stdout!r} stderr={stderr!r}")
+                run_dirs = list((root / "runs").iterdir())
+                self.assertEqual(len(run_dirs), 1)
+                run_dir = run_dirs[0]
+                self.assertTrue((run_dir / "supervisor.json").is_file(), f"Missing supervisor.json; stderr={stderr!r}")
+                sup = json.loads((run_dir / "supervisor.json").read_text(encoding="utf-8"))
+                self.assertEqual(sup["state"], "cancelled")
+                self.assertEqual(sup["episode_exit_code"], 130)
+                dep = json.loads((run_dir / "deployment.json").read_text(encoding="utf-8"))
+                self.assertTrue(dep.get("closed"))
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(service_pid, 0)
+            finally:
+                _cleanup_processes()
 
-            run_dirs = list((root / "runs").iterdir())
-            self.assertEqual(len(run_dirs), 1)
-            run_dir = run_dirs[0]
-            self.assertTrue((run_dir / "supervisor.json").is_file(), f"Missing supervisor.json; stderr={stderr!r}")
+    def test_robot_sim_deployment_startup_failure_cleanup_defers_sigint(self):
+        import json
+        import signal
+        import time
+
+        repo_root = str(Path(__file__).resolve().parents[2])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cleanup_started_file = root / "cleanup_started.txt"
+            service_pid_file = root / "service.pid"
+            supervisor_script = f"""
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from evoab.embody.mujoco.deployment import RobotSimDeployment
+from evoab.envs.docker import manager
+from evoab.envs.docker.process import OwnedProcess
+
+SERVICE_CODE = '''
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: None)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+while True:
+    time.sleep(0.05)
+'''
+
+class SlowCloseProcess(OwnedProcess):
+    def __init__(self, command, **kwargs):
+        super().__init__([sys.executable, "-c", SERVICE_CODE, {str(service_pid_file)!r}],
+                         log_path=kwargs.get("log_path"), shutdown_timeout=0.45)
+
+    def wait_ready(self, url, expected, timeout=60):
+        deadline = time.monotonic() + 5
+        while not Path({str(service_pid_file)!r}).is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        Path({str(cleanup_started_file)!r}).write_text("closing")
+        raise TimeoutError("readiness timed out")
+
+fake_profile = SimpleNamespace(
+    id="demo_bot",
+    runtime=SimpleNamespace(python=Path(sys.executable), env={{}}),
+    task=lambda task_id: SimpleNamespace(id=task_id),
+    model_dump_json=lambda: "{{}}",
+)
+args = SimpleNamespace(
+    integration="robot_sim",
+    deploy="none",
+    robot_sim="demo_bot",
+    task="t1",
+    seed=0,
+    output_dir={str(root / "runs")!r},
+    monitor=False,
+    obs_pipeline=None,
+    startup_timeout_s=5,
+    shutdown_timeout_s=1,
+    episode_timeout_s=30,
+    run_id="startup_fail_sigint",
+)
+with (
+    patch("evoab.embody.mujoco.deployment.load_profile", return_value=fake_profile),
+    patch("evoab.embody.mujoco.deployment.free_port", return_value=19995),
+    patch("evoab.embody.mujoco.deployment.OwnedProcess", SlowCloseProcess),
+):
+    code = manager.run_evaluation(args, service_factory=RobotSimDeployment)
+sys.exit(code)
+"""
+            env = dict(os.environ, PYTHONPATH=repo_root, PYTHONDONTWRITEBYTECODE="1")
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-c", supervisor_script],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+
+            def _cleanup_processes():
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if service_pid_file.is_file():
+                    try:
+                        os.killpg(int(service_pid_file.read_text().strip()), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
+
+            try:
+                deadline = time.monotonic() + 8
+                while not (cleanup_started_file.is_file() and service_pid_file.is_file()):
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=5)
+                        self.fail(f"Supervisor exited early ({proc.returncode}): stdout={out!r} stderr={err!r}")
+                    self.assertLess(time.monotonic(), deadline, "Timed out waiting for startup failure cleanup")
+                    time.sleep(0.02)
+
+                service_pid = int(service_pid_file.read_text().strip())
+                # Send the FIRST SIGINT right while RobotSimDeployment.start() is cleaning up after TimeoutError.
+                time.sleep(0.08)
+                proc.send_signal(signal.SIGINT)
+
+                stdout, stderr = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 1, f"Expected deployment_failed exit 1: rc={proc.returncode} err={stderr!r}")
+
+                run_dirs = list((root / "runs").iterdir())
+                self.assertEqual(len(run_dirs), 1)
+                run_dir = run_dirs[0]
+                sup = json.loads((run_dir / "supervisor.json").read_text(encoding="utf-8"))
+                self.assertEqual(sup["state"], "deployment_failed")
+                self.assertIn("readiness timed out", sup["error"])
+                dep = json.loads((run_dir / "deployment.json").read_text(encoding="utf-8"))
+                self.assertEqual(dep["state"], "failed")
+                self.assertTrue(dep["closed"])
+                self.assertEqual(dep["error"], "readiness timed out")
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(service_pid, 0)
+            finally:
+                _cleanup_processes()
+
+    def test_owned_process_and_deployment_report_cleanup_failure_without_suppressing_retry(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from evoab.embody.mujoco.deployment import RobotSimDeployment
+        from evoab.envs.docker import manager
+        from evoab.envs.docker.process import OwnedProcess
+
+        # A) OwnedProcess.close() must raise and remain retryable when process group never exits.
+        proc = OwnedProcess([sys.executable, "-c", "pass"], shutdown_timeout=0)
+        proc.process = SimpleNamespace(
+            pid=987654, returncode=0,
+            poll=lambda: 0,
+            wait=lambda timeout=None: 0,
+        )
+        proc._reap_group = lambda: None
+        proc.send_signal = lambda sig: None
+
+        ticks = iter([0.0, 0.0, 1.0, 10.0, 20.0])
+        with (
+            patch("evoab.envs.docker.process.os.killpg", return_value=None),
+            patch("evoab.envs.docker.process.time.monotonic", side_effect=lambda: next(ticks, 100.0)),
+            patch("evoab.envs.docker.process.time.sleep", return_value=None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "remained active"):
+                proc.close()
+        self.assertFalse(proc._closed)
+
+        # Retry succeeds once killpg reports ProcessLookupError.
+        with patch("evoab.envs.docker.process.os.killpg", side_effect=ProcessLookupError):
+            proc.close()
+        self.assertTrue(proc._closed)
+
+        # B) RobotSimDeployment.close() records closed=False + cleanup_error on failure and retries cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            args = SimpleNamespace(robot_sim="demo_bot", task="t1", seed=0, startup_timeout_s=5, shutdown_timeout_s=1)
+            dep = RobotSimDeployment(args, out, "run_cleanup_fail")
+            attempts = {"n": 0}
+
+            class FlakyClose:
+                def __init__(self):
+                    self.process = SimpleNamespace(pid=4321, returncode=None)
+                    self.forced = True
+
+                def close(self):
+                    attempts["n"] += 1
+                    if attempts["n"] == 1:
+                        raise RuntimeError("Process group 4321 remained active after SIGKILL")
+                    self.process.returncode = -9
+
+            dep.process = FlakyClose()
+            with self.assertRaisesRegex(RuntimeError, "remained active"):
+                dep.close()
+            rec = json.loads((out / "deployment.json").read_text(encoding="utf-8"))
+            self.assertFalse(rec["closed"])
+            self.assertIn("remained active", rec["cleanup_error"])
+            self.assertFalse(dep._closed)
+
+            # Retry closes cleanly and clears cleanup_error.
+            dep.close()
+            rec2 = json.loads((out / "deployment.json").read_text(encoding="utf-8"))
+            self.assertTrue(rec2["closed"])
+            self.assertNotIn("cleanup_error", rec2)
+            self.assertTrue(dep._closed)
+
+        # C) run_evaluation() records state="cleanup_failed" and returns non-zero when deployment.close() fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            class FailingCloseService:
+                def __init__(self, args, output, run_id):
+                    self.output = output
+                    self.url = "http://127.0.0.1:1"
+                    self.info = {"episode_id": run_id}
+                    self.record = {"owned": True, "runtime": "mujoco", "state": "ready"}
+                    self.process = SimpleNamespace(process=SimpleNamespace(poll=lambda: None))
+
+                def start(self):
+                    pass
+
+                def close(self):
+                    raise RuntimeError("Process group 5555 remained active after SIGKILL")
+
+            class ImmediateChild:
+                def __init__(self, command, **kwargs):
+                    self.process = SimpleNamespace(wait=lambda timeout=None: 0)
+
+                def start(self, *, input_data=None):
+                    return self
+
+                def close(self, *, sig=None):
+                    pass
+
+            args = SimpleNamespace(
+                integration="robot_sim",
+                deploy="none",
+                output_dir=str(root / "runs"),
+                monitor=False,
+                obs_pipeline=None,
+                shutdown_timeout_s=1,
+                episode_timeout_s=10,
+                run_id="cleanup_fail_sup",
+            )
+            with (
+                patch.object(manager, "OwnedProcess", ImmediateChild),
+                patch("evoab.recipe.compiler.portable_args", return_value={}),
+            ):
+                code = manager.run_evaluation(args, service_factory=FailingCloseService)
+            self.assertNotEqual(code, 0)
+            run_dir = next((root / "runs").iterdir())
             sup = json.loads((run_dir / "supervisor.json").read_text(encoding="utf-8"))
-            self.assertEqual(sup["state"], "cancelled")
-            self.assertEqual(sup["episode_exit_code"], 130)
-            dep = json.loads((run_dir / "deployment.json").read_text(encoding="utf-8"))
-            self.assertTrue(dep.get("closed"))
-            with self.assertRaises(ProcessLookupError):
-                os.killpg(service_pid, 0)
+            self.assertEqual(sup["state"], "cleanup_failed")
+            self.assertEqual(sup["run_state"], "finished")
+            self.assertIn("remained active", sup["cleanup_error"])
 
     def test_robot_sim_manifest_missing_file_omits_resolved_host_path(self):
         from unittest.mock import patch

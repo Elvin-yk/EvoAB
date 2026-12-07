@@ -2088,6 +2088,7 @@ class FakeNode {
     this.append(...kids);
   }
   getBoundingClientRect() { return { left: 0, top: 0, bottom: 32, width: 320, height: 32 }; }
+  focus() {}
   _walk(out = []) {
     out.push(this);
     for (const c of this.children) {
@@ -2108,7 +2109,7 @@ class FakeNode {
 const docBody = new FakeNode("body");
 const byId = new Map();
 for (const id of [
-  "toast", "modalRoot", "popover", "centerHeader", "centerTitleWrap",
+  "toast", "modalRoot", "popoverRoot", "centerHeader", "centerTitleWrap",
   "centerHeaderRight", "centerBody", "inspector", "sidebarList", "sidebarMeta",
   "lightbox", "lightboxTitle", "lightboxImg",
 ]) {
@@ -2354,9 +2355,44 @@ async function run() {
     "Operator edited prompt",
     "Connecting a new episode must preserve operator-edited instruction"
   );
+
+  // 9) Review 6220169191 Minor: open task picker popover from stale catalog must close on refresh
+  //    and never apply a deleted task's instruction onto a fallback task.
+  S.route = { page: "new", arg: "" };
+  S.draft.mode = "robot";
+  S.draft.robotSubMode = "sim";
+  S.config = simConfig([
+    { id: "task_a", title: "Task A", instruction: "Task A instruction", max_steps: 200 },
+    { id: "task_b", title: "Task B", instruction: "Task B instruction", max_steps: 200 },
+  ]);
+  ctx.selectRobotSim(S.config.robot_sims[0], S.config.robot_sims[0].tasks[0], { overwriteInstruction: true });
+  const simPanel = ctx.buildRobotDebugPanel({ onSetInstruction: (t) => ctx.setDraftInstruction(t, "sim") });
+  docBody.append(simPanel);
+  const selectBtns = simPanel.querySelectorAll(".rp-select-btn");
+  const taskSelectBtn = selectBtns[1];
+  taskSelectBtn.onclick({ currentTarget: taskSelectBtn });
+  const popRoot = byId.get("popoverRoot");
+  assert.strictEqual(popRoot.hidden, false, "Task picker popover should open");
+  const staleTaskBBtn = popRoot.querySelectorAll(".pop-item").find((n) => n.textContent.includes("Task B"));
+  assert.ok(staleTaskBBtn, "Task B option should exist before refresh");
+
+  fetchHandler = async () => jsonResp(simConfig([
+    { id: "task_a", title: "Task A", instruction: "Task A instruction", max_steps: 200 },
+  ]));
+  await ctx.refreshRobotSimsCatalog();
+  assert.strictEqual(popRoot.hidden, true, "Catalog refresh must close open robot/task picker popover");
+  // Even if a stale click fires after refresh, deleted task B must not overwrite draft instruction.
+  staleTaskBBtn.onclick();
+  assert.strictEqual(S.draft.robotSimTaskId, "task_a");
+  assert.strictEqual(
+    S.draft.instructions.sim,
+    "Task A instruction",
+    "Stale task picker option must not write deleted task instruction into draft"
+  );
+  docBody.removeChild(simPanel);
 }
 
-run().catch((err) => {
+run().then(() => process.exit(0)).catch((err) => {
   console.error(err && err.stack ? err.stack : err);
   process.exit(1);
 });

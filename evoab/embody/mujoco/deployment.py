@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 
 from evoab.embody.mujoco.manifest import load_profile
-from evoab.envs.docker.process import OwnedProcess, free_port
+from evoab.envs.docker.process import OwnedProcess, defer_cancellation_signals, free_port
 from evoab.envs.protocol.contracts import EpisodeInfo
 from evoab.records.artifacts.run import write_json_atomic
 
@@ -54,25 +54,48 @@ class RobotSimDeployment:
             self._save()
         except KeyboardInterrupt:
             # Preserve state="starting" so trace inspection reports an interrupted startup.
-            self.close()
+            with defer_cancellation_signals():
+                try:
+                    self.close()
+                except Exception:
+                    pass
             raise
         except Exception as error:
-            self.record.update(state="failed", failed_at=time.time(), error=str(error), error_type=type(error).__name__)
-            try:
-                self.close()
-            finally:
-                self._save()
+            with defer_cancellation_signals():
+                self.record.update(state="failed", failed_at=time.time(), error=str(error), error_type=type(error).__name__)
+                try:
+                    self.close()
+                except Exception:
+                    pass
+                finally:
+                    self._save()
             raise
 
     def close(self) -> None:
         if self._closed:
             return
-        try:
-            if self.process is not None:
-                self.process.close()
-        finally:
-            self.record["closed"] = True
-            if self.process is not None and self.process.process is not None:
-                self.record.update(service_exit_code=self.process.process.returncode, forced_cleanup=self.process.forced)
-            self._save()
-            self._closed = True
+        with defer_cancellation_signals():
+            closed = False
+            try:
+                if self.process is not None:
+                    self.process.close()
+                closed = True
+            except Exception as error:
+                self.record.update(
+                    closed=False,
+                    cleanup_error=str(error),
+                    cleanup_error_type=type(error).__name__,
+                )
+                raise
+            finally:
+                if closed:
+                    self.record["closed"] = True
+                    self.record.pop("cleanup_error", None)
+                    self.record.pop("cleanup_error_type", None)
+                    self._closed = True
+                if self.process is not None and self.process.process is not None:
+                    self.record.update(
+                        service_exit_code=self.process.process.returncode,
+                        forced_cleanup=self.process.forced,
+                    )
+                self._save()

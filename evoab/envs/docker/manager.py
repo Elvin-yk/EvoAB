@@ -210,21 +210,27 @@ def run_evaluation(args, *, service_factory=None):
             print(f'Local deployment failed: {error}; see {output}', file=sys.stderr)
         finally:
             with defer_cancellation_signals():
-                try:
+                cleanup_errors = []
+                for label, closer in (
+                    ('episode', (lambda: child.close(sig=signal.SIGINT)) if child is not None else None),
+                    ('observation_proxy', obs_proxy.close if obs_proxy is not None else None),
+                    ('deployment', service.close if service is not None else None),
+                ):
+                    if closer is None:
+                        continue
                     try:
-                        if child is not None:
-                            child.close(sig=signal.SIGINT)
-                    finally:
-                        try:
-                            if obs_proxy is not None:
-                                obs_proxy.close()
-                        finally:
-                            if service is not None:
-                                service.close()
-                finally:
-                    status['episode_exit_code'] = code
-                    write_json_atomic(output / 'supervisor.json', status)
-                    if monitor is not None:
-                        monitor.close(status['state'], status.get('error'))
+                        closer()
+                    except Exception as error:
+                        cleanup_errors.append(f'{label}: {error}')
+                if cleanup_errors:
+                    status['run_state'] = status['state']
+                    status['state'] = 'cleanup_failed'
+                    status['cleanup_error'] = '; '.join(cleanup_errors)
+                    if code == 0:
+                        code = 1
+                status['episode_exit_code'] = code
+                write_json_atomic(output / 'supervisor.json', status)
+                if monitor is not None:
+                    monitor.close(status['state'], status.get('cleanup_error') or status.get('error'))
     print(f'Run artifacts: {output}', flush=True)
     return code if code >= 0 else 128 - code

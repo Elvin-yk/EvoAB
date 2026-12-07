@@ -142,7 +142,6 @@ class OwnedProcess:
     def close(self, *, sig=signal.SIGTERM):
         if self.process is None or self._closed:
             return
-        self._closed = True
         # The child has its own group; grandchildren must not survive a parent exit.
         self.send_signal(sig)
         deadline = time.monotonic() + self.shutdown_timeout
@@ -161,13 +160,16 @@ class OwnedProcess:
         self.process.wait(timeout=5)
         # SIGKILL is asynchronous. Collect adopted native helpers before reporting cleanup.
         finish = time.monotonic() + 5
-        while time.monotonic() < finish:
+        while True:
             self._reap_group()
             try:
                 os.killpg(self.process.pid, 0)
             except ProcessLookupError:
                 break
+            if time.monotonic() >= finish:
+                raise RuntimeError(f'Process group {self.process.pid} remained active after SIGKILL')
             time.sleep(.05)
+        self._closed = True
         if self._log:
             self._log.close()
 
