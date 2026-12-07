@@ -1164,7 +1164,6 @@ function renderSidebar() {
         const toolsBadge = runToolsBadge(r);
         const sub = [
           runTarget(r),
-          r.cleanup_failed ? "清理失败" : null,
           toolsBadge && toolsBadge !== "智能默认" ? toolsBadge : null,
           r.verdict_source === "vlm" ? "视觉判定" : (r.custom_instruction ? "自定义指令" : null),
           r.model || "—",

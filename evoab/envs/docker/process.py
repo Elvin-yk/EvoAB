@@ -21,19 +21,10 @@ def enable_child_reaping():
             raise OSError(ctypes.get_errno(), 'Cannot enable deployment child reaping')
 
 
-_deferred_signals = 0
-
-
 @contextmanager
 def cancellation_signals():
-    triggered = False
-
     def interrupt(signum, frame):
-        nonlocal triggered
-        if not triggered and _deferred_signals == 0:
-            triggered = True
-            raise KeyboardInterrupt
-
+        raise KeyboardInterrupt
     previous = {}
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -42,26 +33,6 @@ def cancellation_signals():
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-
-
-@contextmanager
-def defer_cancellation_signals():
-    """Shield bounded cleanup from SIGINT/SIGTERM without inheriting SIG_IGN in helper subprocesses."""
-    global _deferred_signals
-
-    def ignore(signum, frame):
-        return None
-
-    previous = {}
-    _deferred_signals += 1
-    try:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            previous[sig] = signal.signal(sig, ignore)
-        yield
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        _deferred_signals -= 1
 
 
 def gpu_environment(index):
@@ -149,6 +120,7 @@ class OwnedProcess:
     def close(self, *, sig=signal.SIGTERM):
         if self.process is None or self._closed:
             return
+        self._closed = True
         # The child has its own group; grandchildren must not survive a parent exit.
         self.send_signal(sig)
         deadline = time.monotonic() + self.shutdown_timeout
@@ -167,16 +139,13 @@ class OwnedProcess:
         self.process.wait(timeout=5)
         # SIGKILL is asynchronous. Collect adopted native helpers before reporting cleanup.
         finish = time.monotonic() + 5
-        while True:
+        while time.monotonic() < finish:
             self._reap_group()
             try:
                 os.killpg(self.process.pid, 0)
             except ProcessLookupError:
                 break
-            if time.monotonic() >= finish:
-                raise RuntimeError(f'Process group {self.process.pid} remained active after SIGKILL')
             time.sleep(.05)
-        self._closed = True
         if self._log:
             self._log.close()
 

@@ -11,9 +11,7 @@ from uuid import uuid4
 
 from evoab.records.artifacts.run import write_json_atomic
 from .config import adapter_for, DeploymentConfig
-from .process import (
-    OwnedProcess, cancellation_signals, defer_cancellation_signals, gpu_environment, require_free_port,
-)
+from .process import OwnedProcess, cancellation_signals, gpu_environment, require_free_port
 from .runtime import runtime_for
 
 
@@ -79,36 +77,16 @@ class Deployment:
     def close(self):
         if self._closed:
             return
-        errors = []
         if self.process is not None and self.process.process is not None:
-            try:
-                self.process.close()
-            except Exception as error:
-                errors.append(error)
-            else:
-                self.record.update(closed=True, forced_cleanup=self.process.forced,
-                                   service_exit_code=self.process.process.returncode)
+            self.process.close()
+            self.record.update(closed=True, forced_cleanup=self.process.forced,
+                               service_exit_code=self.process.process.returncode)
         if self.container is not None:
             from .container import hand_back, remove
-            try:
-                remove(self.container)
-                hand_back(self.container_python, self.output)
-            except Exception as error:
-                errors.append(error)
-        if errors:
-            self.record.update(
-                closed=False,
-                cleanup_error='; '.join(str(error) for error in errors),
-                cleanup_error_type=type(errors[0]).__name__,
-            )
-        else:
-            self.record.pop('cleanup_error', None)
-            self.record.pop('cleanup_error_type', None)
-            self.record['closed'] = True
-            self._closed = True
+            remove(self.container)
+            hand_back(self.container_python, self.output)
         self.save()
-        if errors:
-            raise errors[0]
+        self._closed = True
 
     def __enter__(self):
         return self.start()
@@ -229,28 +207,17 @@ def run_evaluation(args, *, service_factory=None):
             status.update(state='deployment_failed', error=str(error))
             print(f'Local deployment failed: {error}; see {output}', file=sys.stderr)
         finally:
-            with defer_cancellation_signals():
-                cleanup_errors = []
-                for label, closer in (
-                    ('episode', (lambda: child.close(sig=signal.SIGINT)) if child is not None else None),
-                    ('observation_proxy', obs_proxy.close if obs_proxy is not None else None),
-                    ('deployment', service.close if service is not None else None),
-                ):
-                    if closer is None:
-                        continue
-                    try:
-                        closer()
-                    except Exception as error:
-                        cleanup_errors.append(f'{label}: {error}')
+            try:
+                if child is not None:
+                    child.close(sig=signal.SIGINT)
+            finally:
+                if obs_proxy is not None:
+                    obs_proxy.close()
+                if service is not None:
+                    service.close()
                 status['episode_exit_code'] = code
-                if cleanup_errors:
-                    status['run_state'] = status['state']
-                    status['state'] = 'cleanup_failed'
-                    status['cleanup_error'] = '; '.join(cleanup_errors)
-                    if code == 0:
-                        code = 1
                 write_json_atomic(output / 'supervisor.json', status)
                 if monitor is not None:
-                    monitor.close(status['state'], status.get('cleanup_error') or status.get('error'))
+                    monitor.close(status['state'], status.get('error'))
     print(f'Run artifacts: {output}', flush=True)
     return code if code >= 0 else 128 - code

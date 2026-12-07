@@ -51,7 +51,7 @@ def create_app(runs_root: Path) -> FastAPI:
         "EVOAB_STUDIO_ROBOT_URLS", "http://127.0.0.1:18790,http://127.0.0.1:18791,http://127.0.0.1:18792"
     ).split(",") if url.strip()}
 
-    def is_operator(request: Request) -> bool:
+    def authorize_operator(request: Request) -> None:
         peer = request.client.host if request.client else ""
         local_names = {"localhost", "127.0.0.1", "::1"}
         try:
@@ -59,14 +59,8 @@ def create_app(runs_root: Path) -> FastAPI:
         except ValueError:
             local_peer = False
         origin = request.headers.get("origin")
-        return bool(
-            local_peer
-            and request.url.hostname in local_names
-            and (not origin or origin == f"{request.url.scheme}://{request.url.netloc}")
-        )
-
-    def authorize_operator(request: Request) -> None:
-        if not is_operator(request):
+        if (not local_peer or request.url.hostname not in local_names
+                or (origin and origin != f"{request.url.scheme}://{request.url.netloc}")):
             raise HTTPException(status_code=403, detail="Use loopback Studio or an authenticated loopback tunnel")
 
     def authorize_robot(request: Request, env_url: str) -> None:
@@ -92,17 +86,8 @@ def create_app(runs_root: Path) -> FastAPI:
     # -- configuration --------------------------------------------------------
 
     @app.get("/api/config")
-    def config(request: Request) -> dict[str, Any]:
-        data = bench.config()
-        if not is_operator(request) and data.get("robot_sims"):
-            data = {
-                **data,
-                "robot_sims": [
-                    {"id": row["id"], "error": "Invalid robot profile configuration"} if row.get("error") else row
-                    for row in data["robot_sims"]
-                ],
-            }
-        return data
+    def config() -> dict[str, Any]:
+        return bench.config()
 
     @app.get("/api/methods")
     def method_list(integration: str | None = None) -> list[dict[str, Any]]:

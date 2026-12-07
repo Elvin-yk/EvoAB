@@ -136,8 +136,6 @@
     if (!same) return;
     const promoted = !Stage.run.id && Boolean(run.id);
     const wasLive = isLive(Stage.run);
-    const prevCleanupFailed = Boolean(Stage.run.cleanup_failed);
-    const prevCleanupError = Stage.run.cleanup_error || null;
     Stage.run = run;
     syncLiveTick();
     if (promoted) {
@@ -158,18 +156,9 @@
       const staleLiveTrace = !isLive(run) && Boolean(Stage.trace?.live) && Stage.finalTraceFetchedKey !== run.key;
       const stalePendingVerif = Stage.trace?.ending?.verification?.status === "pending"
         && run.verification && run.verification.status !== "pending";
-      const cleanupChanged = prevCleanupFailed !== Boolean(run.cleanup_failed)
-        || prevCleanupError !== (run.cleanup_error || null);
       if (becameTerminal || staleLiveTrace || stalePendingVerif) {
         clearTracePoll();
         loadTraceForRun(run, { force: true, finalRefresh: !isLive(run) });
-      } else if (cleanupChanged) {
-        const existingCard = $("centerBody")?.querySelector(".outcome-card");
-        if (existingCard && existingCard.parentNode) {
-          existingCard.replaceWith(buildOutcomeCard(run, Stage.trace));
-        } else {
-          renderCenterStage();
-        }
       }
       loadVideosForRun(run);
       renderHeaderAndInspector(true);
@@ -1266,7 +1255,7 @@
     if (!run.verifying && run.agent_message && !lines.some((l) => l.includes(run.agent_message))) {
       lines.push(run.agent_message);
     }
-    if (run.error && (!run.cleanup_failed || run.error !== run.cleanup_error) && !lines.some((l) => l.includes(run.error))) {
+    if (run.error && !lines.some((l) => l.includes(run.error))) {
       lines.push(run.error);
     }
     if (!lines.length && !isLive(run)) {
@@ -1284,19 +1273,12 @@
         verdictTag ? el("span", { class: "outcome-verdict-tag", text: verdictTag }) : null,
       ),
       buildVerificationBox(verification, run),
-      run.cleanup_failed
-        ? el("div", {
-            class: "notice error",
-            style: "margin:8px 0;",
-            text: `环境清理失败：${run.cleanup_error || "进程组未确认退出，请检查主机残留进程"}`,
-          })
-        : null,
       el("div", { class: "outcome-body" }, ...lines.map((l) => el("p", { text: l }))),
     );
 
     if (!run.id && Stage.launchLog) {
       card.append(el("pre", { class: "tp-code", text: Stage.launchLog }));
-    } else if (run.launch_id && (run.status === "failed" || run.status === "error" || run.cleanup_failed || isLive(run))) {
+    } else if (run.launch_id && (run.status === "failed" || run.status === "error" || isLive(run))) {
       card.append(el("div", { class: "outcome-foot" },
         el("button", {
           class: "tp-action-btn", type: "button",

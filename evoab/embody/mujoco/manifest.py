@@ -94,14 +94,12 @@ def load_profile(profile_id: str) -> Profile:
     def asset(value: Path) -> Path:
         filename = path.parent / value.expanduser()
         if not filename.is_file():
-            raise ValueError(f"Missing file: {value}")
+            raise ValueError(f"Missing file: {filename}")
         return filename.absolute()
 
     try:
         with path.open("rb") as stream:
             profile = Profile.model_validate(tomllib.load(stream))
-    except FileNotFoundError as error:
-        raise ValueError(f"{path.name}: profile file not found") from error
     except (OSError, ValueError) as error:
         raise ValueError(f"{path.name}: {error}") from error
     if profile.id != profile_id or len({t.id for t in profile.tasks}) != len(profile.tasks):
