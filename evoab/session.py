@@ -694,6 +694,7 @@ class Session:
                 model=args.model,
                 recipe=args.recipe_id,
             ):
+                environment = None if episode is None else episode.description.environment
                 self._agent_result = _run_agent(
                     self._agent,
                     prompt=assembly.build_prompt(args.instruction),
@@ -706,6 +707,7 @@ class Session:
                     should_stop=should_stop,
                     deadline=self._deadline,
                     on_abort=self._abort_active_work,
+                    environment=environment,
                 )
             if self._agent_result is not None and not self._agent_result.message:
                 if isinstance(episode.finish_request, dict) and episode.finish_request.get("summary"):
@@ -791,6 +793,8 @@ class Session:
                     role=role,
                     role_run=run_dir.name,
                 )
+                role_episode = assembly.integration_session.episode
+                role_environment = None if role_episode is None else role_episode.description.environment
                 result = _run_agent(
                     agent,
                     prompt=assembly.build_prompt(
@@ -809,6 +813,7 @@ class Session:
                     should_stop=should_stop,
                     deadline=self._deadline,
                     on_abort=self._abort_active_work,
+                    environment=role_environment,
                 )
         except Exception as error:  # noqa: BLE001 - a failed sub-run is a report, not a crashed episode.
             logger.exception("Role %s failed", role)

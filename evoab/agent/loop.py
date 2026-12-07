@@ -9,11 +9,9 @@ delegation, episode completion) is exposed as a tool in this unified loop.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import threading
 import time
 from collections.abc import Callable
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -21,29 +19,6 @@ from evoab.agent.contracts import AgentLaunch, AgentResult
 from evoab.agent.models.probe import probe_native_preset
 from evoab.records.artifacts.usage import llm_call_scope, sum_usages
 from evoab.runtime.correlation import execution_role
-
-
-def _consolidator(workspace: Path, registry):
-    """Transcript consolidator over run-local storage."""
-    from nanobot.agent.memory import Consolidator, MemoryStore
-    from nanobot.session.manager import SessionManager
-
-    workspace.mkdir(parents=True, exist_ok=True)
-    return Consolidator(
-        store=MemoryStore(workspace),
-        sessions=SessionManager(workspace),
-        build_messages=lambda history, current_message=None, **_: list(history),
-        get_tool_definitions=registry.get_definitions,
-    )
-
-
-def _scoped_compaction(fn, *, session_dir: Path | None, role: str, preset: str):
-    async def _wrapped(*args, **kwargs):
-        with llm_call_scope(session_dir, role=role, phase="compaction", preset=preset):
-            result = fn(*args, **kwargs)
-            return await result if inspect.isawaitable(result) else result
-
-    return _wrapped
 
 
 class NativeAgent:
@@ -119,6 +94,7 @@ class NativeAgent:
         should_stop: Callable[[], bool] | None = None,
         deadline: float | None = None,
         on_abort: Callable[[str], None] | None = None,
+        environment=None,
     ) -> AgentResult:
         """Run the unified tool-calling loop with only this role's enabled tools registered."""
         from nanobot.agent.runner import AgentRunner, AgentRunSpec
@@ -128,6 +104,7 @@ class NativeAgent:
         from nanobot.utils.llm_runtime import LLMRuntime
 
         from evoab.agent.calls import ImageInbox, RecordingHook, _LoopAborted, encode_model_image, robot_tools
+        from evoab.agent.context.tool_turn import ToolTurnContext, arm_control_frames, no_history_summary
         from evoab.agent.models.catalog import ModelClient
 
         resolved_role = role or self.role
@@ -168,7 +145,7 @@ class NativeAgent:
                 elapsed_s=0.0,
                 trace_format="native",
             )
-        client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort, prune_stale_images=True)
+        client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort)
         registry = ToolRegistry()
         inbox = ImageInbox()
         root = Path(session_dir or ".") / "agent"
@@ -207,9 +184,9 @@ class NativeAgent:
             ([{"role": "system", "content": prompt.system}] if prompt.system else [])
             + [{"role": "user", "content": user_blocks}]
         )
-        consolidator = _consolidator(root / "workspace", registry)
+        runner = AgentRunner()
+        runner.context_governor = ToolTurnContext(messages, arm_control_frames=arm_control_frames(environment))
         session_key = f"evoab:{root.parent.name}"
-        definitions = registry.get_definitions()
         spec = AgentRunSpec(
             initial_messages=messages,
             tools=registry,
@@ -223,30 +200,7 @@ class NativeAgent:
             session_key=session_key,
             injection_callback=inbox.drain,
             events=EventSink(publish=hook.observe_runner_event, accepts_type=hook.accepts_runner_event),
-            consolidate_history=_scoped_compaction(
-                partial(
-                    consolidator.summarize_transcript,
-                    runtime=runtime,
-                    session_key=session_key,
-                    tools=definitions,
-                    persist=False,
-                ),
-                session_dir=call_dir,
-                role=resolved_role,
-                preset=self.preset,
-            ),
-            consolidate_provider_compaction=_scoped_compaction(
-                partial(
-                    consolidator.summarize_provider_compaction,
-                    runtime=runtime,
-                    session_key=session_key,
-                    tools=definitions,
-                    persist=False,
-                ),
-                session_dir=call_dir,
-                role=resolved_role,
-                preset=self.preset,
-            ),
+            consolidate_history=no_history_summary,
         )
         hook.bind_spec(spec)
 
@@ -263,7 +217,7 @@ class NativeAgent:
                     observe_attempt=hook.observe_model_attempt,
                 ),
             ):
-                return await AgentRunner().run(spec)
+                return await runner.run(spec)
 
         observer = hook.observe_event
         if event_bus is not None:
