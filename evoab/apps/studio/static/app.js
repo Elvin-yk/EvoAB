@@ -498,7 +498,6 @@ const S = {
     seed: null,
     robotSimProfileId: null,
     robotSimTaskId: null,
-    robotTaskQuery: "",
     externalRobot: null, // { robot, backend, integration, physical, url, info }
     externalForm: { robot: null, backend: null, url: "", customUrl: false, error: null, probing: false },
     method: "agent",
@@ -1473,6 +1472,230 @@ function syncExternalForm(robots) {
   return entry;
 }
 
+function copyText(text, okMessage = "已复制到剪贴板") {
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(okMessage)).catch(() => toast(text));
+  } else {
+    toast(text);
+  }
+}
+
+async function refreshRobotSimsCatalog(triggerBtn = null) {
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    S.config = await api("/api/config");
+    const nextSims = validRobotSims();
+    if (nextSims.length) {
+      const cur = nextSims.find((p) => p.id === S.draft.robotSimProfileId) || nextSims[0];
+      const curTask = cur.tasks.find((t) => t.id === S.draft.robotSimTaskId) || cur.tasks[0];
+      selectRobotSim(cur, curTask, { overwriteInstruction: !S.draft.instructions.sim.trim() });
+      const totalTasks = nextSims.reduce((sum, p) => sum + (p.tasks?.length || 0), 0);
+      toast(`已刷新：${nextSims.length} 台机器人 · ${totalTasks} 个任务场景`);
+    } else {
+      S.draft.robotSimProfileId = null;
+      S.draft.robotSimTaskId = null;
+      toast("已刷新，暂未发现可用的机器人仿真配置");
+    }
+    renderSidebar();
+    renderNewRun();
+  } catch (err) {
+    toast(`刷新失败：${err.message}`, true);
+    if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
+  }
+}
+
+function openSearchableSelectPopover(anchor, {
+  title,
+  items,
+  currentId,
+  onPick,
+  searchPlaceholder = "搜索…",
+  alwaysSearch = false,
+  footerActions = [],
+  minWidth = 340,
+}) {
+  anchor.classList.add("focused");
+  const rect = anchor.getBoundingClientRect();
+  const popWidth = Math.min(Math.max(Math.round(rect.width), minWidth), window.innerWidth - 28);
+  const showSearch = alwaysSearch || items.length >= 5;
+
+  showPopover(anchor, (pop, close) => {
+    pop.append(el("div", { class: "pop-title", text: title }));
+    let query = "";
+    const list = el("div", { class: "pop-list rp-pop-list" });
+
+    const renderItems = () => {
+      const q = query.trim().toLowerCase();
+      const filtered = q
+        ? items.filter((it) =>
+            String(it.title || "").toLowerCase().includes(q)
+            || String(it.sub || "").toLowerCase().includes(q)
+            || String(it.searchText || it.id || "").toLowerCase().includes(q))
+        : items;
+      if (!filtered.length) {
+        put(list, el("div", { class: "sb-empty", text: "没有匹配项，请尝试其他关键词" }));
+        return;
+      }
+      put(list, ...filtered.map((it) => {
+        const isSel = it.id === currentId;
+        return el("button", {
+          class: `pop-item${isSel ? " active" : ""}`,
+          type: "button",
+          onclick: () => { close(); onPick(it.id); },
+        },
+          el("div", { class: "pop-item-main" },
+            el("span", { class: "pop-item-title", text: it.title }),
+            it.sub ? el("span", { class: "pop-item-sub", text: it.sub }) : null,
+          ),
+          el("div", { class: "rp-pop-right" },
+            it.tag ? el("span", { class: "pop-item-tag", text: it.tag }) : null,
+            isSel ? el("span", { class: "rp-pop-check", "aria-hidden": "true" }, ico("check")) : null,
+          ),
+        );
+      }));
+    };
+
+    if (showSearch) {
+      const searchInput = el("input", {
+        class: "pop-search",
+        type: "search",
+        placeholder: searchPlaceholder,
+        oninput: (e) => { query = e.target.value; renderItems(); },
+      });
+      pop.append(searchInput);
+      setTimeout(() => searchInput.focus(), 10);
+    }
+
+    renderItems();
+    pop.append(list);
+
+    if (footerActions.length) {
+      pop.append(el("div", { class: "pop-foot" }, ...footerActions.map((a) => el("button", {
+        class: "pop-action",
+        type: "button",
+        onclick: () => { close(); a.onClick(); },
+        text: a.label,
+      }))));
+    }
+  }, {
+    width: popWidth,
+    maxHeight: 460,
+    onClose: () => anchor.classList.remove("focused"),
+  });
+}
+
+function openRobotSimGuideModal() {
+  const snippet = `[[tasks]]
+id = "sort_cups"
+title = "分拣红蓝杯子"
+scene_xml = "~/my_robot/scenes/sort_cups.xml"
+instruction = "Pick up the red cup and place it onto the tray."
+max_steps = 800
+# evaluator = "eval_hooks.py:check_sort"  # 可选；不填则由视觉验证或人工回放判定`;
+
+  const docRows = [
+    {
+      title: "接入规范文档（完整字段与资产要求）",
+      path: "docs/guide.md",
+      section: "章节：Launch a user-configured MuJoCo scene",
+      desc: "详细说明机器人关节、驱动器、末端控制点、夹爪、相机、场景 XML 及可选判定函数的标准约定。",
+    },
+    {
+      title: "标准配置示例（可直接复制修改）",
+      path: "examples/robot_sim/openarm_debug.toml",
+      section: null,
+      desc: "完整的机器人与多任务配置样例，照此替换你的模型路径、关节名称与任务列表即可接入新机器人。",
+    },
+    {
+      title: "自定义物理判定模板（可选）",
+      path: "examples/robot_sim/eval_hooks.py",
+      section: null,
+      desc: "需要按物理位置/姿态自动判分时参考；不配置也可以正常试跑，由视觉验证或人工看回放确认结果。",
+    },
+  ];
+
+  openModal({
+    title: "接入新机器人与自定义任务指南",
+    render: (body, _tabs, close) => {
+      put(body,
+        el("div", { class: "guide-intro" },
+          el("div", {
+            text: "EvoAB 负责自动启动仿真、调用 AI 模型并保存多视角回放；机器人模型和自定义任务场景由你在仿真主机上按标准规范配置，放入配置目录后点「刷新」，新机器人与新任务就会自动出现在下拉菜单中。",
+          }),
+        ),
+        el("div", { class: "guide-steps" },
+          el("div", { class: "guide-step" },
+            el("span", { class: "guide-step-num", text: "1" }),
+            el("div", { class: "guide-step-body" },
+              el("div", { class: "guide-step-title", text: "准备机器人模型与任务场景" }),
+              el("div", { class: "guide-step-desc", text: "在仿真主机准备好机器人 MJCF/XML，以及每个任务对应的场景 XML（桌面、目标物体、碰撞体与初始摆放）。" }),
+            ),
+          ),
+          el("div", { class: "guide-step" },
+            el("span", { class: "guide-step-num", text: "2" }),
+            el("div", { class: "guide-step-body" },
+              el("div", { class: "guide-step-title", text: "放入配置文件到主机目录" }),
+              el("div", { class: "guide-step-desc", text: "每个机器人放一份 .toml 文件（文件名与配置中的 id 一致），可同时支持多台机器人与任意数量的任务场景：" }),
+              el("div", { class: "rp-path-bar guide-path-bar" },
+                el("code", { text: "~/.config/evoab/robots/<robot_id>.toml" }),
+                el("button", {
+                  class: "chip-btn",
+                  type: "button",
+                  onclick: () => copyText("~/.config/evoab/robots/", "已复制配置目录路径"),
+                }, ico("copy"), el("span", { text: "复制目录" })),
+              ),
+            ),
+          ),
+          el("div", { class: "guide-step" },
+            el("span", { class: "guide-step-num", text: "3" }),
+            el("div", { class: "guide-step-body" },
+              el("div", { class: "guide-step-title", text: "回到 Dashboard 点「刷新」即刻可用" }),
+              el("div", { class: "guide-step-desc", text: "无需重启服务或修改代码，点击卡片右上角「刷新」即可在「机器人」和「任务场景」下拉菜单中选中试跑。" }),
+            ),
+          ),
+        ),
+        el("div", { class: "guide-section" },
+          el("div", { class: "guide-sec-title", text: "参考文档与示例文件" }),
+          el("div", { class: "guide-doc-list" }, ...docRows.map((d) => el("div", { class: "guide-doc-card" },
+            el("div", { class: "guide-doc-main" },
+              el("div", { class: "guide-doc-top" },
+                el("span", { class: "guide-doc-title", text: d.title }),
+                d.section ? el("span", { class: "scene-preview-tag", text: d.section }) : null,
+              ),
+              el("code", { class: "guide-doc-path", text: d.path }),
+              el("div", { class: "guide-doc-desc", text: d.desc }),
+            ),
+            el("button", {
+              class: "chip-btn",
+              type: "button",
+              onclick: () => copyText(d.path, `已复制 ${d.path}`),
+            }, ico("copy"), el("span", { text: "复制路径" })),
+          ))),
+        ),
+        el("div", { class: "guide-section" },
+          el("div", { class: "guide-sec-head" },
+            el("span", { class: "guide-sec-title", text: "快速新增一个任务场景（在已有 .toml 末尾追加）" }),
+            el("button", {
+              class: "text-link",
+              type: "button",
+              onclick: () => copyText(snippet, "已复制任务配置片段"),
+            }, ico("copy"), el("span", { text: "复制片段" })),
+          ),
+          el("pre", { class: "modal-pre", text: snippet }),
+        ),
+        el("div", { class: "modal-actions" },
+          el("button", {
+            class: "chip-btn",
+            type: "button",
+            onclick: () => { close(); refreshRobotSimsCatalog(); },
+          }, ico("refresh"), el("span", { text: "立即刷新列表" })),
+          el("button", { class: "chip-btn primary", type: "button", onclick: close, text: "知道了" }),
+        ),
+      );
+    },
+  });
+}
+
 function buildRobotDebugPanel({ onSetInstruction }) {
   const subMode = S.draft.robotSubMode === "external" ? "external" : "sim";
   const profiles = validRobotSims();
@@ -1482,35 +1705,21 @@ function buildRobotDebugPanel({ onSetInstruction }) {
   const panel = el("div", { class: "robot-panel" });
 
   // Sub-mode switcher header (仿真试跑 vs 连接真机)
-  const refreshBtn = subMode === "sim"
-    ? el("button", {
-        class: "rp-icon-action",
-        type: "button",
-        title: "重新扫描仿真主机上的机器人配置目录",
-        onclick: async (e) => {
-          const btn = e.currentTarget;
-          btn.disabled = true;
-          try {
-            S.config = await api("/api/config");
-            const nextSims = validRobotSims();
-            if (nextSims.length) {
-              const cur = nextSims.find((p) => p.id === S.draft.robotSimProfileId) || nextSims[0];
-              const curTask = cur.tasks.find((t) => t.id === S.draft.robotSimTaskId) || cur.tasks[0];
-              selectRobotSim(cur, curTask, { overwriteInstruction: !S.draft.instructions.sim.trim() });
-              toast(`已刷新，发现 ${nextSims.length} 个机器人配置`);
-            } else {
-              S.draft.robotSimProfileId = null;
-              S.draft.robotSimTaskId = null;
-              toast("已刷新，暂未发现可用的机器人仿真配置");
-            }
-            renderSidebar();
-            renderNewRun();
-          } catch (err) {
-            toast(`刷新失败：${err.message}`, true);
-            btn.disabled = false;
-          }
-        },
-      }, ico("refresh"), el("span", { text: "刷新" }))
+  const headRight = subMode === "sim"
+    ? el("div", { class: "rp-head-actions" },
+        el("button", {
+          class: "rp-icon-action",
+          type: "button",
+          title: "查看如何接入新机器人与创建自定义任务场景",
+          onclick: openRobotSimGuideModal,
+        }, ico("doc"), el("span", { text: "接入指南" })),
+        el("button", {
+          class: "rp-icon-action",
+          type: "button",
+          title: "重新扫描仿真主机配置目录（~/.config/evoab/robots/）",
+          onclick: (e) => refreshRobotSimsCatalog(e.currentTarget),
+        }, ico("refresh"), el("span", { text: "刷新" })),
+      )
     : (S.draft.externalRobot
       ? el("span", { class: "rp-live-badge" }, el("span", { class: "rp-live-dot" }), el("span", { text: "已连接" }))
       : null);
@@ -1547,7 +1756,7 @@ function buildRobotDebugPanel({ onSetInstruction }) {
         S.draft.externalRobot ? el("span", { class: "rp-subtab-dot" }) : null,
       ),
     ),
-    refreshBtn,
+    headRight,
   ));
 
   const content = el("div", { class: "rp-body" });
@@ -1556,31 +1765,27 @@ function buildRobotDebugPanel({ onSetInstruction }) {
   // ── Sub-mode A: Managed local robot simulation ──
   if (subMode === "sim") {
     if (!profiles.length) {
-      const copyPathBtn = el("button", {
-        class: "chip-btn",
-        type: "button",
-        onclick: async () => {
-          try {
-            await navigator.clipboard.writeText("~/.config/evoab/robots/");
-            toast("已复制配置目录路径");
-          } catch {
-            toast("~/.config/evoab/robots/");
-          }
-        },
-      }, ico("copy"), el("span", { text: "复制路径" }));
-
       content.append(el("div", { class: "rp-empty" },
         el("div", { class: "rp-empty-title", text: "还没有接入机器人仿真配置" }),
         el("div", {
           class: "rp-empty-desc",
-          text: "把机器人的配置文件放入仿真主机目录后，点击右上角「刷新」即可直接选择场景试跑，仿真会自动启动并在结束后关闭。",
+          text: "机器人模型与自定义任务场景由你在仿真主机按规范配置。将 .toml 配置文件放入目录后点击「刷新」，即可在这里的下拉菜单中选择并自动启停仿真。",
         }),
         el("div", { class: "rp-path-bar" },
           el("code", { text: "~/.config/evoab/robots/" }),
-          copyPathBtn,
+          el("button", {
+            class: "chip-btn",
+            type: "button",
+            onclick: () => copyText("~/.config/evoab/robots/", "已复制配置目录路径"),
+          }, ico("copy"), el("span", { text: "复制路径" })),
         ),
-        el("div", { class: "rp-empty-tip", text: "配置示例见仓库 examples/robot_sim/openarm_debug.toml" }),
+        el("div", { class: "rp-empty-tip", text: "参考文档：docs/guide.md（Launch a user-configured MuJoCo scene）· 示例：examples/robot_sim/openarm_debug.toml" }),
         el("div", { class: "rp-empty-actions" },
+          el("button", {
+            class: "chip-btn primary",
+            type: "button",
+            onclick: openRobotSimGuideModal,
+          }, ico("doc"), el("span", { text: "查看接入指南与示例" })),
           el("button", {
             class: "chip-btn",
             type: "button",
@@ -1598,109 +1803,121 @@ function buildRobotDebugPanel({ onSetInstruction }) {
     }
 
     const { profile, task } = resolveRobotSim();
+    const tasks = profile.tasks || [];
     const camNames = (profile.cameras || []).map((c, i) => cameraLabel(c, i));
-    const camSummary = camNames.length ? `${camNames.length} 路视角` : "";
-    const camTitle = camNames.length ? `相机视角：${camNames.join("、")}` : "";
 
-    if (profiles.length === 1) {
-      content.append(el("div", { class: "rp-robot-bar" },
-        el("div", { class: "rp-robot-id" },
-          el("div", { class: "rp-robot-emblem" }, ico("robot")),
-          el("div", { class: "rp-robot-titles" },
-            el("span", { class: "rp-robot-name", text: profile.title }),
-            el("span", { class: "rp-robot-meta", title: camTitle, text: [robotDisplayName(profile.robot), camNames.join(" · ")].filter(Boolean).join(" · ") }),
-          ),
+    const openRobotPicker = (anchor) => {
+      openSearchableSelectPopover(anchor, {
+        title: `选择机器人（共 ${profiles.length} 台）`,
+        searchPlaceholder: "搜索机器人名称…",
+        alwaysSearch: true,
+        currentId: profile.id,
+        items: profiles.map((p) => {
+          const pCams = (p.cameras || []).map((c, i) => cameraLabel(c, i));
+          return {
+            id: p.id,
+            title: p.title,
+            sub: [robotDisplayName(p.robot), pCams.join(" · ")].filter(Boolean).join(" · "),
+            tag: `${p.tasks.length} 个场景`,
+            searchText: `${p.id} ${p.title} ${p.robot}`,
+          };
+        }),
+        onPick: (profileId) => {
+          const picked = profiles.find((p) => p.id === profileId);
+          if (!picked || picked.id === profile.id) return;
+          selectRobotSim(picked, picked.tasks[0], { overwriteInstruction: true });
+          renderNewRun();
+        },
+        footerActions: [
+          { label: "+ 如何接入新机器人？查看接入指南…", onClick: openRobotSimGuideModal },
+          { label: "↻ 重新扫描主机配置目录", onClick: () => refreshRobotSimsCatalog() },
+        ],
+      });
+    };
+
+    const openTaskPicker = (anchor) => {
+      openSearchableSelectPopover(anchor, {
+        title: `${profile.title} · 选择任务场景（共 ${tasks.length} 个）`,
+        searchPlaceholder: "搜索任务名称或指令关键词…",
+        alwaysSearch: true,
+        minWidth: 380,
+        currentId: task?.id || null,
+        items: tasks.map((t) => ({
+          id: t.id,
+          title: t.title,
+          sub: t.instruction,
+          tag: t.max_steps ? `${t.max_steps} 步` : null,
+          searchText: `${t.id} ${t.title} ${t.instruction}`,
+        })),
+        onPick: (taskId) => {
+          const picked = tasks.find((t) => t.id === taskId);
+          if (!picked) return;
+          if (picked.id === task?.id) {
+            if (!getDraftInstruction().trim() && picked.instruction) onSetInstruction(picked.instruction);
+            return;
+          }
+          selectRobotSim(profile, picked, { overwriteInstruction: true });
+          renderNewRun();
+        },
+        footerActions: [
+          { label: "+ 如何新增自定义任务场景？查看接入指南…", onClick: openRobotSimGuideModal },
+        ],
+      });
+    };
+
+    const robotSelectBtn = el("button", {
+      class: "rp-select-btn",
+      type: "button",
+      "aria-haspopup": "listbox",
+      onclick: (e) => openRobotPicker(e.currentTarget),
+    },
+      el("span", { class: "rp-select-ico" }, ico("robot")),
+      el("span", { class: "rp-select-main" },
+        el("span", { class: "rp-select-val", text: profile.title }),
+      ),
+      el("span", { class: "rp-select-count", text: `${profiles.length} 台` }),
+      el("span", { class: "rp-select-chev" }, ico("chevDown")),
+    );
+
+    const taskSelectBtn = el("button", {
+      class: "rp-select-btn",
+      type: "button",
+      "aria-haspopup": "listbox",
+      onclick: (e) => openTaskPicker(e.currentTarget),
+    },
+      el("span", { class: "rp-select-ico" }, ico("map")),
+      el("span", { class: "rp-select-main" },
+        el("span", { class: "rp-select-val", text: task ? task.title : "请选择任务场景" }),
+      ),
+      el("span", { class: "rp-select-count", text: `${tasks.length} 个` }),
+      el("span", { class: "rp-select-chev" }, ico("chevDown")),
+    );
+
+    content.append(
+      el("div", { class: "rp-select-grid" },
+        el("div", { class: "rp-select-field" },
+          el("span", { class: "rp-field-label", text: "机器人" }),
+          robotSelectBtn,
+        ),
+        el("div", { class: "rp-select-field" },
+          el("span", { class: "rp-field-label", text: "任务场景" }),
+          taskSelectBtn,
+        ),
+      ),
+      el("div", { class: "rp-summary-bar" },
+        el("div", { class: "rp-summary-meta" },
+          el("span", { text: robotDisplayName(profile.robot) }),
+          camNames.length ? el("span", { class: "rp-dot-sep", text: "·" }) : null,
+          camNames.length ? el("span", { text: camNames.join(" / ") }) : null,
+          task?.max_steps ? el("span", { class: "rp-dot-sep", text: "·" }) : null,
+          task?.max_steps ? el("span", { text: `上限 ${task.max_steps} 步` }) : null,
         ),
         el("span", { class: "rp-auto-pill", text: "自动启停" }),
-      ));
-    } else {
-      content.append(el("div", { class: "rp-robot-picker" },
-        el("div", { class: "rp-sec-head" },
-          el("span", { class: "rp-sec-label", text: "选择机器人" }),
-          el("span", { class: "rp-sec-meta", title: camTitle, text: [camSummary, "自动启停"].filter(Boolean).join(" · ") }),
-        ),
-        el("div", { class: "rp-chip-row" }, ...profiles.map((p) => el("button", {
-          class: `rp-choice-chip${p.id === profile.id ? " active" : ""}`,
-          type: "button",
-          onclick: () => {
-            if (p.id === profile.id) return;
-            S.draft.robotTaskQuery = "";
-            selectRobotSim(p, p.tasks[0], { overwriteInstruction: true });
-            renderNewRun();
-          },
-        },
-          el("span", { text: p.title }),
-          el("span", { class: "rp-choice-count", text: `${p.tasks.length}` }),
-        ))),
-      ));
-    }
-
-    // Task selector cards
-    const tasks = profile.tasks || [];
-    const manyTasks = tasks.length > 6;
-    const taskGrid = el("div", {
-      class: `rp-task-grid${tasks.length === 1 ? " single" : ""}${manyTasks ? " scrollable" : ""}`,
-    });
-
-    const paintTaskCards = (queryText = "") => {
-      const q = queryText.trim().toLowerCase();
-      const visible = q
-        ? tasks.filter((t) =>
-            String(t.title || "").toLowerCase().includes(q)
-            || String(t.instruction || "").toLowerCase().includes(q)
-            || String(t.id || "").toLowerCase().includes(q))
-        : tasks;
-      if (!visible.length) {
-        put(taskGrid, el("div", { class: "rp-task-empty", text: "没有匹配的任务场景" }));
-        return;
-      }
-      put(taskGrid, ...visible.map((t) => {
-        const isSel = task && t.id === task.id;
-        return el("button", {
-          class: `rp-task-card${isSel ? " active" : ""}`,
-          type: "button",
-          title: t.max_steps ? `最多 ${t.max_steps} 步 · ${t.instruction}` : t.instruction,
-          onclick: () => {
-            if (isSel) {
-              if (!getDraftInstruction().trim() && t.instruction) {
-                onSetInstruction(t.instruction);
-              }
-              return;
-            }
-            selectRobotSim(profile, t, { overwriteInstruction: true });
-            renderNewRun();
-          },
-        },
-          el("div", { class: "rp-task-top" },
-            el("span", { class: "rp-task-title", text: t.title }),
-            el("span", { class: `rp-task-check${isSel ? " active" : ""}`, "aria-hidden": "true" },
-              isSel ? ico("check") : null),
-          ),
-          el("div", { class: "rp-task-desc", text: t.instruction }),
-        );
-      }));
-    };
-    paintTaskCards(S.draft.robotTaskQuery);
-
-    const secHead = el("div", { class: "rp-sec-head" },
-      el("span", { class: "rp-sec-label", text: `选择任务场景（${tasks.length}）` }),
-      manyTasks
-        ? el("input", {
-            class: "rp-task-search",
-            type: "search",
-            value: S.draft.robotTaskQuery,
-            placeholder: "筛选场景…",
-            oninput: (e) => {
-              S.draft.robotTaskQuery = e.target.value;
-              paintTaskCards(S.draft.robotTaskQuery);
-            },
-          })
-        : null,
+      ),
     );
-    content.append(el("div", { class: "rp-tasks-section" }, secHead, taskGrid));
 
     if (errors.length) {
-      const errWrap = el("div", { class: "rp-err-collapse" },
+      content.append(el("div", { class: "rp-err-collapse" },
         el("button", {
           class: "text-link rp-err-toggle",
           type: "button",
@@ -1711,9 +1928,22 @@ function buildRobotDebugPanel({ onSetInstruction }) {
           ? el("div", { class: "rp-err-list" }, ...errors.map((r) =>
               el("div", { class: "notice error", text: `${r.id} · ${r.error}` })))
           : null,
-      );
-      content.append(errWrap);
+      ));
     }
+
+    panel.append(el("div", { class: "rp-guide-bar" },
+      el("span", { class: "rp-guide-text" },
+        "机器人与任务场景由你在仿真主机自行配置后自动显示；新增请参考 ",
+        el("code", { text: "docs/guide.md" }),
+        " 并点「刷新」",
+      ),
+      el("button", {
+        class: "rp-guide-link",
+        type: "button",
+        onclick: openRobotSimGuideModal,
+        text: "查看接入指南 →",
+      }),
+    ));
     return panel;
   }
 
@@ -1779,8 +2009,8 @@ function buildRobotDebugPanel({ onSetInstruction }) {
   const form = S.draft.externalForm;
   const robotNames = [...new Set(robots.map((r) => r.robot))];
   const extWrap = el("div", { class: "rp-ext-form" });
-  const robotChipRow = el("div", { class: "rp-chip-row" });
-  const backendSection = el("div", { class: "rp-ext-group" });
+  const robotBtnSlot = el("div");
+  const backendBtnSlot = el("div");
   const urlInput = el("input", {
     class: "field-input",
     type: "url",
@@ -1854,42 +2084,70 @@ function buildRobotDebugPanel({ onSetInstruction }) {
     const entry = selectedEntry();
     const backends = sortedRobotBackends(robots, form.robot);
 
-    put(robotChipRow, ...robotNames.map((name) => el("button", {
-      class: `rp-choice-chip${form.robot === name ? " active" : ""}`,
+    put(robotBtnSlot, el("button", {
+      class: "rp-select-btn",
       type: "button",
-      onclick: () => {
-        if (form.robot === name) return;
-        form.robot = name;
-        const nextBackends = sortedRobotBackends(robots, name);
-        form.backend = nextBackends[0].backend;
-        if (!form.customUrl) form.url = nextBackends[0].default_url;
-        form.error = null;
-        paintExtControls();
-      },
-      text: robotDisplayName(name),
-    })));
+      "aria-haspopup": "listbox",
+      onclick: (e) => openSearchableSelectPopover(e.currentTarget, {
+        title: `选择机器人（共 ${robotNames.length} 款）`,
+        searchPlaceholder: "搜索机器人…",
+        currentId: form.robot,
+        items: robotNames.map((name) => {
+          const list = sortedRobotBackends(robots, name);
+          return {
+            id: name,
+            title: robotDisplayName(name),
+            sub: list.map((b) => backendDisplayName(b.backend, b.physical)).join(" · "),
+            searchText: `${name} ${robotDisplayName(name)}`,
+          };
+        }),
+        onPick: (name) => {
+          if (form.robot === name) return;
+          form.robot = name;
+          const nextBackends = sortedRobotBackends(robots, name);
+          form.backend = nextBackends[0].backend;
+          if (!form.customUrl) form.url = nextBackends[0].default_url;
+          form.error = null;
+          paintExtControls();
+        },
+      }),
+    },
+      el("span", { class: "rp-select-ico" }, ico("robot")),
+      el("span", { class: "rp-select-main" },
+        el("span", { class: "rp-select-val", text: robotDisplayName(form.robot) }),
+      ),
+      el("span", { class: "rp-select-chev" }, ico("chevDown")),
+    ));
 
-    if (backends.length > 1) {
-      backendSection.hidden = false;
-      put(backendSection,
-        el("span", { class: "rp-field-label", text: "连接方式" }),
-        el("div", { class: "rp-chip-row" }, ...backends.map((b) => el("button", {
-          class: `rp-choice-chip${form.backend === b.backend ? " active" : ""}`,
-          type: "button",
-          onclick: () => {
-            if (form.backend === b.backend) return;
-            form.backend = b.backend;
-            if (!form.customUrl) form.url = b.default_url;
-            form.error = null;
-            paintExtControls();
-          },
-          text: backendDisplayName(b.backend, b.physical),
-        }))),
-      );
-    } else {
-      backendSection.hidden = true;
-      put(backendSection);
-    }
+    put(backendBtnSlot, el("button", {
+      class: "rp-select-btn",
+      type: "button",
+      disabled: backends.length <= 1,
+      "aria-haspopup": "listbox",
+      onclick: (e) => openSearchableSelectPopover(e.currentTarget, {
+        title: "选择连接方式",
+        currentId: form.backend,
+        items: backends.map((b) => ({
+          id: b.backend,
+          title: backendDisplayName(b.backend, b.physical),
+          sub: `默认地址 ${b.default_url}`,
+        })),
+        onPick: (backend) => {
+          const picked = backends.find((b) => b.backend === backend);
+          if (!picked || form.backend === backend) return;
+          form.backend = picked.backend;
+          if (!form.customUrl) form.url = picked.default_url;
+          form.error = null;
+          paintExtControls();
+        },
+      }),
+    },
+      el("span", { class: "rp-select-ico" }, ico("plug")),
+      el("span", { class: "rp-select-main" },
+        el("span", { class: "rp-select-val", text: backendDisplayName(entry.backend, entry.physical) }),
+      ),
+      backends.length > 1 ? el("span", { class: "rp-select-chev" }, ico("chevDown")) : null,
+    ));
 
     urlInput.placeholder = entry.default_url;
     if (!form.customUrl) {
@@ -1906,11 +2164,16 @@ function buildRobotDebugPanel({ onSetInstruction }) {
   paintExtControls();
 
   extWrap.append(
-    el("div", { class: "rp-ext-group" },
-      el("span", { class: "rp-field-label", text: "选择机器人" }),
-      robotChipRow,
+    el("div", { class: "rp-select-grid" },
+      el("div", { class: "rp-select-field" },
+        el("span", { class: "rp-field-label", text: "机器人" }),
+        robotBtnSlot,
+      ),
+      el("div", { class: "rp-select-field" },
+        el("span", { class: "rp-field-label", text: "连接方式" }),
+        backendBtnSlot,
+      ),
     ),
-    backendSection,
     el("div", { class: "rp-ext-group" },
       el("span", { class: "rp-field-label", text: "服务地址" }),
       el("div", { class: "rp-url-row" }, urlInput, connectBtn),

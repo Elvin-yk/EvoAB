@@ -220,14 +220,14 @@ Its task outcome is unverified unless a matching evaluation is available.
 
 ### Launch a user-configured MuJoCo scene
 
-In Studio, switch to **真机调试 → 仿真试跑**, pick a robot and task card, and
-click **开始试跑**. The Studio host starts a fresh loopback service with the
-profile's interpreter. The ordinary agent sees camera observations and uses its
-selected tools. The run directory contains `service.log`, native artifacts
-under `environment/`, and the supervisor and deployment records. Stopping the
-run also stops its service. Docker benchmarks live in the separate **标准评测集**
-tab. For an operator-managed robot or manual simulator service, switch to
-**真机调试 → 连接真机**.
+In Studio, switch to **真机调试 → 仿真试跑**, pick a robot and task from the
+dropdowns, and click **开始试跑**. The Studio host starts a fresh loopback
+service with the profile's interpreter. The ordinary agent sees camera
+observations and uses its selected tools. The run directory contains
+`service.log`, native artifacts under `environment/`, and the supervisor and
+deployment records. Stopping the run also stops its service. Docker benchmarks
+live in the separate **标准评测集** tab. For an operator-managed robot or manual
+simulator service, switch to **真机调试 → 连接真机**.
 
 Install profiles in `~/.config/evoab/robots/<id>.toml` on the simulation host
 (`$EVOAB_CONFIG_DIR/robots` when set). Refresh Studio after editing a profile.
