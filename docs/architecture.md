@@ -17,7 +17,7 @@ method as a **recipe** over them:
 | Policies | A VLA/WAM or other policy as one callable tool, or none | `hybrid` capability (`actor_act`) |
 | Roles | One agent, or roles that delegate to each other | `delegate` capability |
 | Experience | Programs carried across episodes | `loop.episodes.carry: [programs]` (RAX) |
-| Context | Fixed initial prompt, in-place `robot_state` / `located_objects` slots, and latest tool turn | per role |
+| Context | Fixed initial prompt, in-place `robot_state` / `located_objects` / `working_memory` slots, and latest tool turn | per role |
 
 If a paper does not fit, the missing tool capability is added to EvoAB rather than
 special-cased in the method.
@@ -127,12 +127,16 @@ checked against:
 - **Context**: each tool-calling request sends the fixed initial prompt
   (instructions, task, and any initial observation), a maintained state block
   containing in-place updated `robot_state` (embodiment-adaptive `arms`,
-  optional `base` and `torso`) and per-object `located_objects` (keyed by
-  `locate`'s `target`), plus only the latest assistant tool-call batch, its
-  receipts, and its images. Both slots start absent, persist across compacted
-  turns, and update monotonically by `state_version` (or live `measured_at`) so
-  historical lookups or failed calls never roll them back. Full round history is
-  still recorded on disk for replay.
+  optional `base` and `torso`), per-object `located_objects` (keyed by
+  `locate`'s `target`), and bounded text-only `working_memory` (for loaded
+  skills, continuous `write_code`/`run_code` workspace state, `delegate_<role>`
+  reports, `check_move_feasibility`/failure diagnostics, and custom `@tool`
+  receipts), plus only the latest assistant tool-call batch, its receipts, and
+  its images. All slots start absent (pure visual closed-loop runs omit
+  `working_memory`), persist across compacted turns, and `robot_state` /
+  `located_objects` update monotonically by `(state_version, measured_at)` so
+  historical lookups, unversioned updates, or failed calls never roll them back.
+  Full round history is still recorded on disk for replay.
 - **Loops**: single episode, or an episode sequence that carries programs.
 
 Perception: `locate` uses SAM3 when the recipe enables `segmentation` (the run
@@ -307,6 +311,7 @@ before solving.
 ```bash
 python scripts/validation/recipe_composition.py     # recipes, roles, experience, write_code/run_code, move_chunk
 python scripts/validation/tool_composition.py       # tool schemas, visibility, 3-layer prompts, startup ordering
+python scripts/validation/tool_context.py           # bounded tool-turn context, maintained slots, locate.target validation
 python scripts/validation/robot_kinematics.py       # simulator-free serial IK and sampled artifact mirroring
 python scripts/validation/body_motion.py            # body tools and receipts; set H1_NATIVE_ROOT for MuJoCo limit checks
 python scripts/validation/calvin_actor.py           # CALVIN Hybrid execution against fixture services

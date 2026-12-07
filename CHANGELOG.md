@@ -3,12 +3,22 @@
 ## Unreleased
 
 - Bound tool-calling agent requests to the fixed initial prompt, an in-place
-  maintained state block (`robot_state` adapted to the connected embodiment plus
-  per-object `located_objects` keyed by `locate`'s new `target` argument), and
-  only the most recent tool turn (including parallel calls, receipts, and
-  images). State slots start absent, persist across turns without duplicating
-  earlier state history, and update monotonically by `state_version` or live
-  `measured_at`. Full transcripts are still recorded for replay.
+  maintained state block (`robot_state` adapted to the connected embodiment,
+  per-object `located_objects` keyed by `locate`'s `target` argument, and
+  bounded text-only `working_memory` for skills, `write_code`/`run_code`
+  workspace state, `delegate_<role>` reports, `check_move_feasibility` /
+  failure diagnostics, and custom `@tool` receipts), and only the most recent
+  tool turn (including parallel calls, receipts, and images). Supports both
+  default and `style: compact` (`result_view` / `state_view`) payloads, omits
+  redundant top-level `"frame": "world"` from `robot_state` in favor of each
+  arm's `control_frame`, emits `state_version` and `step` in `get_robot_status`
+  for unified monotonic anti-rollback across mixed live/recorded state reads,
+  and requires `target` for `locate(method="pixels"|"triangulate")` even when
+  segmentation is enabled. Full transcripts are still recorded for replay.
+  - Removed the superseded `WatermarkedImagePruner`, `prune_stale_images`,
+    `ModelClient(..., prune_stale_images=...)`, `make_provider(..., image_pruner=...)`,
+    and `_scoped_compaction` paths now that `ToolTurnContext` bounds images and
+    context directly at the context-governor layer.
 
 - Fixed-base MuJoCo preview and execution both reject out-of-workspace starts.
   Standalone replay reads sampled camera frames from the client run directory.

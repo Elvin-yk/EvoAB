@@ -11,6 +11,46 @@ from nanobot.providers.base import ProviderCallContext
 
 Message = dict[str, Any]
 
+_MAINTAINED_SLOT_KEYS = frozenset({"robot_state", "located_objects", "working_memory"})
+_EPHEMERAL_TOOLS = frozenset({
+    "view_env_state",
+    "capture_scene",
+    "locate",
+    "get_robot_status",
+    "move",
+    "move_chunk",
+    "actor_act",
+    "finish",
+    "capture_observation",
+    "get_latest_observation",
+    "get_observation",
+    "list_observations",
+    "get_latest_insight",
+    "read_insight_updates",
+})
+_BULKY_NOTE_KEYS = frozenset({
+    "state",
+    "camera_calibration",
+    "observation",
+    "overlays",
+    "overlay",
+    "robot_resources",
+    "robot_calibration_path",
+    "robot_calibration_sha256",
+    "robot_manual",
+})
+
+_MAX_SKILLS = 6
+_MAX_SKILL_CHARS = 4_000
+_MAX_CODE_FILES = 8
+_MAX_CODE_PREVIEW_CHARS = 1_500
+_MAX_RUN_FIELD_CHARS = 1_200
+_MAX_DELEGATIONS = 6
+_MAX_DELEGATION_REPORT_CHARS = 1_500
+_MAX_INSTRUCTION_CHARS = 300
+_MAX_NOTES = 6
+_MAX_NOTE_CHARS = 800
+
 
 def arm_control_frames(environment: Any) -> dict[str, str]:
     """Map each declared arm name to its registered control frame."""
@@ -18,8 +58,29 @@ def arm_control_frames(environment: Any) -> dict[str, str]:
     return {arm.name: arm.control_frame for arm in arms if getattr(arm, "name", None) and getattr(arm, "control_frame", None)}
 
 
-def _decode_tool_payload(content: Any) -> dict[str, Any] | None:
-    """Decode the leading JSON object from a successful tool message."""
+def _strict_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _strict_float(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _clip_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit < 80:
+        return text[: max(1, limit - 1)] + "…"
+    head = (limit * 2) // 3
+    tail = max(16, limit - head - 36)
+    omitted = len(text) - head - tail
+    if omitted <= 0:
+        return text[: limit - 1] + "…"
+    return f"{text[:head]}\n… ({omitted} chars omitted) …\n{text[-tail:]}"
+
+
+def _decode_json_object(content: Any) -> dict[str, Any] | None:
+    """Decode the leading JSON object from a tool message, regardless of call_ok."""
     if not isinstance(content, str):
         return None
     text = content.lstrip()
@@ -29,7 +90,13 @@ def _decode_tool_payload(content: Any) -> dict[str, Any] | None:
         payload, _ = json.JSONDecoder().raw_decode(text)
     except ValueError:
         return None
-    if not isinstance(payload, dict) or payload.get("call_ok") is not True or payload.get("error"):
+    return payload if isinstance(payload, dict) else None
+
+
+def _decode_tool_payload(content: Any) -> dict[str, Any] | None:
+    """Decode the leading JSON object from a successful tool message."""
+    payload = _decode_json_object(content)
+    if payload is None or payload.get("call_ok") is not True or payload.get("error"):
         return None
     return payload
 
@@ -49,6 +116,17 @@ def _format_arm_state(
             "position_m": control_pose["position"],
             "quaternion_wxyz": control_pose["quaternion"],
         }
+    else:
+        compact_pose = arm_data.get("pose")
+        if (
+            isinstance(compact_pose, (list, tuple))
+            and len(compact_pose) == 6
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in compact_pose)
+        ):
+            entry["pose"] = {
+                "position_m": list(compact_pose[:3]),
+                "rpy_rad": list(compact_pose[3:]),
+            }
     joints = arm_data.get("joints")
     if isinstance(joints, list) and joints:
         entry["joints_rad"] = joints
@@ -63,9 +141,12 @@ def _format_arm_state(
         gripper["opening"] = arm_data["gripper_opening"]
     if arm_data.get("gripper_command") is not None:
         gripper["command"] = arm_data["gripper_command"]
-    metadata = arm_data.get("metadata")
-    if isinstance(metadata, Mapping) and metadata.get("gripper_opening_m") is not None:
-        gripper["opening_m"] = metadata["gripper_opening_m"]
+    if arm_data.get("gripper_opening_m") is not None:
+        gripper["opening_m"] = arm_data["gripper_opening_m"]
+    else:
+        metadata = arm_data.get("metadata")
+        if isinstance(metadata, Mapping) and metadata.get("gripper_opening_m") is not None:
+            gripper["opening_m"] = metadata["gripper_opening_m"]
     if gripper:
         entry["gripper"] = gripper
     return entry
@@ -87,13 +168,18 @@ def _extract_state_entry(
         }
         if not arms:
             return None
-        step = state.get("native_steps")
-        state_version = state.get("state_version")
-        if not isinstance(state_version, int) or isinstance(state_version, bool):
-            fallback = payload.get("state_version")
-            state_version = fallback if isinstance(fallback, int) and not isinstance(fallback, bool) else None
-        record: dict[str, Any] = {"frame": "world"}
-        if isinstance(step, int) and not isinstance(step, bool):
+        step = _strict_int(state.get("native_steps"))
+        observation = payload.get("observation")
+        obs_version = _strict_int(observation.get("state_version")) if isinstance(observation, Mapping) else None
+        state_version = (
+            _strict_int(state.get("state_version"))
+            if _strict_int(state.get("state_version")) is not None
+            else _strict_int(payload.get("state_version"))
+            if _strict_int(payload.get("state_version")) is not None
+            else obs_version
+        )
+        record: dict[str, Any] = {}
+        if step is not None:
             record["step"] = step
         if state_version is not None:
             record["state_version"] = state_version
@@ -106,8 +192,8 @@ def _extract_state_entry(
         return state_version, None, record
 
     raw_arms = payload.get("arms")
-    measured_at = payload.get("measured_at")
-    if isinstance(raw_arms, Mapping) and raw_arms and isinstance(measured_at, (int, float)) and not isinstance(measured_at, bool):
+    measured_at = _strict_float(payload.get("measured_at"))
+    if isinstance(raw_arms, Mapping) and raw_arms and measured_at is not None:
         arms = {
             name: _format_arm_state(data, control_frame=frames.get(name))
             for name, data in raw_arms.items()
@@ -115,17 +201,21 @@ def _extract_state_entry(
         }
         if not arms:
             return None
-        record = {
-            "frame": "world",
-            "measured_at": measured_at,
-            "source": source,
-            "arms": arms,
-        }
+        state_version = _strict_int(payload.get("state_version"))
+        step = _strict_int(payload.get("step"))
+        record = {}
+        if step is not None:
+            record["step"] = step
+        if state_version is not None:
+            record["state_version"] = state_version
+        record["measured_at"] = payload["measured_at"]
+        record["source"] = source
+        record["arms"] = arms
         if isinstance(payload.get("base"), Mapping):
             record["base"] = dict(payload["base"])
         if isinstance(payload.get("torso"), Mapping):
             record["torso"] = dict(payload["torso"])
-        return None, float(measured_at), record
+        return state_version, measured_at, record
 
     return None
 
@@ -151,8 +241,7 @@ def _iter_maintained_blocks(messages: list[Message]):
                 parsed = json.loads(stripped)
             except ValueError:
                 continue
-            if (isinstance(parsed, dict) and parsed
-                    and set(parsed) <= {"robot_state", "located_objects"}):
+            if isinstance(parsed, dict) and parsed and set(parsed) <= _MAINTAINED_SLOT_KEYS:
                 yield parsed
 
 
@@ -170,26 +259,37 @@ def latest_robot_state(
     def _merge(version: int | None, measured_at: float | None, record: dict[str, Any]) -> None:
         nonlocal max_version, max_measured_at, latest
         if version is not None:
-            if max_version is not None and version < max_version:
+            if max_version is not None:
+                if version < max_version:
+                    return
+                if version == max_version:
+                    if measured_at is not None and max_measured_at is not None and measured_at < max_measured_at:
+                        return
+                    if measured_at is not None and (max_measured_at is None or measured_at >= max_measured_at):
+                        max_measured_at = measured_at
+                    latest = record
+                    return
+            elif version == 0 and max_measured_at is not None and record.get("source") == "view_env_state":
+                # Do not let a historical step-0 lookup roll back an unversioned live measurement.
                 return
             max_version = version
+            if measured_at is not None and (max_measured_at is None or measured_at >= max_measured_at):
+                max_measured_at = measured_at
             latest = record
         elif measured_at is not None:
             if max_measured_at is not None and measured_at < max_measured_at:
                 return
             max_measured_at = measured_at
             latest = record
-        else:
+        elif latest is None:
             latest = record
 
     for block in _iter_maintained_blocks(messages):
         prior = block.get("robot_state")
         if not isinstance(prior, Mapping) or not isinstance(prior.get("arms"), Mapping):
             continue
-        raw_version = prior.get("state_version")
-        version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
-        raw_measured = prior.get("measured_at")
-        measured = float(raw_measured) if isinstance(raw_measured, (int, float)) and not isinstance(raw_measured, bool) else None
+        version = _strict_int(prior.get("state_version"))
+        measured = _strict_float(prior.get("measured_at"))
         _merge(version, measured, dict(prior))
 
     for message in messages:
@@ -221,8 +321,7 @@ def _extract_locate_entry(payload: Mapping[str, Any]) -> tuple[str, int | None, 
     key = _normalize_target_key(payload.get("target") or (payload.get("prompt") if method == "segment" else None))
     if key is None:
         return None
-    raw_version = payload.get("state_version")
-    state_version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
+    state_version = _strict_int(payload.get("state_version"))
     snapshot_id = payload.get("snapshot_id")
     base: dict[str, Any] = {"method": method}
     if isinstance(payload.get("camera"), str) and payload["camera"]:
@@ -316,11 +415,13 @@ def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]
     versions: dict[str, int] = {}
 
     def _merge(key: str, version: int | None, entry: dict[str, Any]) -> None:
+        prev = versions.get(key)
         if version is not None:
-            prev = versions.get(key)
             if prev is not None and version < prev:
                 return
             versions[key] = version
+        elif prev is not None:
+            return
         objects[key] = entry
 
     for block in _iter_maintained_blocks(messages):
@@ -331,8 +432,7 @@ def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]
             key = _normalize_target_key(raw_key)
             if key is None or not isinstance(value, Mapping):
                 continue
-            raw_version = value.get("state_version")
-            version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
+            version = _strict_int(value.get("state_version"))
             _merge(key, version, dict(value))
 
     for message in messages:
@@ -348,16 +448,297 @@ def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]
     return objects
 
 
+def _tool_call_index(messages: list[Message]) -> dict[str, dict[str, Any]]:
+    """Index assistant tool_calls by call_id for recovering tool names and arguments."""
+    index: dict[str, dict[str, Any]] = {}
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not isinstance(call, Mapping):
+                continue
+            call_id = call.get("id") or call.get("call_id")
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            fn = call.get("function") if isinstance(call.get("function"), Mapping) else call
+            name = fn.get("name")
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, Mapping):
+                args = dict(raw_args)
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    parsed = json.loads(raw_args)
+                    args = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    args = {}
+            else:
+                args = {}
+            index[call_id] = {"name": name if isinstance(name, str) else "", "arguments": args}
+    return index
+
+
+def _lru_set(store: dict[str, Any], key: str, value: Any, *, max_items: int) -> None:
+    store.pop(key, None)
+    store[key] = value
+    while len(store) > max_items:
+        store.pop(next(iter(store)))
+
+
+def _upsert_bounded(items: list[dict[str, Any]], entry: dict[str, Any], *, max_items: int) -> None:
+    call_id = entry.get("call_id")
+    if isinstance(call_id, str) and call_id:
+        for idx, existing in enumerate(items):
+            if existing.get("call_id") == call_id:
+                items[idx] = entry
+                return
+    elif items and items[-1] == entry:
+        return
+    items.append(entry)
+    if len(items) > max_items:
+        del items[:-max_items]
+
+
+def _compact_delegation_report(report: Any) -> Any:
+    if isinstance(report, Mapping):
+        compact: dict[str, Any] = {}
+        for key in ("success", "stop_reason", "turns_used", "tool_calls", "steps_used", "error"):
+            if key in report and report[key] is not None:
+                value = report[key]
+                compact[key] = _clip_text(value, 400) if isinstance(value, str) else value
+        text_msg = report.get("message") or report.get("final_content") or report.get("summary")
+        if isinstance(text_msg, str) and text_msg.strip():
+            compact["message"] = _clip_text(text_msg.strip(), _MAX_DELEGATION_REPORT_CHARS)
+        if compact:
+            return compact
+        return _clip_text(json.dumps(report, ensure_ascii=False, default=str), _MAX_DELEGATION_REPORT_CHARS)
+    if isinstance(report, str):
+        return _clip_text(report.strip(), _MAX_DELEGATION_REPORT_CHARS)
+    return _clip_text(json.dumps(report, ensure_ascii=False, default=str), _MAX_DELEGATION_REPORT_CHARS)
+
+
+def _compact_note_summary(payload: Mapping[str, Any] | None, raw_text: str) -> str | None:
+    if payload is not None:
+        trimmed = {
+            k: v for k, v in payload.items()
+            if k not in _BULKY_NOTE_KEYS and k not in ("call_ok", "error")
+        }
+        if not trimmed:
+            return None
+        return _clip_text(json.dumps(trimmed, ensure_ascii=False, default=str), _MAX_NOTE_CHARS)
+    cleaned = raw_text.strip()
+    return _clip_text(cleaned, _MAX_NOTE_CHARS) if cleaned else None
+
+
+def latest_working_memory(messages: list[Message]) -> dict[str, Any]:
+    """Maintain bounded non-observation working state across compacted turns.
+
+    Preserves text-only state from skills, continuous code authoring/runs,
+    delegation reports, move-feasibility/failure diagnostics, and custom
+    non-ephemeral tools without re-attaching historical images. Returns an
+    empty dict when none of those tools have run.
+    """
+    skills: dict[str, Any] = {}
+    code_files: dict[str, dict[str, Any]] = {}
+    workspace_files: list[str] = []
+    last_code_run: dict[str, Any] | None = None
+    delegations: list[dict[str, Any]] = []
+    recent_notes: list[dict[str, Any]] = []
+
+    for block in _iter_maintained_blocks(messages):
+        prior = block.get("working_memory")
+        if not isinstance(prior, Mapping):
+            continue
+        if isinstance(prior.get("skills"), Mapping):
+            for key, value in prior["skills"].items():
+                if isinstance(key, str) and key:
+                    _lru_set(skills, key, value, max_items=_MAX_SKILLS)
+        code_ws = prior.get("code_workspace")
+        if isinstance(code_ws, Mapping):
+            if isinstance(code_ws.get("files"), Mapping):
+                for path, meta in code_ws["files"].items():
+                    if isinstance(path, str) and isinstance(meta, Mapping):
+                        _lru_set(code_files, path, dict(meta), max_items=_MAX_CODE_FILES)
+            if isinstance(code_ws.get("workspace_files"), list):
+                workspace_files = [str(p) for p in code_ws["workspace_files"] if isinstance(p, str)]
+            if isinstance(code_ws.get("last_run"), Mapping):
+                last_code_run = dict(code_ws["last_run"])
+        if isinstance(prior.get("delegations"), list):
+            for item in prior["delegations"]:
+                if isinstance(item, Mapping):
+                    _upsert_bounded(delegations, dict(item), max_items=_MAX_DELEGATIONS)
+        if isinstance(prior.get("recent_notes"), list):
+            for item in prior["recent_notes"]:
+                if isinstance(item, Mapping):
+                    _upsert_bounded(recent_notes, dict(item), max_items=_MAX_NOTES)
+
+    call_index = _tool_call_index(messages)
+
+    for message in messages:
+        if message.get("role") != "tool":
+            continue
+        call_id = message.get("tool_call_id")
+        call_info = call_index.get(call_id, {}) if isinstance(call_id, str) else {}
+        call_args = call_info.get("arguments") if isinstance(call_info.get("arguments"), Mapping) else {}
+        tool_name = str(message.get("name") or call_info.get("name") or "")
+        raw_content = message.get("content")
+        raw_text = raw_content if isinstance(raw_content, str) else ""
+        payload = _decode_json_object(raw_content)
+
+        if payload is not None:
+            ok = payload.get("call_ok") is not False and not payload.get("error")
+            error = payload.get("error") if isinstance(payload.get("error"), str) else None
+        else:
+            stripped = raw_text.lstrip()
+            ok = not stripped.startswith("Error:")
+            error = stripped if not ok else None
+
+        if tool_name == "write_code":
+            if ok and payload is not None and isinstance(payload.get("path"), str):
+                entry: dict[str, Any] = {"path": payload["path"]}
+                for field in ("mode", "version", "total_lines"):
+                    if payload.get(field) is not None:
+                        entry[field] = payload[field]
+                if isinstance(payload.get("preview"), str) and payload["preview"]:
+                    entry["preview"] = _clip_text(payload["preview"], _MAX_CODE_PREVIEW_CHARS)
+                _lru_set(code_files, payload["path"], entry, max_items=_MAX_CODE_FILES)
+                if isinstance(payload.get("files"), list):
+                    workspace_files = [str(p) for p in payload["files"] if isinstance(p, str)]
+                continue
+            # Failed write_code falls through to recent_notes so syntax/edit errors stay visible.
+
+        elif tool_name == "run_code":
+            run_entry: dict[str, Any] = {"ok": ok}
+            if isinstance(call_id, str) and call_id:
+                run_entry["call_id"] = call_id
+            if payload is not None:
+                for field in ("path", "entry", "exit_code", "defined_names", "images",
+                              "cancelled", "no_execution", "execution_uncertain"):
+                    if payload.get(field) not in (None, [], False):
+                        run_entry[field] = payload[field]
+                for field in ("stdout", "stderr", "traceback", "error"):
+                    val = payload.get(field)
+                    if isinstance(val, str) and val.strip():
+                        run_entry[field] = _clip_text(val.strip(), _MAX_RUN_FIELD_CHARS)
+                if isinstance(payload.get("workspace_files"), list):
+                    workspace_files = [str(p) for p in payload["workspace_files"] if isinstance(p, str)]
+            elif raw_text.strip():
+                run_entry["error" if not ok else "output"] = _clip_text(raw_text.strip(), _MAX_RUN_FIELD_CHARS)
+            last_code_run = run_entry
+            continue
+
+        elif tool_name.startswith("delegate_"):
+            role = (
+                payload.get("role")
+                if payload is not None and isinstance(payload.get("role"), str) and payload["role"]
+                else tool_name.removeprefix("delegate_")
+            )
+            deleg_entry: dict[str, Any] = {"role": role, "ok": ok}
+            if isinstance(call_id, str) and call_id:
+                deleg_entry["call_id"] = call_id
+            instruction = call_args.get("instruction")
+            if isinstance(instruction, str) and instruction.strip():
+                deleg_entry["instruction"] = _clip_text(instruction.strip(), _MAX_INSTRUCTION_CHARS)
+            if error:
+                deleg_entry["error"] = _clip_text(error, 400)
+            if payload is not None and "report" in payload:
+                deleg_entry["report"] = _compact_delegation_report(payload["report"])
+            elif raw_text.strip():
+                deleg_entry["report"] = _clip_text(raw_text.strip(), _MAX_DELEGATION_REPORT_CHARS)
+            _upsert_bounded(delegations, deleg_entry, max_items=_MAX_DELEGATIONS)
+            continue
+
+        elif tool_name in ("read_skill", "list_skills") or tool_name.endswith(("_skill", "_skills")):
+            if ok:
+                skill_key = None
+                for source_map in (payload or {}, call_args):
+                    for candidate in ("name", "skill", "id", "path"):
+                        val = source_map.get(candidate)
+                        if isinstance(val, str) and val.strip():
+                            skill_key = val.strip()
+                            break
+                    if skill_key:
+                        break
+                skill_key = skill_key or tool_name
+                if payload is not None:
+                    text_body = next(
+                        (payload[k] for k in ("content", "body", "text", "instructions", "guide")
+                         if isinstance(payload.get(k), str) and payload[k].strip()),
+                        None,
+                    )
+                    if text_body is not None:
+                        skill_val: Any = _clip_text(text_body.strip(), _MAX_SKILL_CHARS)
+                    else:
+                        trimmed = {k: v for k, v in payload.items() if k not in ("call_ok", "error")}
+                        skill_val = (
+                            trimmed if len(json.dumps(trimmed, ensure_ascii=False, default=str)) <= _MAX_SKILL_CHARS
+                            else _clip_text(json.dumps(trimmed, ensure_ascii=False, default=str), _MAX_SKILL_CHARS)
+                        )
+                else:
+                    skill_val = _clip_text(raw_text.strip(), _MAX_SKILL_CHARS)
+                _lru_set(skills, skill_key, skill_val, max_items=_MAX_SKILLS)
+                continue
+
+        elif tool_name == "check_move_feasibility":
+            note: dict[str, Any] = {"tool": tool_name, "ok": ok}
+            if isinstance(call_id, str) and call_id:
+                note["call_id"] = call_id
+            if payload is not None:
+                for field in ("state_version", "kinematically_feasible", "solved_waypoints", "failure"):
+                    if payload.get(field) is not None:
+                        note[field] = payload[field]
+            if error:
+                note["error"] = _clip_text(error, 400)
+            _upsert_bounded(recent_notes, note, max_items=_MAX_NOTES)
+            continue
+
+        if tool_name in _EPHEMERAL_TOOLS and ok:
+            continue
+
+        note = {"tool": tool_name or "tool", "ok": ok}
+        if isinstance(call_id, str) and call_id:
+            note["call_id"] = call_id
+        if error:
+            note["error"] = _clip_text(error, 400)
+        summary = _compact_note_summary(payload, raw_text)
+        if summary:
+            note["summary"] = summary
+        _upsert_bounded(recent_notes, note, max_items=_MAX_NOTES)
+
+    memory: dict[str, Any] = {}
+    if skills:
+        memory["skills"] = skills
+    if code_files or workspace_files or last_code_run is not None:
+        code_ws_out: dict[str, Any] = {}
+        if workspace_files:
+            code_ws_out["workspace_files"] = workspace_files
+        if code_files:
+            code_ws_out["files"] = code_files
+        if last_code_run is not None:
+            code_ws_out["last_run"] = last_code_run
+        memory["code_workspace"] = code_ws_out
+    if delegations:
+        memory["delegations"] = delegations
+    if recent_notes:
+        memory["recent_notes"] = recent_notes
+    return memory
+
+
 def maintained_state_message(
     robot_state: Mapping[str, Any] | None,
     located_objects: Mapping[str, Mapping[str, Any]] | None = None,
+    working_memory: Mapping[str, Any] | None = None,
 ) -> Message | None:
-    """Encode the maintained robot_state and located_objects slots into one user message."""
+    """Encode maintained robot_state, located_objects, and working_memory slots into one user message."""
     payload: dict[str, Any] = {}
     if robot_state is not None:
         payload["robot_state"] = dict(robot_state)
     if located_objects:
         payload["located_objects"] = {key: dict(value) for key, value in located_objects.items()}
+    if working_memory:
+        payload["working_memory"] = dict(working_memory)
     if not payload:
         return None
     return {
@@ -375,7 +756,8 @@ def latest_tool_turn(
     """Keep the fixed prompt, maintained state slots, and newest tool-call batch."""
     state = latest_robot_state(messages, arm_control_frames=arm_control_frames)
     objects = latest_located_objects(messages)
-    slot = maintained_state_message(state, objects)
+    memory = latest_working_memory(messages)
+    slot = maintained_state_message(state, objects, memory)
     prefix = [*initial, slot] if slot is not None else list(initial)
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]

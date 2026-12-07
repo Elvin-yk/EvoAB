@@ -9,7 +9,6 @@ delegation, episode completion) is exposed as a tool in this unified loop.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import threading
 import time
 from collections.abc import Callable
@@ -20,15 +19,6 @@ from evoab.agent.contracts import AgentLaunch, AgentResult
 from evoab.agent.models.probe import probe_native_preset
 from evoab.records.artifacts.usage import llm_call_scope, sum_usages
 from evoab.runtime.correlation import execution_role
-
-
-def _scoped_compaction(fn, *, session_dir: Path | None, role: str, preset: str):
-    async def _wrapped(*args, **kwargs):
-        with llm_call_scope(session_dir, role=role, phase="compaction", preset=preset):
-            result = fn(*args, **kwargs)
-            return await result if inspect.isawaitable(result) else result
-
-    return _wrapped
 
 
 class NativeAgent:
@@ -155,7 +145,7 @@ class NativeAgent:
                 elapsed_s=0.0,
                 trace_format="native",
             )
-        client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort, prune_stale_images=False)
+        client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort)
         registry = ToolRegistry()
         inbox = ImageInbox()
         root = Path(session_dir or ".") / "agent"

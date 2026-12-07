@@ -194,7 +194,6 @@ class ModelClient:
         *,
         reasoning_effort: str | None = None,
         max_tokens: int | None = None,
-        prune_stale_images: bool = False,
     ):
         config = load_config()
         resolved = (config.model_presets or {}).get(preset)
@@ -211,12 +210,7 @@ class ModelClient:
         self.max_tokens = max_tokens or resolved.max_tokens
         self.temperature = resolved.temperature
         self.context_window_tokens = resolved.context_window_tokens
-        pruner = None
-        if prune_stale_images:
-            from evoab.agent.calls import WatermarkedImagePruner
-
-            pruner = WatermarkedImagePruner()
-        self._provider = make_provider(config, resolved, image_pruner=pruner)
+        self._provider = make_provider(config, resolved)
 
         def _observe_llm_call(call) -> None:
             try:
