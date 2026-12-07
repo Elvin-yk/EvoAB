@@ -1273,12 +1273,19 @@
         verdictTag ? el("span", { class: "outcome-verdict-tag", text: verdictTag }) : null,
       ),
       buildVerificationBox(verification, run),
+      run.cleanup_failed
+        ? el("div", {
+            class: "notice error",
+            style: "margin:8px 0;",
+            text: `环境清理失败：${run.cleanup_error || "进程组未确认退出，请检查主机残留进程"}`,
+          })
+        : null,
       el("div", { class: "outcome-body" }, ...lines.map((l) => el("p", { text: l }))),
     );
 
     if (!run.id && Stage.launchLog) {
       card.append(el("pre", { class: "tp-code", text: Stage.launchLog }));
-    } else if (run.launch_id && (run.status === "failed" || run.status === "error" || isLive(run))) {
+    } else if (run.launch_id && (run.status === "failed" || run.status === "error" || run.cleanup_failed || isLive(run))) {
       card.append(el("div", { class: "outcome-foot" },
         el("button", {
           class: "tp-action-btn", type: "button",

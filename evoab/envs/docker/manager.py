@@ -79,16 +79,35 @@ class Deployment:
     def close(self):
         if self._closed:
             return
+        errors = []
         if self.process is not None and self.process.process is not None:
-            self.process.close()
-            self.record.update(closed=True, forced_cleanup=self.process.forced,
-                               service_exit_code=self.process.process.returncode)
+            try:
+                self.process.close()
+            except Exception as error:
+                errors.append(error)
+            else:
+                self.record.update(closed=True, forced_cleanup=self.process.forced,
+                                   service_exit_code=self.process.process.returncode)
         if self.container is not None:
             from .container import hand_back, remove
-            remove(self.container)
-            hand_back(self.container_python, self.output)
+            try:
+                remove(self.container)
+                hand_back(self.container_python, self.output)
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            self.record.update(
+                closed=False,
+                cleanup_error='; '.join(str(error) for error in errors),
+                cleanup_error_type=type(errors[0]).__name__,
+            )
+        else:
+            self.record.pop('cleanup_error', None)
+            self.record.pop('cleanup_error_type', None)
+            self._closed = True
         self.save()
-        self._closed = True
+        if errors:
+            raise errors[0]
 
     def __enter__(self):
         return self.start()
@@ -222,13 +241,13 @@ def run_evaluation(args, *, service_factory=None):
                         closer()
                     except Exception as error:
                         cleanup_errors.append(f'{label}: {error}')
+                status['episode_exit_code'] = code
                 if cleanup_errors:
                     status['run_state'] = status['state']
                     status['state'] = 'cleanup_failed'
                     status['cleanup_error'] = '; '.join(cleanup_errors)
                     if code == 0:
                         code = 1
-                status['episode_exit_code'] = code
                 write_json_atomic(output / 'supervisor.json', status)
                 if monitor is not None:
                     monitor.close(status['state'], status.get('cleanup_error') or status.get('error'))

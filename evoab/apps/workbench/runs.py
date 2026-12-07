@@ -160,7 +160,7 @@ def summarize_run(
         else:
             status = "failure"
             verdict_source = "native"
-    elif supervisor.get("state") == "evaluator_failed":
+    elif supervisor.get("state") in ("evaluator_failed", "cleanup_failed"):
         status = "error"
     elif movie_archive and not launch.get("alive"):
         status = "unverified"
@@ -196,12 +196,16 @@ def summarize_run(
         or outcome.get("scene_outcome") is not None
         or (default_instruction and instruction and str(instruction).strip() != str(default_instruction).strip())
     )
+    cleanup_failed = supervisor.get("state") == "cleanup_failed"
+    cleanup_error = supervisor.get("cleanup_error") if cleanup_failed else None
     return {
         "id": run_dir.name,
         # Same id as the replay monitor's ``#run/<id>`` route.
         "monitor_id": hashlib.sha256(str(run_dir.resolve()).encode()).hexdigest()[:16],
         "launch_id": launch.get("launch_id"),
         "status": status,
+        "cleanup_failed": cleanup_failed,
+        "cleanup_error": cleanup_error,
         "recording_only": movie_archive and not launch.get("alive"),
         "instruction": instruction,
         "default_instruction": default_instruction,
@@ -239,7 +243,7 @@ def summarize_run(
         "agent_message": (result or {}).get("agent_message"),
         "error": (result or {}).get("error") or (
             supervisor.get("error") if supervisor.get("state") == "evaluator_failed" else None
-        ) or launch.get("error"),
+        ) or (cleanup_error if not finished else None) or launch.get("error"),
         **accounting,
         "timing": (result or {}).get("timing"),
     }

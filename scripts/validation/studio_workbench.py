@@ -1934,6 +1934,48 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertIsNone(targets[3]["joint_error_rad"])
             self.assertEqual(targets[3]["target_gripper"], 0.25)
 
+    def test_workbench_summary_surfaces_cleanup_failure_alongside_task_success(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dirty_run = root / "robot_sim_1796000500_aaaa1111"
+            dirty_run.mkdir(parents=True)
+            (dirty_run / "result.json").write_text(json.dumps({
+                "integration": "robot_sim",
+                "task_id": "reach_left",
+                "instruction": "Lift the left wrist.",
+                "task_success": True,
+                "steps": 5,
+            }), encoding="utf-8")
+            (dirty_run / "supervisor.json").write_text(json.dumps({
+                "state": "cleanup_failed",
+                "run_state": "finished",
+                "episode_exit_code": 0,
+                "cleanup_error": "deployment: Process group 5555 remained active after SIGKILL",
+            }), encoding="utf-8")
+            dirty = runs.summarize_run(dirty_run)
+            self.assertEqual(dirty["status"], "success")
+            self.assertTrue(dirty["task_success"])
+            self.assertTrue(dirty["cleanup_failed"])
+            self.assertIn("5555", dirty["cleanup_error"])
+
+            clean_run = root / "robot_sim_1796000501_bbbb2222"
+            clean_run.mkdir(parents=True)
+            (clean_run / "result.json").write_text(json.dumps({
+                "integration": "robot_sim",
+                "task_id": "reach_left",
+                "instruction": "Lift the left wrist.",
+                "task_success": True,
+                "steps": 5,
+            }), encoding="utf-8")
+            (clean_run / "supervisor.json").write_text(json.dumps({
+                "state": "finished",
+                "episode_exit_code": 0,
+            }), encoding="utf-8")
+            clean = runs.summarize_run(clean_run)
+            self.assertEqual(clean["status"], "success")
+            self.assertFalse(clean["cleanup_failed"])
+            self.assertIsNone(clean["cleanup_error"])
+
     def test_studio_config_redacts_robot_sim_errors_for_non_operator(self):
         from fastapi.testclient import TestClient
         from evoab.apps.studio.server import create_app

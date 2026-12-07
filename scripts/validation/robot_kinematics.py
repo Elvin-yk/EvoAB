@@ -586,7 +586,8 @@ sys.exit(code)
         repo_root = str(Path(__file__).resolve().parents[2])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cleanup_started_file = root / "cleanup_started.txt"
+            cleanup_entered_file = root / "cleanup_entered.txt"
+            signal_sent_file = root / "signal_sent.txt"
             service_pid_file = root / "service.pid"
             supervisor_script = f"""
 import os, sys, time
@@ -615,8 +616,16 @@ class SlowCloseProcess(OwnedProcess):
         deadline = time.monotonic() + 5
         while not Path({str(service_pid_file)!r}).is_file() and time.monotonic() < deadline:
             time.sleep(0.02)
-        Path({str(cleanup_started_file)!r}).write_text("closing")
         raise TimeoutError("readiness timed out")
+
+    def close(self, *, sig=None):
+        Path({str(cleanup_entered_file)!r}).write_text("entered")
+        deadline = time.monotonic() + 5
+        while not Path({str(signal_sent_file)!r}).is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if sig is None:
+            return super().close()
+        return super().close(sig=sig)
 
 fake_profile = SimpleNamespace(
     id="demo_bot",
@@ -664,17 +673,17 @@ sys.exit(code)
 
             try:
                 deadline = time.monotonic() + 8
-                while not (cleanup_started_file.is_file() and service_pid_file.is_file()):
+                while not (cleanup_entered_file.is_file() and service_pid_file.is_file()):
                     if proc.poll() is not None:
                         out, err = proc.communicate(timeout=5)
                         self.fail(f"Supervisor exited early ({proc.returncode}): stdout={out!r} stderr={err!r}")
-                    self.assertLess(time.monotonic(), deadline, "Timed out waiting for startup failure cleanup")
+                    self.assertLess(time.monotonic(), deadline, "Timed out waiting for startup failure cleanup entry")
                     time.sleep(0.02)
 
                 service_pid = int(service_pid_file.read_text().strip())
-                # Send the FIRST SIGINT right while RobotSimDeployment.start() is cleaning up after TimeoutError.
-                time.sleep(0.08)
+                # Send the FIRST SIGINT strictly after SlowCloseProcess.close() has entered, then acknowledge.
                 proc.send_signal(signal.SIGINT)
+                signal_sent_file.write_text("sent")
 
                 stdout, stderr = proc.communicate(timeout=10)
                 self.assertEqual(proc.returncode, 1, f"Expected deployment_failed exit 1: rc={proc.returncode} err={stderr!r}")
@@ -808,7 +817,33 @@ sys.exit(code)
             sup = json.loads((run_dir / "supervisor.json").read_text(encoding="utf-8"))
             self.assertEqual(sup["state"], "cleanup_failed")
             self.assertEqual(sup["run_state"], "finished")
+            self.assertEqual(sup["episode_exit_code"], 0)
             self.assertIn("remained active", sup["cleanup_error"])
+
+        # D) Docker Deployment.close() still attempts container remove/hand_back when OwnedProcess.close() raises,
+        #    while preserving the process-group failure and keeping Deployment retryable.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            dep = manager.Deployment(SimpleNamespace(), SimpleNamespace(), out, "docker_cleanup_fail")
+            dep.container = "evoab-test-container"
+            dep.container_python = "python3"
+            dep.process = SimpleNamespace(
+                process=SimpleNamespace(pid=7777, returncode=None),
+                forced=True,
+                close=Mock(side_effect=RuntimeError("Process group 7777 remained active after SIGKILL")),
+            )
+            with (
+                patch("evoab.envs.docker.container.remove") as mock_remove,
+                patch("evoab.envs.docker.container.hand_back") as mock_hand_back,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "remained active"):
+                    dep.close()
+                mock_remove.assert_called_once_with("evoab-test-container")
+                mock_hand_back.assert_called_once_with("python3", out)
+            rec = json.loads((out / "deployment.json").read_text(encoding="utf-8"))
+            self.assertFalse(rec["closed"])
+            self.assertIn("remained active", rec["cleanup_error"])
+            self.assertFalse(dep._closed)
 
     def test_robot_sim_manifest_missing_file_omits_resolved_host_path(self):
         from unittest.mock import patch
