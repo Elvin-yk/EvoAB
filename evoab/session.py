@@ -69,6 +69,27 @@ class SessionAssembly:
     code_tools: Any | None = None
     role_code_tools: dict[str, frozenset[str]] = field(default_factory=dict)
     cancellable_providers: tuple[Any, ...] = ()
+    initial_robot_state: dict[str, Any] | None = None
+
+
+def _snapshot_robot_state(episode, *, source: str) -> dict[str, Any] | None:
+    """Capture an embodiment-adaptive robot_state pose snapshot directly from episode.state."""
+    raw_state = getattr(episode, "state", None)
+    if raw_state is None:
+        return None
+    if hasattr(raw_state, "model_dump"):
+        raw_state = raw_state.model_dump(mode="json")
+    if not isinstance(raw_state, dict) or not isinstance(raw_state.get("arms"), dict) or not raw_state["arms"]:
+        return None
+    from evoab.agent.context.tool_turn import arm_control_frames, format_robot_state_snapshot
+    from evoab.tools.presentation import state_for_model
+
+    environment = getattr(getattr(episode, "description", None), "environment", None)
+    return format_robot_state_snapshot(
+        state_for_model(raw_state),
+        arm_control_frames=arm_control_frames(environment),
+        source=source,
+    )
 
 
 class RoleDispatch:
@@ -502,6 +523,7 @@ def assemble_session(args) -> SessionAssembly:
             code_tools=code_tools_provider,
             role_code_tools=role_code_tools,
             cancellable_providers=tuple(cancellable_providers),
+            initial_robot_state=_snapshot_robot_state(session.episode, source="initial"),
         )
     except BaseException as exc:
         for resource in (
@@ -695,6 +717,7 @@ class Session:
                 recipe=args.recipe_id,
             ):
                 environment = None if episode is None else episode.description.environment
+                current_robot_state = _snapshot_robot_state(episode, source="initial") or assembly.initial_robot_state
                 self._agent_result = _run_agent(
                     self._agent,
                     prompt=assembly.build_prompt(args.instruction),
@@ -708,6 +731,8 @@ class Session:
                     deadline=self._deadline,
                     on_abort=self._abort_active_work,
                     environment=environment,
+                    initial_robot_state=assembly.initial_robot_state,
+                    current_robot_state=current_robot_state,
                 )
             if self._agent_result is not None and not self._agent_result.message:
                 if isinstance(episode.finish_request, dict) and episode.finish_request.get("summary"):
@@ -795,6 +820,7 @@ class Session:
                 )
                 role_episode = assembly.integration_session.episode
                 role_environment = None if role_episode is None else role_episode.description.environment
+                role_current_state = _snapshot_robot_state(role_episode, source="delegation_start") or assembly.initial_robot_state
                 result = _run_agent(
                     agent,
                     prompt=assembly.build_prompt(
@@ -814,6 +840,8 @@ class Session:
                     deadline=self._deadline,
                     on_abort=self._abort_active_work,
                     environment=role_environment,
+                    initial_robot_state=assembly.initial_robot_state,
+                    current_robot_state=role_current_state,
                 )
         except Exception as error:  # noqa: BLE001 - a failed sub-run is a report, not a crashed episode.
             logger.exception("Role %s failed", role)
