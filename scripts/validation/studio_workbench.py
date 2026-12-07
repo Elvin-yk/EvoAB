@@ -1934,6 +1934,440 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertIsNone(targets[3]["joint_error_rad"])
             self.assertEqual(targets[3]["target_gripper"], 0.25)
 
+    def test_studio_config_redacts_robot_sim_errors_for_non_operator(self):
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+
+        class _LoopbackASGI:
+            def __init__(self, inner):
+                self._inner = inner
+
+            async def __call__(self, scope, receive, send):
+                if scope.get("type") in ("http", "websocket"):
+                    scope = {**scope, "client": ("127.0.0.1", 50000)}
+                await self._inner(scope, receive, send)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runs"
+            root.mkdir()
+            cfg = Path(tmp) / "host_secret_cfg"
+            robots = cfg / "robots"
+            robots.mkdir(parents=True)
+            (robots / "broken_bot.toml").write_text(
+                'id = "broken_bot"\n'
+                'title = "Broken Bot"\n'
+                'simulator = "mujoco"\n'
+                'robot = "openarm"\n'
+                '[runtime]\npython = "/private/secret/venv/bin/python"\n'
+                '[robot_model]\ncameras = { scene = "main" }\n'
+                '[robot_model.arms.left]\njoints = ["j1"]\nactuators = ["a1"]\nee_site = "ee"\n'
+                'gripper_joints = ["f1"]\ngripper_actuator = "g1"\n'
+                '[[tasks]]\nid = "t1"\ntitle = "Task 1"\nscene_xml = "scenes/missing.xml"\n'
+                'instruction = "Do task"\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"EVOAB_CONFIG_DIR": str(cfg)}):
+                app = create_app(root)
+                with TestClient(_LoopbackASGI(app), base_url="http://127.0.0.1:8770") as client:
+                    # Non-operator (non-loopback Host) gets a redacted error without host path details.
+                    remote = client.get("/api/config", headers={"Host": "example.com"})
+                    self.assertEqual(remote.status_code, 200, remote.text)
+                    remote_rows = remote.json()["robot_sims"]
+                    self.assertEqual(len(remote_rows), 1)
+                    self.assertEqual(remote_rows[0]["id"], "broken_bot")
+                    self.assertEqual(remote_rows[0]["error"], "Invalid robot profile configuration")
+                    self.assertNotIn("/private/secret", remote_rows[0]["error"])
+                    self.assertNotIn("host_secret_cfg", remote_rows[0]["error"])
+
+                    # Loopback operator receives the actionable error message without resolved host prefix.
+                    local = client.get("/api/config")
+                    self.assertEqual(local.status_code, 200, local.text)
+                    local_rows = local.json()["robot_sims"]
+                    self.assertEqual(len(local_rows), 1)
+                    self.assertIn("/private/secret/venv/bin/python", local_rows[0]["error"])
+                    self.assertNotIn("host_secret_cfg", local_rows[0]["error"])
+
+    def test_studio_frontend_robot_debug_state_regressions(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required to execute Studio frontend state tests")
+        app_js = Path(__file__).resolve().parents[2] / "evoab" / "apps" / "studio" / "static" / "app.js"
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+class FakeClassList {
+  constructor(node) { this.node = node; }
+  _set() { return new Set(String(this.node.className || "").split(/\s+/).filter(Boolean)); }
+  _save(s) { this.node.className = [...s].join(" "); }
+  add(...names) { const s = this._set(); names.forEach((n) => s.add(n)); this._save(s); }
+  remove(...names) { const s = this._set(); names.forEach((n) => s.delete(n)); this._save(s); }
+  contains(n) { return this._set().has(n); }
+}
+
+class FakeNode {
+  constructor(tag = "div") {
+    this.tagName = String(tag).toUpperCase();
+    this.parentNode = null;
+    this.children = [];
+    this.attrs = {};
+    this.className = "";
+    this.classList = new FakeClassList(this);
+    this.style = { cssText: "" };
+    this.listeners = {};
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.placeholder = "";
+    this._text = "";
+    this.innerHTML = "";
+    this.dataset = {};
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === docBody) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  get childElementCount() { return this.children.length; }
+  get textContent() {
+    if (this.children.length) {
+      return this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join(" ");
+    }
+    return this._text;
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = String(v ?? "");
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === "value") this.value = String(v);
+    if (k === "disabled") this.disabled = true;
+    if (k === "hidden") this.hidden = true;
+  }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener(type, fn) {
+    (this.listeners[type] ||= []).push(fn);
+    if (type === "click") this.onclick = fn;
+    if (type === "input") this.oninput = fn;
+    if (type === "keydown") this.onkeydown = fn;
+  }
+  append(...kids) {
+    for (const k of kids) {
+      if (k == null || k === false) continue;
+      if (k instanceof FakeNode) {
+        if (k.parentNode) k.parentNode.removeChild(k);
+        k.parentNode = this;
+        this.children.push(k);
+      } else {
+        this.children.push(String(k));
+      }
+    }
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
+  }
+  replaceChildren(...kids) {
+    for (const c of this.children) {
+      if (c instanceof FakeNode) c.parentNode = null;
+    }
+    this.children = [];
+    this._text = "";
+    this.append(...kids);
+  }
+  getBoundingClientRect() { return { left: 0, top: 0, bottom: 32, width: 320, height: 32 }; }
+  _walk(out = []) {
+    out.push(this);
+    for (const c of this.children) {
+      if (c instanceof FakeNode) c._walk(out);
+    }
+    return out;
+  }
+  querySelectorAll(sel) {
+    const parts = sel.split(",").map((s) => s.trim()).filter(Boolean);
+    return this._walk().filter((n) => n !== this && parts.some((p) => {
+      if (p.startsWith(".")) return n.classList.contains(p.slice(1));
+      return n.tagName.toLowerCase() === p.toLowerCase();
+    }));
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const docBody = new FakeNode("body");
+const byId = new Map();
+for (const id of [
+  "toast", "modalRoot", "popover", "centerHeader", "centerTitleWrap",
+  "centerHeaderRight", "centerBody", "inspector", "sidebarList", "sidebarMeta",
+  "lightbox", "lightboxTitle", "lightboxImg",
+]) {
+  const n = new FakeNode("div");
+  n.attrs.id = id;
+  docBody.append(n);
+  byId.set(id, n);
+}
+
+let fetchHandler = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+const ctx = vm.createContext({
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  URLSearchParams,
+  Node: FakeNode,
+  fetch: (url, init) => fetchHandler(url, init),
+  navigator: { clipboard: { writeText: async () => {} } },
+  location: { hash: "#new", origin: "http://127.0.0.1:8770" },
+  Stage: {},
+  StageUI: { closeRun() {}, openRun() {}, renderInspector() {} },
+  document: {
+    body: docBody,
+    hidden: false,
+    getElementById: (id) => byId.get(id) || null,
+    createElement: (tag) => new FakeNode(tag),
+    querySelectorAll: (sel) => docBody.querySelectorAll(sel),
+    addEventListener: () => {},
+  },
+  window: {
+    innerWidth: 1440,
+    innerHeight: 900,
+    addEventListener: () => {},
+    scrollTo: () => {},
+  },
+});
+
+const source = fs.readFileSync(process.env.EVOAB_APP_JS, "utf8");
+vm.runInContext(source, ctx, { filename: "app.js" });
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function jsonResp(data, ok = true, status = 200) {
+  return { ok, status, json: async () => data };
+}
+
+async function run() {
+  let renderNewRunCalls = 0;
+  ctx.renderSidebar = () => {};
+  ctx.renderNewRun = () => { renderNewRunCalls += 1; };
+
+  const S = vm.runInContext("S", ctx);
+  const simConfig = (tasks) => ({
+    robot_sims: [{
+      id: "openarm_debug",
+      title: "OpenArm Debug",
+      robot: "openarm",
+      cameras: ["scene"],
+      tasks,
+    }],
+    robots: [
+      { robot: "openarm", backend: "mujoco", integration: "openarm_mujoco", physical: false, default_url: "http://127.0.0.1:18790" },
+      { robot: "r1_lite", backend: "hardware", integration: "r1_lite", physical: true, default_url: "http://127.0.0.1:18791" },
+    ],
+  });
+
+  // 1) Major #3 (Priority): removed task falls back to new_task and updates default instruction;
+  //    refreshing same selection preserves user edits.
+  S.route = { page: "new", arg: "" };
+  S.draft.mode = "robot";
+  S.draft.robotSubMode = "sim";
+  S.config = simConfig([
+    { id: "lift_left_wrist", title: "Lift Left", instruction: "Lift the left wrist.", max_steps: 200 },
+  ]);
+  ctx.selectRobotSim(S.config.robot_sims[0], S.config.robot_sims[0].tasks[0], { overwriteInstruction: true });
+  assert.strictEqual(S.draft.instructions.sim, "Lift the left wrist.");
+
+  fetchHandler = async () => jsonResp(simConfig([
+    { id: "new_task", title: "New Task", instruction: "Inspect the right wrist.", max_steps: 200 },
+  ]));
+  await ctx.refreshRobotSimsCatalog();
+  assert.strictEqual(S.draft.robotSimTaskId, "new_task");
+  assert.strictEqual(
+    S.draft.instructions.sim,
+    "Inspect the right wrist.",
+    "Task removal fallback must update default instruction to new_task"
+  );
+
+  // Same selection refresh must preserve user edits.
+  ctx.setDraftInstruction("User custom instruction", "sim");
+  fetchHandler = async () => jsonResp(simConfig([
+    { id: "new_task", title: "New Task", instruction: "Inspect the right wrist.", max_steps: 200 },
+    { id: "extra_task", title: "Extra Task", instruction: "Extra.", max_steps: 200 },
+  ]));
+  await ctx.refreshRobotSimsCatalog();
+  assert.strictEqual(S.draft.robotSimTaskId, "new_task");
+  assert.strictEqual(S.draft.instructions.sim, "User custom instruction");
+
+  // 2) Minor #4: refresh while viewing a run must NOT hijack screen via renderNewRun().
+  renderNewRunCalls = 0;
+  S.route = { page: "run", arg: "run_1" };
+  await ctx.refreshRobotSimsCatalog();
+  assert.strictEqual(renderNewRunCalls, 0, "refreshRobotSimsCatalog must not call renderNewRun() off #new");
+  S.route = { page: "new", arg: "" };
+
+  // 3) Minor #5: overlapping catalog refreshes must ignore out-of-order stale response.
+  const d1 = deferred();
+  const d2 = deferred();
+  let callNum = 0;
+  fetchHandler = () => (++callNum === 1 ? d1.promise : d2.promise);
+  const p1 = ctx.refreshRobotSimsCatalog();
+  const p2 = ctx.refreshRobotSimsCatalog();
+  d2.resolve(jsonResp(simConfig([
+    { id: "fresh_task", title: "Fresh", instruction: "Fresh instruction.", max_steps: 200 },
+  ])));
+  await p2;
+  d1.resolve(jsonResp(simConfig([
+    { id: "stale_task", title: "Stale", instruction: "Stale instruction.", max_steps: 200 },
+  ])));
+  await p1;
+  assert.strictEqual(S.draft.robotSimTaskId, "fresh_task", "Stale refresh response overwrote newer catalog");
+  assert.strictEqual(S.draft.instructions.sim, "Fresh instruction.");
+
+  // 4) Minor #3: guide modal & empty state mention EVOAB_CONFIG_DIR override.
+  S.config = { robot_sims: [], robots: simConfig([]).robots };
+  S.draft.robotSubMode = "sim";
+  const emptyPanel = ctx.buildRobotDebugPanel({ onSetInstruction: () => {} });
+  assert.ok(emptyPanel.textContent.includes("EVOAB_CONFIG_DIR"), "Empty state must mention EVOAB_CONFIG_DIR");
+  ctx.openRobotSimGuideModal();
+  const modalText = byId.get("modalRoot").textContent;
+  assert.ok(modalText.includes("EVOAB_CONFIG_DIR"), "Guide modal must mention EVOAB_CONFIG_DIR");
+
+  // 5) Major #4: editing urlInput from default must NOT reset form.url back to default_url.
+  S.config = simConfig([{ id: "t1", title: "T1", instruction: "Go.", max_steps: 100 }]);
+  S.draft.robotSubMode = "external";
+  S.draft.externalRobot = null;
+  S.draft.externalForm = { robot: "openarm", backend: "mujoco", url: "http://127.0.0.1:18790", customUrl: false, error: null, probing: false };
+  const extPanel = ctx.buildRobotDebugPanel({ onSetInstruction: () => {} });
+  docBody.append(extPanel);
+  const urlInput = extPanel.querySelector("input");
+  const connectBtn = extPanel.querySelector(".rp-connect-btn");
+  urlInput.value = "http://127.0.0.1:19999";
+  urlInput.oninput();
+  assert.strictEqual(S.draft.externalForm.url, "http://127.0.0.1:19999", "urlInput.oninput must preserve typed URL");
+  assert.strictEqual(S.draft.externalForm.customUrl, true);
+
+  // 6) Major #1: stale probe response must be rejected when URL or robot/backend changes while in flight.
+  const probeStale = deferred();
+  fetchHandler = () => probeStale.promise;
+  const staleClick = connectBtn.onclick();
+  assert.strictEqual(S.draft.externalForm.probing, true);
+  urlInput.value = "http://127.0.0.1:18792";
+  urlInput.oninput();
+  probeStale.resolve(jsonResp({
+    lifecycle: "active", episode_id: "ep_old", episode_instance_id: "inst_old", instruction: "Old ep", cameras: ["scene"],
+  }));
+  await staleClick;
+  assert.strictEqual(S.draft.externalRobot, null, "Stale probe response after URL edit must not connect");
+  assert.strictEqual(S.draft.externalForm.probing, false);
+  assert.strictEqual(connectBtn.disabled, false);
+
+  const probeRobotChange = deferred();
+  fetchHandler = () => probeRobotChange.promise;
+  const robotChangeClick = connectBtn.onclick();
+  assert.strictEqual(S.draft.externalForm.probing, true);
+  S.draft.externalForm.robot = "r1_lite";
+  S.draft.externalForm.backend = "hardware";
+  probeRobotChange.resolve(jsonResp({
+    lifecycle: "active", episode_id: "ep_old_bot", episode_instance_id: "inst_old_bot", instruction: "Old bot", cameras: ["scene"],
+  }));
+  await robotChangeClick;
+  assert.strictEqual(S.draft.externalRobot, null, "Stale probe response after robot/backend switch must not connect");
+  assert.strictEqual(S.draft.externalForm.probing, false);
+
+  // 7) Major #5: detaching or remounting form while probing must clear form.probing instead of leaving button stuck.
+  const probeDetach = deferred();
+  fetchHandler = () => probeDetach.promise;
+  const detachClick = connectBtn.onclick();
+  assert.strictEqual(S.draft.externalForm.probing, true);
+  docBody.removeChild(extPanel);
+  probeDetach.resolve(jsonResp({
+    lifecycle: "active", episode_id: "ep_det", episode_instance_id: "inst_det", instruction: "Detached", cameras: ["scene"],
+  }));
+  await detachClick;
+  assert.strictEqual(S.draft.externalForm.probing, false, "Detached probe must clear form.probing");
+  assert.strictEqual(S.draft.externalRobot, null);
+
+  const panelA = ctx.buildRobotDebugPanel({ onSetInstruction: () => {} });
+  docBody.append(panelA);
+  const probeRemount = deferred();
+  fetchHandler = () => probeRemount.promise;
+  const remountClick = panelA.querySelector(".rp-connect-btn").onclick();
+  assert.strictEqual(S.draft.externalForm.probing, true);
+  docBody.removeChild(panelA);
+  const panelB = ctx.buildRobotDebugPanel({ onSetInstruction: () => {} });
+  docBody.append(panelB);
+  assert.strictEqual(S.draft.externalForm.probing, false, "Remounted form must not inherit stuck probing state");
+  assert.strictEqual(panelB.querySelector(".rp-connect-btn").disabled, false);
+  probeRemount.resolve(jsonResp({
+    lifecycle: "active", episode_id: "ep_remount", episode_instance_id: "inst_remount", instruction: "Stale", cameras: ["scene"],
+  }));
+  await remountClick;
+  assert.strictEqual(S.draft.externalRobot, null);
+  docBody.removeChild(panelB);
+
+  // 8) Major #2: connecting a new external episode replaces old episode's auto-filled instruction,
+  //    while preserving user-edited instruction.
+  S.draft.instructions.external = "";
+  const mountAndConnect = async (episodeInfo) => {
+    S.draft.externalRobot = null;
+    const p = ctx.buildRobotDebugPanel({ onSetInstruction: (t) => ctx.setDraftInstruction(t, "external") });
+    docBody.append(p);
+    const btn = p.querySelector(".rp-connect-btn");
+    fetchHandler = async () => jsonResp(episodeInfo);
+    await btn.onclick();
+    docBody.removeChild(p);
+  };
+  await mountAndConnect({
+    lifecycle: "active", episode_id: "ep1", episode_instance_id: "inst1", instruction: "Lift cup A", cameras: ["scene"],
+  });
+  assert.strictEqual(S.draft.instructions.external, "Lift cup A");
+  await mountAndConnect({
+    lifecycle: "active", episode_id: "ep2", episode_instance_id: "inst2", instruction: "Place cube B", cameras: ["scene"],
+  });
+  assert.strictEqual(
+    S.draft.instructions.external,
+    "Place cube B",
+    "Connecting a new episode must replace untouched auto-filled instruction from prior episode"
+  );
+  ctx.setDraftInstruction("Operator edited prompt", "external");
+  await mountAndConnect({
+    lifecycle: "active", episode_id: "ep3", episode_instance_id: "inst3", instruction: "Open drawer C", cameras: ["scene"],
+  });
+  assert.strictEqual(
+    S.draft.instructions.external,
+    "Operator edited prompt",
+    "Connecting a new episode must preserve operator-edited instruction"
+  );
+}
+
+run().catch((err) => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});
+"""
+        res = subprocess.run(
+            [node, "-e", harness],
+            env={**os.environ, "EVOAB_APP_JS": str(app_js)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

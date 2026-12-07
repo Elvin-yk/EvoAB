@@ -11,7 +11,9 @@ from uuid import uuid4
 
 from evoab.records.artifacts.run import write_json_atomic
 from .config import adapter_for, DeploymentConfig
-from .process import OwnedProcess, cancellation_signals, gpu_environment, require_free_port
+from .process import (
+    OwnedProcess, cancellation_signals, defer_cancellation_signals, gpu_environment, require_free_port,
+)
 from .runtime import runtime_for
 
 
@@ -207,17 +209,22 @@ def run_evaluation(args, *, service_factory=None):
             status.update(state='deployment_failed', error=str(error))
             print(f'Local deployment failed: {error}; see {output}', file=sys.stderr)
         finally:
-            try:
-                if child is not None:
-                    child.close(sig=signal.SIGINT)
-            finally:
-                if obs_proxy is not None:
-                    obs_proxy.close()
-                if service is not None:
-                    service.close()
-                status['episode_exit_code'] = code
-                write_json_atomic(output / 'supervisor.json', status)
-                if monitor is not None:
-                    monitor.close(status['state'], status.get('error'))
+            with defer_cancellation_signals():
+                try:
+                    try:
+                        if child is not None:
+                            child.close(sig=signal.SIGINT)
+                    finally:
+                        try:
+                            if obs_proxy is not None:
+                                obs_proxy.close()
+                        finally:
+                            if service is not None:
+                                service.close()
+                finally:
+                    status['episode_exit_code'] = code
+                    write_json_atomic(output / 'supervisor.json', status)
+                    if monitor is not None:
+                        monitor.close(status['state'], status.get('error'))
     print(f'Run artifacts: {output}', flush=True)
     return code if code >= 0 else 128 - code

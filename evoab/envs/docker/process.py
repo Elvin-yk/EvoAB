@@ -23,12 +23,34 @@ def enable_child_reaping():
 
 @contextmanager
 def cancellation_signals():
+    triggered = False
+
     def interrupt(signum, frame):
-        raise KeyboardInterrupt
+        nonlocal triggered
+        if not triggered:
+            triggered = True
+            raise KeyboardInterrupt
+
     previous = {}
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, interrupt)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+@contextmanager
+def defer_cancellation_signals():
+    """Shield bounded cleanup from SIGINT/SIGTERM without inheriting SIG_IGN in helper subprocesses."""
+    def ignore(signum, frame):
+        return None
+
+    previous = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, ignore)
         yield
     finally:
         for sig, handler in previous.items():

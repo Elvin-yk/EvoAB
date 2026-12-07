@@ -50,6 +50,7 @@ def bind_arm(model: mujoco.MjModel, spec: ArmMapping) -> Arm:
         if (model.actuator_trntype[drive] != mujoco.mjtTrn.mjTRN_JOINT
                 or model.actuator_trnid[drive, 0] != joint
                 or not np.allclose(model.actuator_gear[drive], [1, 0, 0, 0, 0, 0])
+                or model.actuator_dyntype[drive] != mujoco.mjtDyn.mjDYN_NONE
                 or model.actuator_gaintype[drive] != mujoco.mjtGain.mjGAIN_FIXED
                 or model.actuator_biastype[drive] != mujoco.mjtBias.mjBIAS_AFFINE
                 or model.actuator_gainprm[drive, 0] <= 0

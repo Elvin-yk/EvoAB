@@ -499,7 +499,8 @@ const S = {
     robotSimProfileId: null,
     robotSimTaskId: null,
     externalRobot: null, // { robot, backend, integration, physical, url, info }
-    externalForm: { robot: null, backend: null, url: "", customUrl: false, error: null, probing: false },
+    externalForm: { robot: null, backend: null, url: "", customUrl: false, error: null, probing: false, probeId: null },
+    externalAutoInstruction: { episodeKey: null, text: "" },
     method: "agent",
     visibleTools: null, // null = all default tools enabled; string[] = explicit subset
     chunkRepresentation: null, // null = inherit recipe default; string = explicit override (including "abs_eef")
@@ -518,6 +519,8 @@ const S = {
   pollTimer: null,
   buildWatch: null,
   newRunRev: 0,
+  robotSimRefreshSeq: 0,
+  externalProbeSeq: 0,
   submitting: false,
 };
 
@@ -862,12 +865,9 @@ function resolveRobotSim() {
 
 function selectRobotSim(profile, task, { overwriteInstruction = true } = {}) {
   if (!profile || !task) return;
-  const changed = S.draft.robotSimProfileId !== profile.id || S.draft.robotSimTaskId !== task.id;
   S.draft.robotSimProfileId = profile.id;
   S.draft.robotSimTaskId = task.id;
   if (overwriteInstruction || !S.draft.instructions.sim.trim()) {
-    setDraftInstruction(task.instruction || "", "sim");
-  } else if (changed && !S.draft.instructions.sim.trim()) {
     setDraftInstruction(task.instruction || "", "sim");
   }
 }
@@ -1452,6 +1452,42 @@ function sortedRobotBackends(robots, robotName) {
     .sort((a, b) => Number(Boolean(b.physical)) - Number(Boolean(a.physical)));
 }
 
+function findExternalEntry(robots, robotName, backendName) {
+  if (!robots.length) return null;
+  const backends = sortedRobotBackends(robots, robotName);
+  return backends.find((b) => b.backend === backendName) || backends[0] || null;
+}
+
+function invalidateExternalProbe() {
+  S.externalProbeSeq += 1;
+  S.draft.externalForm.probing = false;
+  S.draft.externalForm.probeId = null;
+}
+
+function externalEpisodeKey(info) {
+  return `${info?.episode_instance_id || ""}::${info?.episode_id || ""}`;
+}
+
+function applyExternalEpisodeInstruction(info) {
+  const nextInstr = String(info?.instruction || "");
+  const nextKey = externalEpisodeKey(info);
+  const curTrimmed = (S.draft.instructions.external || "").trim();
+  const prevAuto = S.draft.externalAutoInstruction || { episodeKey: null, text: "" };
+  const isUntouchedAuto = Boolean(prevAuto.text) && curTrimmed === prevAuto.text.trim();
+
+  if (!curTrimmed || (isUntouchedAuto && prevAuto.episodeKey !== nextKey)) {
+    setDraftInstruction(nextInstr, "external");
+    S.draft.externalAutoInstruction = { episodeKey: nextKey, text: nextInstr };
+  } else if (isUntouchedAuto && prevAuto.episodeKey === nextKey) {
+    if (nextInstr && curTrimmed !== nextInstr.trim()) {
+      setDraftInstruction(nextInstr, "external");
+      S.draft.externalAutoInstruction = { episodeKey: nextKey, text: nextInstr };
+    }
+  } else if (prevAuto.episodeKey !== nextKey) {
+    S.draft.externalAutoInstruction = { episodeKey: nextKey, text: "" };
+  }
+}
+
 function syncExternalForm(robots) {
   const form = S.draft.externalForm;
   if (!robots.length) return null;
@@ -1481,25 +1517,49 @@ function copyText(text, okMessage = "已复制到剪贴板") {
 }
 
 async function refreshRobotSimsCatalog(triggerBtn = null) {
+  const seq = ++S.robotSimRefreshSeq;
   if (triggerBtn) triggerBtn.disabled = true;
   try {
-    S.config = await api("/api/config");
+    const nextConfig = await api("/api/config");
+    if (seq !== S.robotSimRefreshSeq) return;
+    const prevSims = validRobotSims();
+    const prevProfileId = S.draft.robotSimProfileId;
+    const prevTaskId = S.draft.robotSimTaskId;
+    const prevTask = prevSims
+      .find((p) => p.id === prevProfileId)
+      ?.tasks?.find((t) => t.id === prevTaskId) || null;
+    const prevDefaultInstr = (prevTask?.instruction || "").trim();
+    const curSimInstr = S.draft.instructions.sim.trim();
+
+    S.config = nextConfig;
     const nextSims = validRobotSims();
     if (nextSims.length) {
-      const cur = nextSims.find((p) => p.id === S.draft.robotSimProfileId) || nextSims[0];
-      const curTask = cur.tasks.find((t) => t.id === S.draft.robotSimTaskId) || cur.tasks[0];
-      selectRobotSim(cur, curTask, { overwriteInstruction: !S.draft.instructions.sim.trim() });
+      const cur = nextSims.find((p) => p.id === prevProfileId) || nextSims[0];
+      const curTask = cur.tasks.find((t) => t.id === prevTaskId) || cur.tasks[0];
+      const selectionChanged = cur.id !== prevProfileId || curTask.id !== prevTaskId;
+      const nextDefaultInstr = (curTask.instruction || "").trim();
+      const shouldUpdateInstruction = selectionChanged
+        || !curSimInstr
+        || (Boolean(prevDefaultInstr) && curSimInstr === prevDefaultInstr && nextDefaultInstr !== prevDefaultInstr);
+      selectRobotSim(cur, curTask, { overwriteInstruction: shouldUpdateInstruction });
       const totalTasks = nextSims.reduce((sum, p) => sum + (p.tasks?.length || 0), 0);
       toast(`已刷新：${nextSims.length} 台机器人 · ${totalTasks} 个任务场景`);
     } else {
       S.draft.robotSimProfileId = null;
       S.draft.robotSimTaskId = null;
+      if (prevDefaultInstr && curSimInstr === prevDefaultInstr) {
+        setDraftInstruction("", "sim");
+      }
       toast("已刷新，暂未发现可用的机器人仿真配置");
     }
+    S.draft.robot = activeRobotTarget();
     renderSidebar();
-    renderNewRun();
+    if (S.route.page === "new") renderNewRun();
   } catch (err) {
-    toast(`刷新失败：${err.message}`, true);
+    if (seq === S.robotSimRefreshSeq) {
+      toast(`刷新失败：${err.message}`, true);
+    }
+  } finally {
     if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
   }
 }
@@ -1641,9 +1701,10 @@ max_steps = 800
                 el("button", {
                   class: "chip-btn",
                   type: "button",
-                  onclick: () => copyText("~/.config/evoab/robots/", "已复制配置目录路径"),
-                }, ico("copy"), el("span", { text: "复制目录" })),
+                  onclick: () => copyText("~/.config/evoab/robots/", "已复制默认配置目录路径"),
+                }, ico("copy"), el("span", { text: "复制默认目录" })),
               ),
+              el("div", { class: "guide-step-desc", text: "如仿真主机设置了环境变量 EVOAB_CONFIG_DIR，请改为放入 $EVOAB_CONFIG_DIR/robots/。" }),
             ),
           ),
           el("div", { class: "guide-step" },
@@ -1716,7 +1777,7 @@ function buildRobotDebugPanel({ onSetInstruction }) {
         el("button", {
           class: "rp-icon-action",
           type: "button",
-          title: "重新扫描仿真主机配置目录（~/.config/evoab/robots/）",
+          title: "重新扫描仿真主机配置目录（默认 ~/.config/evoab/robots/，设置 EVOAB_CONFIG_DIR 时为 $EVOAB_CONFIG_DIR/robots/）",
           onclick: (e) => refreshRobotSimsCatalog(e.currentTarget),
         }, ico("refresh"), el("span", { text: "刷新" })),
       )
@@ -1734,6 +1795,7 @@ function buildRobotDebugPanel({ onSetInstruction }) {
         title: "在仿真中试跑自己的任务，运行前自动启动、结束后自动关闭",
         onclick: () => {
           if (S.draft.robotSubMode === "sim") return;
+          invalidateExternalProbe();
           S.draft.robotSubMode = "sim";
           renderNewRun();
         },
@@ -1748,6 +1810,7 @@ function buildRobotDebugPanel({ onSetInstruction }) {
         title: "连接现场已经启动的实体机器人或手动仿真服务",
         onclick: () => {
           if (S.draft.robotSubMode === "external") return;
+          invalidateExternalProbe();
           S.draft.robotSubMode = "external";
           renderNewRun();
         },
@@ -1769,15 +1832,15 @@ function buildRobotDebugPanel({ onSetInstruction }) {
         el("div", { class: "rp-empty-title", text: "还没有接入机器人仿真配置" }),
         el("div", {
           class: "rp-empty-desc",
-          text: "机器人模型与自定义任务场景由你在仿真主机按规范配置。将 .toml 配置文件放入目录后点击「刷新」，即可在这里的下拉菜单中选择并自动启停仿真。",
+          text: "机器人模型与自定义任务场景由你在仿真主机按规范配置。将 .toml 配置文件放入默认目录（若设置了 EVOAB_CONFIG_DIR，则为 $EVOAB_CONFIG_DIR/robots/）后点击「刷新」，即可在这里的下拉菜单中选择并自动启停仿真。",
         }),
         el("div", { class: "rp-path-bar" },
           el("code", { text: "~/.config/evoab/robots/" }),
           el("button", {
             class: "chip-btn",
             type: "button",
-            onclick: () => copyText("~/.config/evoab/robots/", "已复制配置目录路径"),
-          }, ico("copy"), el("span", { text: "复制路径" })),
+            onclick: () => copyText("~/.config/evoab/robots/", "已复制默认配置目录路径"),
+          }, ico("copy"), el("span", { text: "复制默认目录" })),
         ),
         el("div", { class: "rp-empty-tip", text: "参考文档：docs/guide.md（Launch a user-configured MuJoCo scene）· 示例：examples/robot_sim/openarm_debug.toml" }),
         el("div", { class: "rp-empty-actions" },
@@ -1974,7 +2037,10 @@ function buildRobotDebugPanel({ onSetInstruction }) {
             ? el("button", {
                 class: "use-default-btn",
                 type: "button",
-                onclick: () => onSetInstruction(defaultInstr),
+                onclick: () => {
+                  S.draft.externalAutoInstruction = { episodeKey: externalEpisodeKey(connected.info), text: defaultInstr };
+                  onSetInstruction(defaultInstr);
+                },
                 text: "填入任务指令",
               })
             : null,
@@ -1982,6 +2048,7 @@ function buildRobotDebugPanel({ onSetInstruction }) {
             class: "chip-btn",
             type: "button",
             onclick: () => {
+              invalidateExternalProbe();
               S.draft.externalRobot = null;
               S.draft.externalForm.error = null;
               renderNewRun();
@@ -2005,6 +2072,7 @@ function buildRobotDebugPanel({ onSetInstruction }) {
     return panel;
   }
 
+  invalidateExternalProbe();
   syncExternalForm(robots);
   const form = S.draft.externalForm;
   const robotNames = [...new Set(robots.map((r) => r.robot))];
@@ -2019,14 +2087,21 @@ function buildRobotDebugPanel({ onSetInstruction }) {
   });
   const statusSlot = el("div");
 
+  const currentEntry = () => findExternalEntry(robots, form.robot, form.backend);
   const selectedEntry = () => syncExternalForm(robots);
 
   const connectBtn = el("button", {
     class: "chip-btn primary rp-connect-btn",
     type: "button",
-    disabled: form.probing,
-    text: form.probing ? "连接中…" : "连接机器人",
+    disabled: false,
+    text: "连接机器人",
   });
+
+  const resetProbeControls = () => {
+    connectBtn.disabled = false;
+    connectBtn.textContent = "连接机器人";
+    if (!form.error) put(statusSlot);
+  };
 
   const doProbe = async () => {
     const entry = selectedEntry();
@@ -2035,7 +2110,11 @@ function buildRobotDebugPanel({ onSetInstruction }) {
       put(statusSlot, el("div", { class: "notice error", text: "请填写机器人服务地址" }));
       return;
     }
+    const reqId = ++S.externalProbeSeq;
+    const reqRobot = entry.robot;
+    const reqBackend = entry.backend;
     form.probing = true;
+    form.probeId = reqId;
     form.error = null;
     connectBtn.disabled = true;
     connectBtn.textContent = "连接中…";
@@ -2045,22 +2124,46 @@ function buildRobotDebugPanel({ onSetInstruction }) {
         method: "POST",
         json: { integration: entry.integration, profile: entry.backend, env_url: url },
       });
-      if (!statusSlot.isConnected) return;
+      if (S.externalProbeSeq !== reqId) return;
+      form.probing = false;
+      form.probeId = null;
+      if (
+        !statusSlot.isConnected
+        || S.route.page !== "new"
+        || S.draft.mode !== "robot"
+        || S.draft.robotSubMode !== "external"
+        || form.robot !== reqRobot
+        || form.backend !== reqBackend
+        || urlInput.value.trim() !== url
+      ) {
+        if (statusSlot.isConnected) resetProbeControls();
+        return;
+      }
       if (info.lifecycle !== "active") {
         throw new Error("当前回合已结束，请先在机器人端准备新回合。");
       }
       S.draft.externalRobot = { ...entry, url, info };
-      if (!S.draft.instructions.external.trim() && info.instruction) {
-        setDraftInstruction(info.instruction, "external");
-      }
-      form.probing = false;
+      applyExternalEpisodeInstruction(info);
       form.error = null;
       toast(`已连接 ${robotDisplayName(entry.robot)}`);
       renderNewRun({ focusPrompt: true });
     } catch (err) {
+      if (S.externalProbeSeq !== reqId) return;
       form.probing = false;
+      form.probeId = null;
+      if (
+        !statusSlot.isConnected
+        || S.route.page !== "new"
+        || S.draft.mode !== "robot"
+        || S.draft.robotSubMode !== "external"
+        || form.robot !== reqRobot
+        || form.backend !== reqBackend
+        || urlInput.value.trim() !== url
+      ) {
+        if (statusSlot.isConnected) resetProbeControls();
+        return;
+      }
       form.error = err.message;
-      if (!statusSlot.isConnected) return;
       put(statusSlot, el("div", { class: "notice error", text: `连接失败：${err.message}` }));
       connectBtn.disabled = false;
       connectBtn.textContent = "连接机器人";
@@ -2069,9 +2172,13 @@ function buildRobotDebugPanel({ onSetInstruction }) {
 
   connectBtn.onclick = doProbe;
   urlInput.oninput = () => {
+    invalidateExternalProbe();
     const val = urlInput.value.trim();
+    const defaultUrl = currentEntry()?.default_url || "";
     form.url = urlInput.value;
-    form.customUrl = Boolean(val) && val !== selectedEntry()?.default_url;
+    form.customUrl = Boolean(val) && val !== defaultUrl;
+    form.error = null;
+    resetProbeControls();
   };
   urlInput.onkeydown = (e) => {
     if (e.key === "Enter") {
@@ -2103,11 +2210,13 @@ function buildRobotDebugPanel({ onSetInstruction }) {
         }),
         onPick: (name) => {
           if (form.robot === name) return;
+          invalidateExternalProbe();
           form.robot = name;
           const nextBackends = sortedRobotBackends(robots, name);
           form.backend = nextBackends[0].backend;
           if (!form.customUrl) form.url = nextBackends[0].default_url;
           form.error = null;
+          resetProbeControls();
           paintExtControls();
         },
       }),
@@ -2135,9 +2244,11 @@ function buildRobotDebugPanel({ onSetInstruction }) {
         onPick: (backend) => {
           const picked = backends.find((b) => b.backend === backend);
           if (!picked || form.backend === backend) return;
+          invalidateExternalProbe();
           form.backend = picked.backend;
           if (!form.customUrl) form.url = picked.default_url;
           form.error = null;
+          resetProbeControls();
           paintExtControls();
         },
       }),
