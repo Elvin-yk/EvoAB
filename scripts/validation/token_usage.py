@@ -22,7 +22,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from evoab.tools.code import CodeTools
 from evoab.agent.contracts import AgentResult
-from evoab.agent.loop import _scoped_compaction
 from evoab.apps.workbench import Workbench
 from evoab.apps.workbench.cli import main as workbench_main
 from evoab.apps.workbench.runs import collect_usage, summarize_run, usage_totals
@@ -243,17 +242,12 @@ class PhysicalLLMCallLedgerTests(unittest.TestCase):
                         _fake_call(inp=1000, out=100, total=1140, cache_read=300, cache_write=100,
                                    duration_ms=600, started_at_ms=1_000_200, finish_reason="tool_calls")
                     )
-                    # Compaction nested inside main agent scope preserves role="main" and sets phase="compaction".
-                    compact_fn = _scoped_compaction(
-                        lambda: record_run_llm_call(
+                    # Nested compaction scope inside main agent scope preserves role="main" and sets phase="compaction".
+                    with llm_call_scope(run_dir, role="main", phase="compaction", preset="p-main"):
+                        record_run_llm_call(
                             _fake_call(inp=2000, out=150, total=2150, cache_read=1500,
                                        duration_ms=500, started_at_ms=1_001_000)
-                        ),
-                        session_dir=run_dir,
-                        role="main",
-                        preset="p-main",
-                    )
-                    await compact_fn()
+                        )
 
             asyncio.run(_exercise())
 
@@ -597,13 +591,12 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
                 "",
             )
 
-    def test_watermarked_image_pruner_jpeg_verifier_triangulate_and_feedback(self):
-        import copy
+    def test_jpeg_verifier_triangulate_and_feedback(self):
         import io
         import numpy as np
         from PIL import Image
         from pydantic import ValidationError
-        from evoab.agent.calls import WatermarkedImagePruner, encode_model_image
+        from evoab.agent.calls import encode_model_image
         from evoab.envs.protocol.snapshots import CameraFrame
         from evoab.servers.verifier.model import IndependentVerdict, ReviewNotes, Verdict, _spread
         from evoab.tools.clean import feedback_view
@@ -623,37 +616,7 @@ class ObsVerifierAndSequenceTests(unittest.TestCase):
         _, rgba_mime = encode_model_image(rgba_buf.getvalue(), "image/png")
         self.assertEqual(rgba_mime, "image/png")
 
-        # 2) WatermarkedImagePruner preserves KV prefix across turns between batch jumps without mutating inputs.
-        pruner = WatermarkedImagePruner(keep_recent=2, prune_threshold=4)
-        msgs = [{"role": "system", "content": "sys"}]
-        for idx in range(1, 8):
-            msgs.append({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": f"turn {idx}"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,IMG{idx}"}},
-                ],
-            })
-            before = copy.deepcopy(msgs)
-            out = pruner.prune(msgs)
-            self.assertEqual(msgs, before)
-            kept_imgs = sum(
-                1 for m in out if isinstance(m.get("content"), list)
-                and any(p.get("type") == "image_url" for p in m["content"])
-            )
-            if idx <= 4:
-                self.assertEqual(kept_imgs, idx)
-            elif idx == 5:
-                self.assertEqual(kept_imgs, 2)
-                prefix_turn5 = out[:6]
-            elif idx == 6:
-                self.assertEqual(kept_imgs, 3)
-                self.assertEqual(out[:6], prefix_turn5)  # Byte-identical KV prefix!
-            elif idx == 7:
-                self.assertEqual(kept_imgs, 4)
-                self.assertEqual(out[:6], prefix_turn5)  # Still byte-identical KV prefix!
-
-        # 3) ReviewNotes/Verdict deduplicate & cap >32 strict int evidence IDs, reject unhashable/bool via ValidationError, and _spread handles limit<=1.
+        # 2) ReviewNotes/Verdict deduplicate & cap >32 strict int evidence IDs, reject unhashable/bool via ValidationError, and _spread handles limit<=1.
         notes = ReviewNotes.model_validate({
             "observations": "x" * 4500,
             "evidence": list(range(1, 40)),

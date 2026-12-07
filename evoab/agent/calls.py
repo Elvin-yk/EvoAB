@@ -25,11 +25,7 @@ from evoab.records.artifacts.usage import interval_duration
 _LIVE_TEXT_LIMIT = 16_000
 _LIVE_TEXT_HEAD = 2_000
 _LIVE_FLUSH_INTERVAL_S = 0.35
-#: Batch-pruned visual context window: keep latest N image turns, prune only when > threshold to preserve KV prefix cache.
-_KEEP_RECENT_IMAGE_TURNS = 2
-_PRUNE_IMAGE_THRESHOLD = 4
 _MODEL_IMAGE_JPEG_QUALITY = 85
-_OMITTED_IMAGE_NOTE = "[Earlier observation image omitted to save tokens; rely on the latest images and tool feedback JSON for current state.]"
 
 
 def encode_model_image(
@@ -63,107 +59,6 @@ def encode_model_image(
     except Exception:  # noqa: BLE001 - fall back to original bytes on any decode issue.
         pass
     return data, mime_type
-
-
-def _message_has_image(message: dict[str, Any]) -> bool:
-    content = message.get("content")
-    if not isinstance(content, list):
-        return False
-    return any(isinstance(part, dict) and part.get("type") in ("image_url", "image") for part in content)
-
-
-def _stripped_image_content(content: list[Any]) -> tuple[list[Any], int]:
-    kept: list[Any] = []
-    removed = 0
-    for part in content:
-        if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
-            removed += 1
-        else:
-            kept.append(part)
-    if removed:
-        kept.append({"type": "text", "text": f"{_OMITTED_IMAGE_NOTE} ({removed} image(s) omitted)"})
-    return kept, removed
-
-
-def _strip_message_images(message: dict[str, Any]) -> bool:
-    content = message.get("content")
-    if not isinstance(content, list):
-        return False
-    kept, removed = _stripped_image_content(content)
-    if not removed:
-        return False
-    message["content"] = kept
-    return True
-
-
-class WatermarkedImagePruner:
-    """Batch-prune stale historical images with a monotonic watermark for wire requests.
-
-    Unlike in-place mutation of raw transcripts (which nanobot's
-    ``ContextCompactionState.accepted_messages`` ignores below its accepted
-    boundary), applying this non-destructive pruner on provider wire messages
-    guarantees bounded image count while keeping the pruned prefix byte-identical
-    across turns between batch advances so KV prefix caching stays warm.
-    """
-
-    def __init__(
-        self,
-        *,
-        keep_recent: int = _KEEP_RECENT_IMAGE_TURNS,
-        prune_threshold: int = _PRUNE_IMAGE_THRESHOLD,
-    ) -> None:
-        if keep_recent < 1 or prune_threshold < keep_recent:
-            raise ValueError("prune_threshold must be >= keep_recent >= 1")
-        self.keep_recent = keep_recent
-        self.prune_threshold = prune_threshold
-        self._watermark = 0
-        self._lock = threading.Lock()
-
-    def prune(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        image_indices = [i for i, msg in enumerate(messages) if _message_has_image(msg)]
-        count = len(image_indices)
-        with self._lock:
-            if count < self._watermark:
-                # Compaction or a fresh prompt shortened the conversation; reset watermark.
-                self._watermark = 0
-            if count - self._watermark > self.prune_threshold:
-                self._watermark = count - self.keep_recent
-            cut = self._watermark
-        if cut <= 0:
-            return messages
-        prune_set = set(image_indices[:cut])
-        out: list[dict[str, Any]] = []
-        for idx, msg in enumerate(messages):
-            if idx in prune_set and isinstance(msg.get("content"), list):
-                kept, removed = _stripped_image_content(msg["content"])
-                out.append({**msg, "content": kept} if removed else msg)
-            else:
-                out.append(msg)
-        return out
-
-
-def prune_stale_images(
-    messages: list[dict[str, Any]],
-    *,
-    keep_recent: int = _KEEP_RECENT_IMAGE_TURNS,
-    prune_threshold: int = _PRUNE_IMAGE_THRESHOLD,
-) -> int:
-    """Batch-prune stale observation images in-place while preserving KV prefix cache between prunes.
-
-    Only mutates ``messages`` once image-bearing messages exceed ``prune_threshold``,
-    replacing image blocks in all but the ``keep_recent`` newest image-bearing messages
-    while preserving all text, instructions, and tool feedback JSON intact.
-    """
-    if keep_recent < 1 or prune_threshold < keep_recent:
-        raise ValueError("prune_threshold must be >= keep_recent >= 1")
-    image_indices = [i for i, msg in enumerate(messages) if _message_has_image(msg)]
-    if len(image_indices) <= prune_threshold:
-        return 0
-    pruned = 0
-    for idx in image_indices[:-keep_recent]:
-        if _strip_message_images(messages[idx]):
-            pruned += 1
-    return pruned
 
 
 def _bound_live_text(text: str, limit: int = _LIVE_TEXT_LIMIT) -> str:
