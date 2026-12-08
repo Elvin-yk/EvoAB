@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import socket
 import sys
 import time
 import json
@@ -18,6 +17,7 @@ from evoab.agent.contracts import AgentLaunch
 from evoab.agent.loop import agent_launch, list_agent_launches
 from evoab.config import REASONING_EFFORTS
 from evoab.embody import ROBOT_BACKENDS
+from evoab.envs.docker.process import free_port
 from evoab.apps.workbench import benchmarks, jobs
 from evoab.apps.workbench.runs import STUDIO_DIR
 
@@ -201,17 +201,14 @@ def _agent_option_flags(request: LaunchRequest, agent: AgentLaunch) -> list[str]
     return flags
 
 
-def free_port() -> int:
-    """A currently free local port for the run's environment service, so runs can overlap."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _build_command(request: LaunchRequest, method: dict, agent: AgentLaunch, output_root: Path,
                    recipe_path: Path | None = None) -> list[str]:
     target = ROBOT_BACKENDS.get(request.integration)
-    if target:
+    if request.integration == "robot_sim":
+        flags = ["--robot-sim", request.profile, "--task", request.task]
+        if request.instruction:
+            flags.extend(("--instruction", request.instruction))
+    elif target:
         flags = ["--robot", target.robot, "--backend", target.backend, "--instruction", request.instruction,
                  "--env-url", request.env_url, "--run-id", request.episode_id,
                  "--episode-instance-id", request.episode_instance_id]
@@ -255,7 +252,15 @@ def _check_episode_choice(request: LaunchRequest, task: dict) -> None:
 def validate(request: LaunchRequest) -> dict:
     request, method, agent = resolve_selection(request)
     target = ROBOT_BACKENDS.get(request.integration)
-    if target:
+    if request.integration == "robot_sim":
+        from evoab.embody.mujoco.manifest import load_profile
+        if request.env_url or request.episode_id or request.episode_instance_id:
+            raise ValueError("Managed robot simulations own their episode")
+        profile = load_profile(request.profile)
+        scene = profile.task(request.task)
+        task = {"suite": None, "embodiment": profile.robot, "instruction": scene.instruction,
+                "max_steps": scene.max_steps}
+    elif target:
         if (not request.env_url or not request.episode_id or not isinstance(request.episode_instance_id, str)
                 or not re.fullmatch(r"[0-9a-f]{32}", request.episode_instance_id)):
             raise ValueError("Inspect the prepared episode before launching")
@@ -406,7 +411,7 @@ def launch(request: LaunchRequest, task: dict, runs_root: Path, *, episode_fd: i
     verifier_model = None if opt_out else (raw_verifier or (request.model if auto_verify else None))
     effective_request = replace(
         request if (target or custom_instruction) else replace(request, instruction=None),
-        verifier_model=verifier_model,
+        verifier_model="none" if opt_out and request.integration == "robot_sim" else verifier_model,
     )
     jobs.start(
         _build_command(effective_request, method, agent, runs_root, recipe_path),

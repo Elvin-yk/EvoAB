@@ -19,10 +19,14 @@ _INTEGRATION_REGISTRY: dict[str, Any] = {}
 def load_integration(name: str) -> Any:
     """Load an integration lazily and validate its session entry point."""
     if name not in _INTEGRATION_REGISTRY:
-        if name not in ROBOT_BACKENDS and not any(entry.integration == name for entry in REGISTRY):
+        if name == "robot_sim":
+            module_name = "evoab.embody.mujoco"
+        elif robot := ROBOT_BACKENDS.get(name):
+            module_name = robot.module
+        elif any(entry.integration == name for entry in REGISTRY):
+            module_name = f"evoab.envs.{name}"
+        else:
             raise ValueError(f"Unknown integration {name!r}")
-        robot = ROBOT_BACKENDS.get(name)
-        module_name = robot.module if robot else f"evoab.envs.{name}"
         try:
             module = importlib.import_module(module_name)
         except ModuleNotFoundError as error:
@@ -94,7 +98,12 @@ def resolve_benchmark(name: str | None) -> tuple[str, str | None]:
     raise ValueError(f"Unknown benchmark {name!r} (see evoab benchmarks list)")
 
 
-def resolve_target(benchmark: str | None, robot: str | None, backend: str | None) -> tuple[str, str | None]:
+def resolve_target(benchmark: str | None, robot: str | None, backend: str | None,
+                   *, robot_sim: str | None = None) -> tuple[str, str | None]:
+    if robot_sim is not None:
+        if robot or backend or benchmark:
+            raise ValueError("--robot-sim is a standalone target")
+        return "robot_sim", None
     if robot:
         if benchmark:
             raise ValueError("Select exactly one of --benchmark and --robot")
@@ -111,7 +120,8 @@ def apply_target(args) -> None:
     benchmarks with suites, the plain name otherwise. One image serves every suite.
     """
     args.integration, args.runtime_profile = resolve_target(
-        args.benchmark, getattr(args, "robot", None), getattr(args, "backend", None))
+        args.benchmark, getattr(args, "robot", None), getattr(args, "backend", None),
+        robot_sim=getattr(args, "robot_sim", None))
     task = getattr(args, "task", None)
     if args.benchmark and task and "/" in task:
         suite, _, name = task.rpartition("/")

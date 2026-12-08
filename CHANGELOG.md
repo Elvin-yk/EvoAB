@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Studio robot debugging and `evoab run --robot-sim PROFILE --task TASK` can
+  launch a host-configured MuJoCo scene and release it after the run. To use
+  automatic startup, install a robot profile on the simulation host. Existing
+  benchmark and external-service commands require no migration.
+
 - Bound tool-calling agent requests to the fixed initial prompt, an in-place
   maintained state block (`robot_state` adapted to the connected embodiment,
   per-object `located_objects` keyed by `locate`'s `target` argument, and

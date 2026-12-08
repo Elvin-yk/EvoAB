@@ -1,0 +1,51 @@
+id = "openarm_debug"
+title = "OpenArm pedestal"
+simulator = "mujoco"
+robot = "openarm"
+
+[runtime]
+python = "~/venvs/evoab-mujoco/bin/python"
+env = { MUJOCO_GL = "egl" }
+
+[robot_model]
+control_hz = 20
+keyframe = "home"
+calibrated = true
+
+[robot_model.cameras]
+scene = "camera_head_left"
+left_wrist = "camera_wrist_left"
+right_wrist = "camera_wrist_right"
+
+[robot_model.arms.left]
+joints = ["openarm_left_joint1", "openarm_left_joint2", "openarm_left_joint3", "openarm_left_joint4", "openarm_left_joint5", "openarm_left_joint6", "openarm_left_joint7"]
+actuators = ["left_joint1_ctrl", "left_joint2_ctrl", "left_joint3_ctrl", "left_joint4_ctrl", "left_joint5_ctrl", "left_joint6_ctrl", "left_joint7_ctrl"]
+ee_site = "left_ee_control_point"
+gripper_joints = ["openarm_left_finger_joint1", "openarm_left_finger_joint2"]
+gripper_actuator = "left_finger1_ctrl"
+gripper_closed = 0.0
+grasp_site_description = "OpenArm wrist site. The pinch surface lies about 0.15 m along local -Z."
+
+[robot_model.arms.right]
+joints = ["openarm_right_joint1", "openarm_right_joint2", "openarm_right_joint3", "openarm_right_joint4", "openarm_right_joint5", "openarm_right_joint6", "openarm_right_joint7"]
+actuators = ["right_joint1_ctrl", "right_joint2_ctrl", "right_joint3_ctrl", "right_joint4_ctrl", "right_joint5_ctrl", "right_joint6_ctrl", "right_joint7_ctrl"]
+ee_site = "right_ee_control_point"
+gripper_joints = ["openarm_right_finger_joint1", "openarm_right_finger_joint2"]
+gripper_actuator = "right_finger1_ctrl"
+gripper_closed = 0.0
+grasp_site_description = "OpenArm wrist site. The pinch surface lies about 0.15 m along local -Z."
+
+[[tasks]]
+id = "reach_left"
+title = "Raise the left wrist"
+scene_xml = "~/openarm_mujoco/v2/pedestal/pedestal.xml"
+instruction = "Raise the left wrist 4 cm along world +Z from home. Preserve its orientation and verify the measured pose."
+max_steps = 160
+evaluator = "eval_hooks.py:check_lift"
+
+[[tasks]]
+id = "inspect_home"
+title = "Inspect the home pose"
+scene_xml = "~/openarm_mujoco/v2/pedestal/pedestal.xml"
+instruction = "Capture the scene and both wrists at the home pose. Report what is visible."
+max_steps = 80

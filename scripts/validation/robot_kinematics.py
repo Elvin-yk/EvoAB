@@ -248,6 +248,354 @@ assert "mujoco" not in sys.modules
             self.assertTrue((local.root / event.image_paths["scene"]).is_file())
             self.assertTrue((local.root / event.snapshot_ref).is_file())
 
+    def test_robot_sim_bind_arm_rejects_actuator_dynamics(self):
+        import importlib
+        import types
+        from unittest.mock import patch
+        from evoab.embody.mujoco.manifest import ArmMapping
+
+        fake_mujoco = types.ModuleType("mujoco")
+        fake_mujoco.MjModel = object
+        fake_mujoco.mjtTrn = types.SimpleNamespace(mjTRN_JOINT=0)
+        fake_mujoco.mjtGain = types.SimpleNamespace(mjGAIN_FIXED=0)
+        fake_mujoco.mjtBias = types.SimpleNamespace(mjBIAS_AFFINE=1)
+        fake_mujoco.mjtDyn = types.SimpleNamespace(
+            mjDYN_NONE=0, mjDYN_INTEGRATOR=1, mjDYN_FILTER=2, mjDYN_FILTEREXACT=3,
+        )
+        fake_mujoco.mjtJoint = types.SimpleNamespace(mjJNT_SLIDE=2, mjJNT_HINGE=3)
+
+        class FakeModel:
+            def __init__(self, dyntypes):
+                self._joints = {"j0": 0, "f0": 1}
+                self._joint_names = {0: "j0", 1: "f0"}
+                self._actuators = {"a0": 0, "g0": 1}
+                self._actuator_names = {0: "a0", 1: "g0"}
+                self.body_jntadr = np.array([0, 0])
+                self.body_jntnum = np.array([0, 1])
+                self.body_parentid = np.array([0, 0])
+                self.actuator_trntype = np.array([0, 0])
+                self.actuator_trnid = np.array([[0, -1], [1, -1]])
+                self.actuator_gear = np.array([[1.0, 0, 0, 0, 0, 0], [1.0, 0, 0, 0, 0, 0]])
+                self.actuator_gaintype = np.array([0, 0])
+                self.actuator_biastype = np.array([1, 1])
+                self.actuator_dyntype = np.array(dyntypes)
+                self.actuator_gainprm = np.array([[100.0, 0, 0], [50.0, 0, 0]])
+                self.actuator_biasprm = np.array([[0.0, -100.0, 0], [0.0, -50.0, 0]])
+                self.actuator_ctrllimited = np.array([1, 1])
+                self.actuator_ctrlrange = np.array([[-1.0, 1.0], [0.0, 0.04]])
+                self.jnt_limited = np.array([1, 1])
+                self.jnt_range = np.array([[-1.0, 1.0], [0.0, 0.04]])
+                self.jnt_type = np.array([3, 2])
+                self.jnt_qposadr = np.array([0, 1])
+                self.jnt_dofadr = np.array([0, 1])
+
+            def joint(self, key):
+                if isinstance(key, str):
+                    return types.SimpleNamespace(id=self._joints[key], name=key)
+                return types.SimpleNamespace(id=int(key), name=self._joint_names[int(key)])
+
+            def actuator(self, key):
+                if isinstance(key, str):
+                    return types.SimpleNamespace(id=self._actuators[key], name=key)
+                return types.SimpleNamespace(id=int(key), name=self._actuator_names[int(key)])
+
+            def site(self, name):
+                return types.SimpleNamespace(id=0, name=name, bodyid=np.array([1]))
+
+        spec = ArmMapping(
+            joints=["j0"], actuators=["a0"], ee_site="ee",
+            gripper_joints=["f0"], gripper_actuator="g0",
+        )
+        saved_runner = sys.modules.pop("evoab.embody.mujoco.runner", None)
+        try:
+            with patch.dict(sys.modules, {"mujoco": fake_mujoco}):
+                runner = importlib.import_module("evoab.embody.mujoco.runner")
+                arm = runner.bind_arm(FakeModel([0, 0]), spec)
+                self.assertEqual(arm.gripper_drive, 1)
+                with self.assertRaisesRegex(ValueError, "bounded direct position actuator"):
+                    runner.bind_arm(FakeModel([3, 0]), spec)
+                with self.assertRaisesRegex(ValueError, "bounded direct position actuator"):
+                    runner.bind_arm(FakeModel([0, 1]), spec)
+        finally:
+            sys.modules.pop("evoab.embody.mujoco.runner", None)
+            if saved_runner is not None:
+                sys.modules["evoab.embody.mujoco.runner"] = saved_runner
+
+    def test_robot_sim_deployment_preserves_failed_state_on_close(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from evoab.embody.mujoco.deployment import RobotSimDeployment
+
+        fake_profile = SimpleNamespace(
+            id="demo_bot",
+            runtime=SimpleNamespace(python=Path(sys.executable), env={}),
+            task=lambda task_id: SimpleNamespace(id=task_id),
+            model_dump_json=lambda: "{}",
+        )
+
+        class FakeOwnedProcess:
+            def __init__(self, *, wait_outcome):
+                self.process = SimpleNamespace(pid=4242, returncode=1)
+                self.forced = False
+                self._wait_outcome = wait_outcome
+                self.closed_calls = 0
+
+            def start(self, *, input_data=None):
+                return self
+
+            def wait_ready(self, url, expected, timeout=60):
+                if isinstance(self._wait_outcome, BaseException):
+                    raise self._wait_outcome
+                return self._wait_outcome
+
+            def close(self):
+                self.closed_calls += 1
+
+        # 1) Startup failure records state="failed" + error details and is preserved across close().
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            args = SimpleNamespace(robot_sim="demo_bot", task="t1", seed=0, startup_timeout_s=5, shutdown_timeout_s=2)
+            proc = FakeOwnedProcess(wait_outcome=RuntimeError("runner crashed during init"))
+            dep = RobotSimDeployment(args, out, "run_fail")
+            with (
+                patch("evoab.embody.mujoco.deployment.load_profile", return_value=fake_profile),
+                patch("evoab.embody.mujoco.deployment.free_port", return_value=19991),
+                patch("evoab.embody.mujoco.deployment.OwnedProcess", return_value=proc),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "runner crashed during init"):
+                    dep.start()
+            dep.close()
+            rec = json.loads((out / "deployment.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["state"], "failed")
+            self.assertEqual(rec["error"], "runner crashed during init")
+            self.assertEqual(rec["error_type"], "RuntimeError")
+            self.assertTrue(rec["closed"])
+            self.assertIn("started_at", rec)
+            self.assertIn("failed_at", rec)
+            self.assertEqual(proc.closed_calls, 1)
+
+        # 2) Ready deployment keeps state="ready" after close() instead of overwriting to "closed".
+        with tempfile.TemporaryDirectory() as tmp:
+            from evoab.envs.protocol.contracts import (
+                ArmControlCapabilities, ArmDescription, CameraDescription, EnvironmentDescription, EpisodeInfo,
+            )
+
+            out = Path(tmp)
+            args = SimpleNamespace(robot_sim="demo_bot", task="t1", seed=0, startup_timeout_s=5, shutdown_timeout_s=2)
+            instance_id = "a" * 32
+            valid_info = EpisodeInfo(
+                integration="robot_sim",
+                episode_id="run_ok",
+                task="Lift wrist",
+                metadata={"episode_instance_id": instance_id},
+                environment=EnvironmentDescription(
+                    arms=[ArmDescription(
+                        name="left", control_frame="world", rotation_radius_m=0.1,
+                        grasp_site_description="ee", joint_names=["j1"],
+                        control=ArmControlCapabilities(commands=["pose"]),
+                    )],
+                    cameras=[CameraDescription(name="scene", role="scene", has_depth=False, has_calibration=True)],
+                    control_frequency_hz=20,
+                    max_episode_steps=100,
+                    metadata={"physical_hardware": False},
+                ),
+            ).model_dump()
+            proc = FakeOwnedProcess(wait_outcome=valid_info)
+            proc.process.returncode = 0
+            dep = RobotSimDeployment(args, out, "run_ok")
+            with (
+                patch("evoab.embody.mujoco.deployment.load_profile", return_value=fake_profile),
+                patch("evoab.embody.mujoco.deployment.free_port", return_value=19992),
+                patch("evoab.embody.mujoco.deployment.OwnedProcess", return_value=proc),
+            ):
+                dep.start()
+            dep.close()
+            rec = json.loads((out / "deployment.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["state"], "ready")
+            self.assertTrue(rec["closed"])
+            self.assertIn("ready_at", rec)
+            self.assertEqual(rec["episode_instance_id"], instance_id)
+
+        # 3) Interrupted startup preserves state="starting" so trace classifies it as interrupted.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            args = SimpleNamespace(robot_sim="demo_bot", task="t1", seed=0, startup_timeout_s=5, shutdown_timeout_s=2)
+            proc = FakeOwnedProcess(wait_outcome=KeyboardInterrupt())
+            dep = RobotSimDeployment(args, out, "run_int")
+            with (
+                patch("evoab.embody.mujoco.deployment.load_profile", return_value=fake_profile),
+                patch("evoab.embody.mujoco.deployment.free_port", return_value=19993),
+                patch("evoab.embody.mujoco.deployment.OwnedProcess", return_value=proc),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    dep.start()
+            dep.close()
+            rec = json.loads((out / "deployment.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["state"], "starting")
+            self.assertTrue(rec["closed"])
+
+    def test_robot_sim_manifest_discovery_and_invalid_diagnostics(self):
+        from unittest.mock import patch
+        from evoab.embody.mujoco import manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            robots = cfg / "robots"
+            scenes = robots / "scenes"
+            scenes.mkdir(parents=True)
+            (scenes / "ok.xml").write_text("<mujoco/>", encoding="utf-8")
+            (robots / "good_bot.toml").write_text(
+                f'id = "good_bot"\n'
+                f'title = "Good Bot"\n'
+                f'simulator = "mujoco"\n'
+                f'robot = "openarm"\n'
+                f'[runtime]\npython = "{sys.executable}"\n'
+                f'[robot_model]\ncameras = {{ scene = "main" }}\n'
+                f'[robot_model.arms.left]\njoints = ["j1"]\nactuators = ["a1"]\nee_site = "ee"\n'
+                f'gripper_joints = ["f1"]\ngripper_actuator = "g1"\n'
+                f'[[tasks]]\nid = "t1"\ntitle = "Task 1"\nscene_xml = "scenes/ok.xml"\n'
+                f'instruction = "Do task"\n',
+                encoding="utf-8",
+            )
+            (robots / "broken_bot.toml").write_text(
+                f'id = "broken_bot"\n'
+                f'title = "Broken Bot"\n'
+                f'simulator = "mujoco"\n'
+                f'robot = "openarm"\n'
+                f'[runtime]\npython = "{sys.executable}"\n'
+                f'[robot_model]\ncameras = {{ scene = "main" }}\n'
+                f'[robot_model.arms.left]\njoints = ["j1"]\nactuators = ["a1"]\nee_site = "ee"\n'
+                f'gripper_joints = ["f1"]\ngripper_actuator = "g1"\n'
+                f'[[tasks]]\nid = "t1"\ntitle = "Task 1"\nscene_xml = "scenes/does_not_exist.xml"\n'
+                f'instruction = "Do task"\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"EVOAB_CONFIG_DIR": str(cfg)}):
+                rows = {row["id"]: row for row in manifest.catalog()}
+                self.assertEqual(set(rows), {"good_bot", "broken_bot"})
+                self.assertIsNone(rows["good_bot"].get("error"))
+                self.assertEqual([t["id"] for t in rows["good_bot"]["tasks"]], ["t1"])
+                self.assertIn("Missing file", rows["broken_bot"]["error"])
+                self.assertIn("scenes/does_not_exist.xml", rows["broken_bot"]["error"])
+                profile = manifest.load_profile("good_bot")
+                self.assertEqual(profile.id, "good_bot")
+                self.assertEqual(profile.task("t1").scene_xml, (scenes / "ok.xml").absolute())
+
+    def test_robot_sim_finish_evaluator_runs_at_most_once(self):
+        import importlib
+        import types
+        from unittest.mock import patch
+
+        fake_mujoco = types.ModuleType("mujoco")
+        fake_mujoco.MjModel = object
+        saved_runner = sys.modules.pop("evoab.embody.mujoco.runner", None)
+        try:
+            with patch.dict(sys.modules, {"mujoco": fake_mujoco}):
+                runner = importlib.import_module("evoab.embody.mujoco.runner")
+
+                def make_sim(hook):
+                    sim = object.__new__(runner.RobotSimulation)
+                    sim.model = object()
+                    sim.data = object()
+                    sim.steps = 7
+                    sim.outcome = None
+                    sim._finish_error = None
+                    sim.evaluator = hook
+                    return sim
+
+                # 1) Raising hook is called once; retry re-raises the cached error without re-invoking hook.
+                calls = {"n": 0}
+
+                def boom(model, data, steps):
+                    calls["n"] += 1
+                    raise RuntimeError("hook failed")
+
+                sim = make_sim(boom)
+                with self.assertRaisesRegex(RuntimeError, "hook failed"):
+                    sim.finish("done")
+                with self.assertRaisesRegex(RuntimeError, "hook failed"):
+                    sim.finish("server_shutdown")
+                self.assertEqual(calls["n"], 1)
+
+                # 2) Invalid return value is cached as ValueError; retry does not re-invoke hook.
+                calls["n"] = 0
+
+                def bad_return(model, data, steps):
+                    calls["n"] += 1
+                    return "not-a-bool"
+
+                sim2 = make_sim(bad_return)
+                with self.assertRaisesRegex(ValueError, "boolean task_success"):
+                    sim2.finish("done")
+                with self.assertRaisesRegex(ValueError, "boolean task_success"):
+                    sim2.finish("server_shutdown")
+                self.assertEqual(calls["n"], 1)
+
+                # 3) Valid return value is cached and reused without re-invoking hook.
+                calls["n"] = 0
+
+                def ok_hook(model, data, steps):
+                    calls["n"] += 1
+                    return {"task_success": True, "score": 1.0}
+
+                sim3 = make_sim(ok_hook)
+                first = sim3.finish("done")
+                second = sim3.finish("server_shutdown")
+                self.assertEqual(first, second)
+                self.assertTrue(first["task_success"])
+                self.assertEqual(calls["n"], 1)
+
+                # 4) Non-JSON measurement value (set) is rejected and cached without re-invoking hook.
+                calls["n"] = 0
+
+                def bad_set_hook(model, data, steps):
+                    calls["n"] += 1
+                    return {"task_success": True, "contact_ids": {1, 2}}
+
+                sim4 = make_sim(bad_set_hook)
+                with self.assertRaises(TypeError):
+                    sim4.finish("done")
+                with self.assertRaises(TypeError):
+                    sim4.finish("server_shutdown")
+                self.assertEqual(calls["n"], 1)
+                self.assertIsNone(sim4.outcome)
+
+                # 5) Non-finite JSON value (NaN / Inf / -Inf) is rejected and cached without re-invoking hook.
+                for bad_num in (float("nan"), float("inf"), float("-inf")):
+                    calls["n"] = 0
+
+                    def bad_float_hook(model, data, steps, val=bad_num):
+                        calls["n"] += 1
+                        return {"task_success": True, "error_m": val}
+
+                    sim5 = make_sim(bad_float_hook)
+                    with self.assertRaises(ValueError):
+                        sim5.finish("done")
+                    with self.assertRaises(ValueError):
+                        sim5.finish("server_shutdown")
+                    self.assertEqual(calls["n"], 1)
+                    self.assertIsNone(sim5.outcome)
+
+                # 6) Mixed non-string dict keys that fail sorted JSON archival are rejected and cached.
+                calls["n"] = 0
+
+                def bad_key_hook(model, data, steps):
+                    calls["n"] += 1
+                    return {"task_success": True, 1: "x"}
+
+                sim6 = make_sim(bad_key_hook)
+                with self.assertRaises(TypeError):
+                    sim6.finish("done")
+                with self.assertRaises(TypeError):
+                    sim6.finish("server_shutdown")
+                self.assertEqual(calls["n"], 1)
+                self.assertIsNone(sim6.outcome)
+        finally:
+            sys.modules.pop("evoab.embody.mujoco.runner", None)
+            if saved_runner is not None:
+                sys.modules["evoab.embody.mujoco.runner"] = saved_runner
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
