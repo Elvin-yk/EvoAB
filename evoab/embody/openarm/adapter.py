@@ -27,6 +27,7 @@ class OpenArmAdapter:
     def __init__(self, native, side, run_id):
         self.native, self.side, self.run_id = native, side, run_id
         self.kinematics = OpenArmKinematics(side)
+        _ = self.kinematics._collision
         home = native("home")
         self.sample = home["sample"]
         self.joint_target = home["joint_target"]
@@ -79,7 +80,12 @@ class OpenArmAdapter:
         if (any(abs(before - now) > 0.01 for before, now in zip(start.joints, joints))
                 or not pose_matches(actual_pose, start.control_pose, 0.001, 0.01)):
             raise RequestRejected("OpenArm moved since the pose path start was measured")
-        return self.kinematics.check_joint_pose_path({self.side: joints}, request.waypoints)
+        held_joints = sample.get("joint_positions")
+        if held_joints is None:
+            raise RequestRejected("OpenArm feedback is missing bimanual joint_positions for self-collision check")
+        return self.kinematics.check_joint_pose_path(
+            {self.side: joints}, request.waypoints, held_joints=held_joints,
+        )
 
     def validate_commands(self, commands, mode):
         for command in commands:

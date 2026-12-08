@@ -67,7 +67,19 @@ def sample(side, timeout, *, with_rgb=False):
                     continue
             values = dict(zip(message.name, message.position))
             p, q = tf.transform.translation, tf.transform.rotation
-            result = {"joints": model.order_joint_positions(values), "finger_rad": values[model.gripper_joint_name],
+            other_model = arm("right" if side == "left" else "left")
+            active_joints = model.order_joint_positions(values)
+            other_joints = other_model.order_joint_positions(values)
+            active_finger = float(values[model.gripper_joint_name])
+            other_finger = float(values[other_model.gripper_joint_name])
+            joint_positions = {
+                **dict(zip(model.joint_names, active_joints)),
+                model.gripper_joint_name: active_finger,
+                **dict(zip(other_model.joint_names, other_joints)),
+                other_model.gripper_joint_name: other_finger,
+            }
+            result = {"joints": active_joints, "finger_rad": active_finger,
+                      "joint_positions": joint_positions,
                       "controller_ready": controller.server_is_ready(),
                       "pose": [p.x, p.y, p.z, q.w, q.x, q.y, q.z], "sim_time_ns": Time.from_msg(tf.header.stamp).nanoseconds}
             if with_rgb:

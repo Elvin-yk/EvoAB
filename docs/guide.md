@@ -416,13 +416,20 @@ step. Earlier accepted steps may already have moved the robot. The actor can
 request a whole-path preview separately. Galaxea still chooses the executed
 joint trajectory for each accepted pose.
 
-On hardware with the stock R1 Lite link geometry, set
-`capsule_self_collision = true` in `[kinematics]` to enable the same capsule
-profile for `check_move_feasibility`. The calibrated URDF must provide the
-arm base, six moving links, and gripper body frames on each chain. A sampled
-overlap is reported with `self_collision`, the link pair, signed clearance,
-and the fraction of the failed waypoint segment. The hardware execution
-check continues to use its existing kinematic guards.
+`check_move_feasibility` enables offline-precomputed 3D convex-hull
+self-collision checking by default (`self_collision = true` in `[kinematics]`),
+covering both arms (including held arms), torso, cameras and measured gripper
+fingers. When using the stock R1 Lite link geometry, the calibrated URDF must
+define the stock arm link frames and every `<collision>` link under `base_link`
+must exist in the hull bundle; missing links or unreadable bundles fail
+explicitly at startup. For custom collision meshes or link names, generate a
+`.npz` bundle with `python -m evoab.embody.convex_hull_builder` and point
+`collision_bundle` (relative to the TOML file unless absolute) at it, or set
+`self_collision = false` to disable convex-hull checking. A detected overlap
+returns `kinematically_feasible = false` with `reason = "self_collision"`,
+the link pair, signed clearance in metres, and the fraction of the failed
+waypoint segment. The hardware single-step execution check continues to use
+its kinematic guards.
 
 
 ```bash

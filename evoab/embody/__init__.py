@@ -1,6 +1,7 @@
 """Robot targets available to the CLI, SDK and Studio."""
 
 from evoab.embody.backend import RobotBackend
+from evoab.embody.convex_hull import CheckConvexHullCollision, ConvexHullCollision
 from evoab.embody.openarm import GAZEBO
 from evoab.embody.r1_lite import BACKENDS
 from evoab.embody.zerith_h1 import MUJOCO as ZERITH_H1_MUJOCO

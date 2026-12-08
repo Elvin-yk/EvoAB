@@ -1,42 +1,84 @@
-"""Capsule profile for the rigid links of one Galaxea R1 Lite arm."""
+"""Precomputed convex-hull self-collision helper for Galaxea R1 Lite."""
 
-import numpy as np
+from __future__ import annotations
 
-from evoab.embody.capsule_path import LinkCapsule, SerialCapsuleGuard, nonadjacent_pairs
+from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path
+import xml.etree.ElementTree as ET
 
-# Metres, link-local. The two arms share the same collision mesh coordinates.
-# Fitted to GalaxeaManipSim robot.urdf collision meshes at
-# abe7f5161eeaa150e6eaffdf443af5df7f23f356.
-_PROFILE = (
-    ("arm_base_link", 0, (-0.023823, 0.0002412, 0.0376822), (0.0240256, 0.0002412, 0.0376822), 0.033205),
-    ("arm_link1", 1, (0.0000001, -0.0019946, 0.0229439), (0.0000001, -0.0019946, 0.0659988), 0.025499),
-    ("arm_link2", 2, (-0.2355914, -0.0302641, -0.0003047), (-0.0516821, -0.0302641, -0.0003047), 0.029433),
-    ("arm_link3", 3, (0.0242156, -0.0304157, 0.0596827), (0.1134881, -0.0304157, 0.0596827), 0.056609),
-    ("arm_link4", 4, (0.0568361, -0.0259487, 0.0186925), (0.0568361, -0.0259487, 0.0538264), 0.043361),
-    ("arm_link5", 5, (0.0022645, 0.0000004, -0.0539306), (0.0022645, 0.0000004, -0.0231029), 0.019805),
-    ("arm_link6", 6, (0.0068535, -0.0123123, -0.0000106), (0.0068535, 0.0123129, -0.0000106), 0.011584),
-    ("gripper_link", 6, (-0.030455, -0.0265007, -0.0000006), (-0.030455, 0.0265012, -0.0000006), 0.024468),
+from evoab.embody.convex_hull import CheckConvexHullCollision, load_convex_hull_bundle
+
+from .interface import ARMS, arm_joints
+
+_CORE_ARM_SUFFIXES: tuple[str, ...] = (
+    "arm_base_link",
+    "arm_link1",
+    "arm_link2",
+    "arm_link3",
+    "arm_link4",
+    "arm_link5",
+    "arm_link6",
+    "gripper_link",
 )
+_FINGER_TRAVEL_M = (0.05, -0.05)
 
 
-def r1_capsule_links(side: str) -> tuple[str, ...]:
-    return tuple(f"{side}_{suffix}" for suffix, *_ in _PROFILE)
+def r1_required_links() -> tuple[str, ...]:
+    """Return the stock arm link names expected in a calibrated R1 Lite URDF."""
+    return tuple(f"{side}_{suffix}" for side in ARMS for suffix in _CORE_ARM_SUFFIXES)
+
+
+def r1_finger_joint_state(openings: Mapping[str, float]) -> dict[str, float]:
+    """Convert normalized gripper openings in [0, 1] to prismatic finger joint positions."""
+    state: dict[str, float] = {}
+    for side, opening in openings.items():
+        if side not in ARMS:
+            raise ValueError(f"Unknown R1 Lite arm side {side!r}")
+        value = float(opening)
+        state[f"{side}_gripper_finger_joint1"] = value * _FINGER_TRAVEL_M[0]
+        state[f"{side}_gripper_finger_joint2"] = value * _FINGER_TRAVEL_M[1]
+    return state
+
+
+def r1_joint_state(
+    arms: Mapping[str, Sequence[float]],
+    *,
+    held_joints: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """Build a named R1 Lite joint-state mapping for ``CheckConvexHullCollision``."""
+    state: dict[str, float] = dict(held_joints) if held_joints is not None else {}
+    for side, angles in arms.items():
+        names = arm_joints(side)
+        if len(angles) != len(names):
+            raise ValueError(f"R1 Lite {side} arm requires {len(names)} joint angles")
+        for name, value in zip(names, angles, strict=True):
+            state[name] = float(value)
+    return state
+
+
+def r1_collision_arm(links: tuple[str, str], moving_arms: Collection[str]) -> str:
+    """Attribute a bimanual collision pair to the colliding or moving arm."""
+    has_left = any(name.startswith("left_") for name in links)
+    has_right = any(name.startswith("right_") for name in links)
+    if has_left and not has_right:
+        return "left"
+    if has_right and not has_left:
+        return "right"
+    if len(moving_arms) == 1:
+        return next(iter(moving_arms))
+    return "left"
 
 
 def make_r1_collision(
-    side: str, offsets: np.ndarray, axes: np.ndarray,
-    frames: dict[str, tuple[np.ndarray, np.ndarray]],
-) -> SerialCapsuleGuard:
-    """Place the link-local profile relative to the chain's zero-pose anchors."""
-    anchors = np.vstack((np.zeros(3), np.cumsum(offsets, axis=0)))
-    capsules = []
-    for name, (_, frame, start, end, radius) in zip(r1_capsule_links(side), _PROFILE, strict=True):
-        if name not in frames:
-            raise ValueError(f"R1 Lite capsule profile requires the calibrated {name} frame")
-        position, rotation = frames[name]
-        shift = position - anchors[frame]
-        capsules.append(LinkCapsule(name, frame, rotation @ start + shift, rotation @ end + shift, radius))
-    # The link4 and link6 envelopes overlap at the nominal tabletop home
-    # posture across their intervening wrist joint.
-    excluded = {frozenset((f"{side}_arm_link4", f"{side}_arm_link6"))}
-    return SerialCapsuleGuard(offsets, axes, capsules, nonadjacent_pairs(capsules, excluded))
+    robot: ET.Element | None = None,
+    *,
+    root_link: str = "base_link",
+    bundle_path: Path | None = None,
+    margin_m: float = 0.0,
+) -> CheckConvexHullCollision:
+    """Load the precomputed R1 Lite convex-hull checker, optionally bound to a URDF."""
+    bundle = load_convex_hull_bundle("r1_lite", bundle_path=bundle_path)
+    if robot is not None:
+        required = r1_required_links() if bundle_path is None else ()
+        bundle = bundle.with_urdf_kinematics(robot, root_link=root_link, required_links=required)
+    return CheckConvexHullCollision.from_bundle(bundle, margin_m=margin_m)

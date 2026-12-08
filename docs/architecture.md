@@ -292,8 +292,13 @@ configured `OpenArmKinematics(side)` or the R1 Lite model returned by
 For the fixed-base R1 Lite simulation profile, use
 `load_stock_kinematics` with the pinned stock URDF and the configured grasp
 offset. The MuJoCo preflight uses this loader as well. It reads measured
-joints from the episode and takes its kinematic chain and capsule frames
-from the same URDF as offline callers.
+joints and finger openings from the episode and binds the precomputed convex
+hull bundle (`evoab.embody.convex_hull.CheckConvexHullCollision`) to the same
+URDF as offline callers. Both `openarm` and `r1_lite` load offline-precomputed
+`.npz` convex hull bundles from `evoab/embody/convex_hulls/` using pure NumPy
+at runtime (sphere/AABB broadphase and 3D GJK/EPA narrowphase), covering
+same-arm links, inter-arm pairs (including held arms), torso/body links, wrist
+cameras and gripper fingers. Missing or corrupt hull bundles fail explicitly.
 Supply joint angles in radians in the configured joint order and complete
 waypoints keyed by arm. Targets are expressed in the model's base frame
 (`arm_origin` for OpenArm, configured URDF base link for R1 Lite), with metre
@@ -314,6 +319,7 @@ python scripts/validation/tool_context.py           # model request window, retr
 python scripts/validation/calvin_actor.py           # CALVIN Hybrid execution against fixture services
 python scripts/validation/libero_actor.py           # LIBERO policy observation and native action binding
 python scripts/validation/observation_toolpackage.py
+python scripts/validation/convex_hull_collision.py  # convex-hull self-collision, GJK/EPA and feasibility integration
 evoab methods validate METHOD --benchmark X
 ```
 

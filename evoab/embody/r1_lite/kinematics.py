@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -12,12 +13,12 @@ import numpy as np
 from numpy.typing import ArrayLike
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from evoab.embody.capsule_path import SerialCapsuleGuard
+from evoab.embody.convex_hull import CheckConvexHullCollision
 from evoab.envs.protocol.contracts import FiniteFloat, Pose, PosePathFailure, RequestRejected
 from evoab.tools.gripper.pose import quaternion_multiply, rpy_to_quaternion
 
 from .interface import ARMS, arm_joints, same_pose
-from .self_collision import make_r1_collision
+from .self_collision import make_r1_collision, r1_collision_arm, r1_joint_state
 
 
 class IKGuards(BaseModel):
@@ -43,7 +44,8 @@ class KinematicsConfig(BaseModel):
     base_link: str = Field(min_length=1)
     tip_links: dict[Literal["left", "right"], str]
     guards: IKGuards = Field(default_factory=IKGuards)
-    capsule_self_collision: bool = False
+    self_collision: bool = True
+    collision_bundle: Path | None = None
 
     @model_validator(mode="after")
     def check_links(self) -> KinematicsConfig:
@@ -98,12 +100,12 @@ class KinematicArm:
 class PosePathIK:
     def __init__(
         self, reference: np.ndarray, arms: dict[str, KinematicArm], guards: IKGuards | None = None,
-        *, capsule_guards: dict[str, SerialCapsuleGuard] | None = None,
+        *, collision: CheckConvexHullCollision | None = None,
     ):
         self.reference = reference.copy()
         self.arms = arms
         self.guards = guards or IKGuards()
-        self.capsule_guards = capsule_guards or {}
+        self.collision = collision
         self.limits = {side: arm.limits.copy() for side, arm in arms.items()}
         self.controller_limits = {side: np.tile([-np.inf, np.inf], (len(arm.qpos), 1))
                                   for side, arm in arms.items()}
@@ -203,7 +205,11 @@ class PosePathIK:
         return PosePathFailure(arm=side, waypoint_index=waypoint_index, reason="ik_no_solution")
 
     def check_joint_pose_path(
-        self, joints: dict[str, list[float]], waypoints: list[dict[str, Pose]],
+        self,
+        joints: dict[str, list[float]],
+        waypoints: list[dict[str, Pose]],
+        *,
+        held_joints: Mapping[str, float] | None = None,
     ) -> PosePathFailure | None:
         if joints.keys() != self.arms.keys() or any(
             len(joints[side]) != len(arm.qpos) or not all(map(math.isfinite, joints[side]))
@@ -211,31 +217,50 @@ class PosePathIK:
         ):
             raise ValueError("Joint state must contain finite joint angles for every configured R1 Lite arm")
         seed = self.seed_from_joints(joints)
-        return self.check_path(waypoints, seed, self.poses(seed))
+        return self.check_path(waypoints, seed, self.poses(seed), held_joints=held_joints)
 
-    def check_path(self, waypoints: list[dict[str, Pose]], seed: np.ndarray,
-                   start_poses: dict[str, Pose], *, check_self_collision: bool = True) -> PosePathFailure | None:
+    def check_path(
+        self,
+        waypoints: list[dict[str, Pose]],
+        seed: np.ndarray,
+        start_poses: dict[str, Pose],
+        *,
+        check_self_collision: bool = True,
+        held_joints: Mapping[str, float] | None = None,
+    ) -> PosePathFailure | None:
         previous = start_poses
         for index, waypoint in enumerate(waypoints):
             if waypoint.keys() != self.arms.keys():
                 raise RequestRejected("Each pose waypoint must include both arms")
             next_seed = seed.copy()
+            moving_arms: list[str] = []
             for side, arm in self.arms.items():
                 target = None if same_pose(waypoint[side], previous[side]) else waypoint[side]
+                if target is not None:
+                    moving_arms.append(side)
                 joints = self.solve(side, target, seed=seed, waypoint_index=index)
                 if isinstance(joints, PosePathFailure):
                     return joints
                 next_seed[arm.qpos] = joints
-            if check_self_collision:
-                for side, guard in self.capsule_guards.items():
-                    indices = self.arms[side].qpos
-                    contact = guard.check_segment(seed[indices], next_seed[indices])
-                    if contact is not None:
-                        return PosePathFailure(
-                            arm=side, waypoint_index=index, reason="self_collision",
-                            collision_links=contact.links, collision_clearance_m=contact.clearance_m,
-                            segment_fraction=contact.segment_fraction,
-                        )
+            if check_self_collision and self.collision is not None:
+                start_state = r1_joint_state(
+                    {side: seed[arm.qpos] for side, arm in self.arms.items()},
+                    held_joints=held_joints,
+                )
+                end_state = r1_joint_state(
+                    {side: next_seed[arm.qpos] for side, arm in self.arms.items()},
+                    held_joints=held_joints,
+                )
+                contact = self.collision.check_segment(start_state, end_state)
+                if contact is not None:
+                    return PosePathFailure(
+                        arm=r1_collision_arm(contact.links, moving_arms),
+                        waypoint_index=index,
+                        reason="self_collision",
+                        collision_links=contact.links,
+                        collision_clearance_m=contact.clearance_m,
+                        segment_fraction=contact.segment_fraction,
+                    )
             seed = next_seed
             previous = waypoint
         return None
@@ -255,16 +280,26 @@ def load_hardware_kinematics(
     tip_links: dict[str, str],
     joint_names: dict[str, list[str]],
     guards: IKGuards | None = None,
-    *, capsule_self_collision: bool = False,
+    *,
+    self_collision: bool = True,
+    collision_bundle: Path | None = None,
+    margin_m: float = 0.0,
 ) -> PosePathIK:
     """Read the rigid mounts, revolute axes and SDK tip frames from an expanded URDF."""
     return _load_urdf_kinematics(
         ET.parse(urdf).getroot(), base_link, tip_links, joint_names, guards,
-        capsule_self_collision=capsule_self_collision,
+        self_collision=self_collision, collision_bundle=collision_bundle, margin_m=margin_m,
     )
 
 
-def load_stock_kinematics(urdf: Path, *, grasp_offset_x: float, guards: IKGuards | None = None) -> PosePathIK:
+def load_stock_kinematics(
+    urdf: Path,
+    *,
+    grasp_offset_x: float,
+    guards: IKGuards | None = None,
+    bundle_path: Path | None = None,
+    margin_m: float = 0.0,
+) -> PosePathIK:
     """Load the fixed-base stock arm profile from the pinned robot URDF."""
     robot = ET.parse(urdf).getroot()
     for joint in robot.findall("joint"):
@@ -273,21 +308,25 @@ def load_stock_kinematics(urdf: Path, *, grasp_offset_x: float, guards: IKGuards
     return _load_urdf_kinematics(
         robot, "base_link", {side: f"{side}_gripper_link" for side in ARMS},
         {side: arm_joints(side) for side in ARMS}, guards,
-        capsule_self_collision=True, grasp_offset_x=grasp_offset_x,
+        self_collision=True, collision_bundle=bundle_path, margin_m=margin_m,
+        grasp_offset_x=grasp_offset_x,
     )
 
 
 def _load_urdf_kinematics(
     robot: ET.Element, base_link: str, tip_links: dict[str, str],
     joint_names: dict[str, list[str]], guards: IKGuards | None,
-    *, capsule_self_collision: bool, grasp_offset_x: float = 0.0,
+    *,
+    self_collision: bool,
+    collision_bundle: Path | None = None,
+    margin_m: float = 0.0,
+    grasp_offset_x: float = 0.0,
 ) -> PosePathIK:
     links = {link.attrib["name"] for link in robot.findall("link")}
     if base_link not in links or not set(tip_links.values()) <= links:
         raise ValueError("The kinematics URDF must define the configured base and tip links")
     by_child = {joint.find("child").attrib["link"]: joint for joint in robot.findall("joint")}
     arms = {}
-    capsule_guards = {}
     offset = 0
     for side, tip_link in tip_links.items():
         chain = {}
@@ -306,13 +345,10 @@ def _load_urdf_kinematics(
         position = np.zeros(3)
         orientation = np.array([1., 0., 0., 0.])
         anchors, axes, limits = [], [], []
-        frames = {}
         for joint in reversed(chain.values()):
             origin = joint.find("origin")
             position = position + _rotation_matrix(orientation) @ _vector(origin, "xyz", "0 0 0")
             orientation = quaternion_multiply(orientation, rpy_to_quaternion(_vector(origin, "rpy", "0 0 0")))
-            if capsule_self_collision:
-                frames[joint.find("child").attrib["link"]] = (position, _rotation_matrix(orientation))
             if joint.attrib["type"] == "fixed":
                 continue
             axis = _vector(joint.find("axis"), "xyz", "1 0 0")
@@ -333,8 +369,9 @@ def _load_urdf_kinematics(
             qpos, limits, anchors, axes,
             position + _rotation_matrix(orientation)[:, 0] * grasp_offset_x, orientation,
         )
-        if capsule_self_collision:
-            model = arms[side]
-            capsule_guards[side] = make_r1_collision(side, model.offsets[:-1], model.axes, frames)
         offset += len(active)
-    return PosePathIK(np.zeros(offset), arms, guards, capsule_guards=capsule_guards)
+    collision = (
+        make_r1_collision(robot, root_link=base_link, bundle_path=collision_bundle, margin_m=margin_m)
+        if self_collision else None
+    )
+    return PosePathIK(np.zeros(offset), arms, guards, collision=collision)

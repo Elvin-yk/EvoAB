@@ -103,7 +103,10 @@ def main():
     config = HardwareConfig.model_validate(tomllib.loads(args.hardware_config.read_text(encoding="utf-8")))
     if config.kinematics is not None:
         urdf = args.hardware_config.parent / config.kinematics.urdf.expanduser()
-        config = config.model_copy(update={"kinematics": config.kinematics.model_copy(update={"urdf": urdf})})
+        updates: dict[str, Path] = {"urdf": urdf}
+        if config.kinematics.collision_bundle is not None:
+            updates["collision_bundle"] = args.hardware_config.parent / config.kinematics.collision_bundle.expanduser()
+        config = config.model_copy(update={"kinematics": config.kinematics.model_copy(update=updates)})
 
     def factory():
         transport = RosProcess(args.ros_python, config, motion=args.enable_motion, camera_topics={})

@@ -35,6 +35,7 @@ from .interface import (
     validate_path_start, validate_pose_commands, within_pose_step,
 )
 from .kinematics import KinematicsConfig, load_hardware_kinematics
+from .self_collision import r1_finger_joint_state
 
 
 class Workspace(BaseModel):
@@ -146,7 +147,8 @@ class R1LiteHardware:
             self._ik = load_hardware_kinematics(
                 model.urdf, model.base_link, model.tip_links,
                 {arm.name: arm.joint_names for arm in self.description.arms}, model.guards,
-                capsule_self_collision=model.capsule_self_collision,
+                self_collision=model.self_collision,
+                collision_bundle=model.collision_bundle,
             )
             self._kinematics_seed(self.feedback)
             self.check_pose_path = self._check_pose_path
@@ -212,7 +214,18 @@ class R1LiteHardware:
             raise RequestRejected(f"Fresh robot state is unavailable: {error}") from error
         validate_path_start(request.start.state, self._state(feedback))
         start_poses = {side: arm.pose for side, arm in feedback.arms.items()}
-        return self._ik.check_path(request.waypoints, self._kinematics_seed(feedback), start_poses)
+        held_joints = None
+        if self._ik.collision is not None:
+            bundle = self._ik.collision.bundle
+            actuated = set(bundle.actuated_indices)
+            fingers = r1_finger_joint_state({side: arm.gripper_mm / 100.0 for side, arm in feedback.arms.items()})
+            held_joints = {
+                name: val for name, val in fingers.items()
+                if (idx := bundle.joint_index.get(name)) is not None and idx in actuated
+            }
+        return self._ik.check_path(
+            request.waypoints, self._kinematics_seed(feedback), start_poses, held_joints=held_joints,
+        )
 
     def validate_commands(self, commands: list[ActionCommand], mode: str) -> None:
         for command in validate_pose_commands(commands, mode):

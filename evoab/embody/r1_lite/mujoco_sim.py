@@ -298,7 +298,7 @@ class R1Lite:
 
 
 class R1LiteWithPoseCheck(R1Lite):
-    """Expose the read-only kinematic and capsule path check."""
+    """Expose the read-only kinematic and convex-hull self-collision path check."""
 
     def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int, *, guards: IKGuards | None = None):
         super().__init__(asset_dir, episode_id, seed, max_steps, guards=guards)
@@ -311,7 +311,12 @@ class R1LiteWithPoseCheck(R1Lite):
         measured = self.read_state()
         validate_path_start(request.start.state, measured)
         joints = {side: arm.joints for side, arm in measured.arms.items()}
-        return self.preflight.check_joint_pose_path(joints, request.waypoints)
+        held_joints = {
+            name: float(value)
+            for side, arm in self.arms.items()
+            for name, value in zip(finger_joints(side), self.data.qpos[arm.finger_qpos], strict=True)
+        }
+        return self.preflight.check_joint_pose_path(joints, request.waypoints, held_joints=held_joints)
 
 
 class KinematicsEpisode(R1LiteWithPoseCheck):
