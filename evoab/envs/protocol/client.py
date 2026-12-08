@@ -111,6 +111,8 @@ class EnvironmentClient:
         if result.failure is None:
             if result.solved_waypoints != count:
                 raise ValueError("Pose path check omitted waypoints")
+            if not is_body and not request.reaches_goal and result.plan_id is not None:
+                raise ValueError("Incomplete pose path check must not return a plan_id")
         else:
             index = result.failure.waypoint_index
             if index != result.solved_waypoints or index >= count:

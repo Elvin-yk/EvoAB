@@ -686,7 +686,7 @@ def latest_working_memory(messages: list[Message]) -> dict[str, Any]:
             if isinstance(call_id, str) and call_id:
                 note["call_id"] = call_id
             if payload is not None:
-                for field in ("state_version", "kinematically_feasible", "solved_waypoints", "failure"):
+                for field in ("state_version", "kinematically_feasible", "solved_waypoints", "plan_id", "failure"):
                     if payload.get(field) is not None:
                         note[field] = payload[field]
             if error:

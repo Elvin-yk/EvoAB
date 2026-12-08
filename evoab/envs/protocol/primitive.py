@@ -16,6 +16,7 @@ from evoab.envs.protocol.contracts import (
     JointCommand,
     NativeCommand,
     PathCommand,
+    PlanCommand,
     PoseCommand,
     RequestRejected,
     StepReceipt,
@@ -57,6 +58,11 @@ class PrimitiveExecutor:
             if step_path is None:
                 raise RequestRejected("This environment does not run whole-path commands")
             receipt = step_path(command)
+        elif isinstance(command, PlanCommand):
+            step_plan = getattr(self.backend, "step_plan", None)
+            if step_plan is None:
+                raise RequestRejected("This environment does not execute checked motion plans")
+            receipt = step_plan(command)
         else:  # pragma: no cover - the discriminated contract prevents this.
             raise TypeError(f"Unsupported control command: {type(command).__name__}")
         if receipt.accepted and self.on_step is not None:

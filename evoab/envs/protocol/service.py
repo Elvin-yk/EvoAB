@@ -26,8 +26,10 @@ from evoab.envs.protocol.contracts import (
     HOLD_CURRENT_POSE,
     INSTRUCTION_AWARE_FINISH,
     LIVE_ROBOT_STATE,
+    PLANNED_JOINT_EXECUTION,
     POSE_PATH_IK,
     PathCheckRequest,
+    PlanCommand,
     PosePathCheckReply,
     PosePathCheckRequest,
     PosePathFailure,
@@ -127,12 +129,19 @@ class EnvironmentService:
         self._measure_state: Callable[[], StateMeasurement] | None = getattr(backend, "measure_state", None)
         if self._measure_state is not None and LIVE_ROBOT_STATE not in self._info.capabilities:
             self._info.capabilities.append(LIVE_ROBOT_STATE)
-        self._check_pose_path: Callable[[PosePathCheckRequest], PosePathFailure | None] | None = (
+        self._check_pose_path: Callable[[PosePathCheckRequest], PosePathFailure | PosePathCheckReply | None] | None = (
             getattr(backend, "check_pose_path", None)
         )
         if (self._check_pose_path is not None and self._measure_state is not None
                 and POSE_PATH_IK not in self._info.capabilities):
             self._info.capabilities.append(POSE_PATH_IK)
+        self._step_plan = getattr(backend, "step_plan", None)
+        if (self._step_plan is not None and self._check_pose_path is not None
+                and self._measure_state is not None):
+            if PLANNED_JOINT_EXECUTION not in self._info.capabilities:
+                self._info.capabilities.append(PLANNED_JOINT_EXECUTION)
+            if GRIPPER_PATH_CHECK not in self._info.capabilities:
+                self._info.capabilities.append(GRIPPER_PATH_CHECK)
         # Publish integration-owned static resources before any host exposes episode info.
         # This also covers prepared/batched hosts that do not use the standalone server.
         metadata = self._info.environment.metadata
@@ -252,11 +261,15 @@ class EnvironmentService:
                 raise ServiceError("stale_state", "Pose path start state is stale")
             if state.ended:
                 raise ServiceError("episode_closed", "The episode has ended")
-            failure = check(request)
+            result = check(request)
+            if isinstance(result, PosePathCheckReply):
+                if result.state_version != state.state_version:
+                    raise ServiceError("stale_state", "Pose path check reply state version mismatch")
+                return result
             return PosePathCheckReply(
                 state_version=state.state_version,
-                solved_waypoints=count if failure is None else failure.waypoint_index,
-                failure=failure,
+                solved_waypoints=count if result is None else result.waypoint_index,
+                failure=result,
             )
 
     def outcome(self) -> dict:
@@ -276,6 +289,8 @@ class EnvironmentService:
             capability = BODY_CAPABILITIES.get(request.command.kind)
             if capability and capability not in self._info.capabilities:
                 raise RequestRejected(f"Unsupported motion group: {request.command.kind}")
+            if isinstance(request.command, PlanCommand) and PLANNED_JOINT_EXECUTION not in self._info.capabilities:
+                raise RequestRejected("This environment does not execute checked motion plans")
             current = self.backend.read_state()
             if current.state_version != request.expected_state_version:
                 raise RequestRejected("Stale action proposal; capture a fresh observation")

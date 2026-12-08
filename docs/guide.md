@@ -476,10 +476,13 @@ robot in the zero state for the next query.
 ### Galaxea R1 Lite hardware
 
 The [R1 Lite hardware adapter](../evoab/embody/r1_lite/adapter.py) uses Galaxea's
-ROS 2 Humble pose controller, arm and gripper feedback, and compressed RGB
-cameras. In a prepared episode, the EvoAB `move` tool controls arm pose and
-supports grasping, releasing, and holding in place. It uses the
-SDK's end-effector origin in one fixed control frame. Keep the torso and
+ROS 2 Humble **joint position** controller (`/motion_target/target_joint_state_arm_{left,right}`
+and `/motion_target/target_position_gripper_{left,right}`), arm and gripper
+feedback, and compressed RGB cameras. In a prepared episode, `check_move_feasibility`
+solves and stores the verified joint trajectory and returns a `plan_id`, and
+`move(plan_id=...)` tracks that stored trajectory directly without recomputing IK.
+Standalone `move` remains available in V1 and dispatches single-step EvoAB IK
+solutions through the same speed-limited joint topic. Keep the torso and
 chassis fixed. See Galaxea's [motion control interface](https://docs.galaxea-dynamics.com/R1Lite/en/docs/2026/software_interface/r1lite_motion_control/)
 and [driver interface](https://docs.galaxea-dynamics.com/R1Lite/en/docs/2026/software_interface/r1lite_driver/).
 
@@ -487,9 +490,10 @@ Run the service on the SDK host. Install EvoAB in its Python 3.11+ environment
 and source the ROS 2 Humble and installed Galaxea SDK overlays in the same
 shell. The service starts a local child under the SDK's Python 3.10 to use
 `rclpy`. Pass `--ros-python` if the sourced SDK uses a different interpreter.
-Bring up the official **pose** controller in SDK target-topic mode and make
-sure it is the controller for both arms. Verify the robot has one command
-source and that the operator can stop it through the hardware controls.
+Keep `moca_adapter` in its default **joint control** mode (`end_effector_control`
+disabled; the adapter verifies `/moca_adapter/get_parameters` before every
+dispatch). Verify the robot has one command source and that the operator can
+stop it through the hardware controls.
 
 Create a TOML file with the installed `sdk_version` and fixed `frame_id`.
 To limit an arm's end-effector position, add `[workspace.left]` or
@@ -555,12 +559,22 @@ ratio of its Jacobian at the start and solution, with angular rows scaled by
 sign between the two configurations, rejects the transition. A stationary
 hold can retain its pose at a singularity.
 
-With calibrated kinematics, hardware `move` also checks each individual step
-from fresh measured joints before publishing either arm or gripper target.
-A refusal returns `accepted=false` and `execution_outcome="none"` for that
-step. Earlier accepted steps may already have moved the robot. The actor can
-request a whole-path preview separately. Galaxea still chooses the executed
-joint trajectory for each accepted pose.
+With calibrated kinematics and `moca_adapter` in joint mode, a feasible
+whole-path `check_move_feasibility` call stores the verified joint trajectory on
+the hardware adapter and returns its `plan_id` (failed or budget-exhausted checks
+issue no plan). Calling `move(plan_id=...)` verifies calibrated kinematics,
+controller joint mode, episode ownership, and fresh start joints within
+`plan_start_joint_tolerance_rad` (default `0.02 rad`) before dispatching anything.
+During execution it interpolates the stored waypoints within `max_joint_vel_rad_s`
+(default `0.5 rad/s`, cap `1.5 rad/s`), makes zero IK calls, resolves held arms,
+preserves omitted gripper commands, and compares encoder feedback against the
+expected joint angles at each step. If encoder deviation exceeds
+`joint_tracking_tolerance_rad` (default `0.10 rad`), tracking stops immediately,
+subsequent waypoints are withheld, and the receipt reports `plan_id`, progress,
+reason, expected and measured joints, and `stop_confirmed` (checked against
+`stop_position_tolerance_rad` and `stop_velocity_tolerance_rad_s`). Standalone
+`move` remains available in V1 and checks each step from fresh measured joints
+before publishing the solved joint target.
 
 On hardware with the stock R1 Lite link geometry, set
 `capsule_self_collision = true` in `[kinematics]` to enable the same capsule

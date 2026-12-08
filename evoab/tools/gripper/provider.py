@@ -6,8 +6,8 @@ from collections.abc import Collection
 from evoab.agent.context.prompt import PromptContribution
 from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.envs.protocol.contracts import (
-    GRIPPER_PATH_CHECK, LIVE_ROBOT_STATE, POSE_PATH_IK, BaseCommand, BodyPathCheckRequest, EpisodeInfo, GripperPathCheckRequest,
-    PosePathCheckRequest, RequestRejected, StepRequest, TorsoCommand,
+    GRIPPER_PATH_CHECK, LIVE_ROBOT_STATE, PLANNED_JOINT_EXECUTION, POSE_PATH_IK, BaseCommand, BodyPathCheckRequest,
+    EpisodeInfo, GripperPathCheckRequest, PlanCommand, PosePathCheckRequest, RequestRejected, StepRequest, TorsoCommand,
 )
 from evoab.tools.gripper.body import body_command, target_fields
 from evoab.tools.toolkit import ActionOutcome, ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
@@ -25,7 +25,7 @@ from evoab.tools.gripper.contracts import (
     StationaryRequest,
     motion_profiles,
 )
-from evoab.tools.gripper.opening import native_opening, normalized_opening_tolerance
+from evoab.tools.gripper.opening import native_opening, normalized_opening_tolerance, opening_tracker
 from evoab.tools.gripper.motion import ClientPrimitiveBackend, MotionExecutor, motion_execution, nominal_pose_path
 from evoab.tools.presentation import round_physical, state_for_model
 from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
@@ -49,6 +49,10 @@ def supports_move_check(capabilities: Collection[str]) -> bool:
     return {LIVE_ROBOT_STATE, POSE_PATH_IK}.issubset(capabilities)
 
 
+def supports_planned_execution(capabilities: Collection[str]) -> bool:
+    return {LIVE_ROBOT_STATE, POSE_PATH_IK, PLANNED_JOINT_EXECUTION}.issubset(capabilities)
+
+
 def tool_policies(names=NAMES):
     policies = {
         "move": ToolExecutionPolicy(resource_key="episode", return_mode="background",
@@ -61,7 +65,7 @@ def tool_policies(names=NAMES):
 
 
 def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalized_opening_tolerance=None,
-               execution="stepwise", body_fields=None):
+               execution="stepwise", body_fields=None, planned_execution=False):
     opening_models = opening_models or {}
     wholepath = execution == "wholepath"
     if opening_models and set(opening_models) != set(arms):
@@ -103,6 +107,14 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
     if body_fields:
         path_note += (" Choose exactly one group: arm targets, base, or torso. Base turns then advances. "
                       "Body targets hold the other joints; wait for measured completion before the next group.")
+    plan_fields = {}
+    if planned_execution:
+        path_note += " Or pass plan_id from check_move_feasibility to execute that verified joint trajectory without recomputing IK."
+        plan_fields["plan_id"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": "Verified joint trajectory ID returned by check_move_feasibility (mutually exclusive with targets, profile, step, tolerance, and body options).",
+        }
     return [
         ToolSpec("move",
             "Move to an absolute pose, hold, or actuate gripper. Omitted pose holds; omitted gripper retains prior command; "
@@ -114,7 +126,7 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
             schema({"profile": {"type": "string", "enum": list(MOTION_PROFILES), "default": "standard"},
                     "targets": targets, "steps": {"type": "integer", "minimum": 1, "maximum": 40},
                     "max_steps": budget, "position_tolerance_m": position_tolerance,
-                    "orientation_tolerance_rad": orientation_tolerance, **(body_fields or {})})),
+                    "orientation_tolerance_rad": orientation_tolerance, **(body_fields or {}), **plan_fields})),
     ]
 
 
@@ -164,7 +176,14 @@ class GripperTools(ToolProvider):
                 )
             )
         if CHECK_MOVE_FEASIBILITY in self.names:
-            lines.append("check_move_feasibility: verifies nominal waypoint IK without executing motion.")
+            if supports_planned_execution(getattr(self.episode.description, "capabilities", ())):
+                lines.append(
+                    "check_move_feasibility: verifies nominal waypoint IK without executing motion and returns "
+                    "plan_id on success; pass plan_id to move(plan_id=...) to track that verified joint trajectory "
+                    "without recomputing IK."
+                )
+            else:
+                lines.append("check_move_feasibility: verifies nominal waypoint IK without executing motion.")
         lines.append(
             "An artifact_error means image delivery failed, not that acknowledged motion failed; never replay an "
             "acknowledged or uncertain motion."
@@ -177,13 +196,16 @@ class GripperTools(ToolProvider):
     def _bind_tools(self):
         env = self.episode.description.environment
         metadata = env.metadata
+        capabilities = getattr(self.episode.description, "capabilities", ())
+        can_plan = supports_planned_execution(capabilities)
         arm_names = tuple(arm.name for arm in env.arms)
         specs = tool_specs(list(arm_names),
                            opening_models=self.opening_models,
                            profiles=motion_profiles(metadata.get("motion_profiles")),
                            normalized_opening_tolerance=normalized_opening_tolerance(metadata),
                            execution=motion_execution(metadata),
-                           body_fields=target_fields(getattr(self.episode.description, "capabilities", ())))
+                           body_fields=target_fields(capabilities),
+                           planned_execution=can_plan)
         if MOVE_CHUNK in self.names and self._chunk_representation is not None:
             specs.append(
                 self._chunk_representation.tool_spec(
@@ -191,6 +213,10 @@ class GripperTools(ToolProvider):
                 )
             )
         if CHECK_MOVE_FEASIBILITY in self.names:
+            check_schema = {
+                **specs[0].input_schema,
+                "properties": {k: v for k, v in specs[0].input_schema["properties"].items() if k != "plan_id"},
+            }
             specs.append(ToolSpec(
                 CHECK_MOVE_FEASIBILITY,
                 "Check IK and the robot's configured kinematic guards along the nominal arm waypoints of a move, starting at "
@@ -199,9 +225,11 @@ class GripperTools(ToolProvider):
                 "failure identifies the arm, zero-based waypoint index, and reason. If the step "
                 "budget ends before the target, the reason is step_budget_exhausted. "
                 "This check commands no motion and covers only configured model guards."
+                + (" When feasible, stores the verified joint trajectory and returns plan_id for move(plan_id=...)."
+                   if can_plan else "")
                 + (" Body targets check the moving robot's swept path and identify the failed group."
-                   if "base" in specs[0].input_schema["properties"] or "torso" in specs[0].input_schema["properties"] else ""),
-                specs[0].input_schema, readonly=True,
+                   if "base" in check_schema["properties"] or "torso" in check_schema["properties"] else ""),
+                check_schema, readonly=True,
             ))
         return bind_tools([spec for spec in specs if spec.name in self.names], provider_id=self.provider_id,
                           handlers={name: getattr(self, name) for name in self.names}, invoke=self.invoke)
@@ -411,8 +439,120 @@ class GripperTools(ToolProvider):
                               orientation_tolerance_rad=orientation_tolerance_rad)
         return request, opening_feedback
 
+    def _execute_plan(self, plan_id: str) -> ToolOutput:
+        self.episode.require_active()
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return ToolOutput(
+                success=False,
+                error="move cancelled before execution",
+                extra={
+                    "state": state_for_model(self.episode.state.model_dump(mode="json")),
+                    "feedback": {
+                        "execution": "planned_joints",
+                        "plan_id": plan_id,
+                        "stop_reason": "cancelled",
+                        "no_execution": True,
+                    },
+                    "no_execution": True,
+                    "cancelled": True,
+                },
+                action=ActionOutcome(complete=False, executed="none"),
+            )
+        reply = self.episode.env.step(StepRequest(
+            command=PlanCommand(plan_id=plan_id),
+            expected_state_version=self.episode.state.state_version,
+        ))
+        self.episode.accept_primitive(reply)
+        facts = reply.feedback
+        accepted = bool(facts["accepted"])
+        diag = dict(facts.get("diagnostics") or {})
+        outcome = facts.get("execution_outcome")
+        refused = not accepted and outcome == "none"
+        if accepted:
+            stop_reason = "targets_reached"
+        elif facts.get("requires_operator_recovery"):
+            stop_reason = "operator_recovery_required"
+        elif refused:
+            stop_reason = "planning_rejected"
+        else:
+            stop_reason = "tracking_interrupted"
+        metadata = self.episode.description.environment.metadata
+        grippers = diag.get("grippers") or {}
+        arms_feedback = {}
+        opening_results = []
+        unmeasured = False
+        for name, target_opening in grippers.items():
+            arm_state = reply.state_after.arms.get(name)
+            if arm_state is None:
+                continue
+            tracker = opening_tracker(target_opening, name, metadata)
+            if tracker is None:
+                unmeasured = True
+                arms_feedback[name] = {"opening_reached": None, "opening_status": "unavailable"}
+            else:
+                tracker.update(reply.state_before.arms[name])
+                tracker.update(arm_state, advanced=not refused)
+                item = tracker.feedback()
+                if item["opening_status"] == "pending":
+                    item["opening_status"] = "not_reached"
+                opening_results.append(item["opening_reached"])
+                arms_feedback[name] = item
+        targets_reached = (
+            False if not accepted or False in opening_results else
+            None if unmeasured or None in opening_results else
+            True
+        )
+        steps_executed = diag.get("steps_executed", reply.state_after.native_steps - reply.state_before.native_steps)
+        progress = {
+            "waypoints_completed": diag.get("waypoints_completed", 0),
+            "total_waypoints": diag.get("total_waypoints"),
+            "steps_executed": steps_executed,
+            "total_steps": diag.get("total_steps"),
+        }
+        if "stopped_waypoint_index" in diag:
+            progress["stopped_waypoint_index"] = diag["stopped_waypoint_index"]
+        feedback = {
+            "execution": "planned_joints",
+            "plan_id": diag.get("plan_id", plan_id),
+            "targets_reached": targets_reached,
+            "pose_reached": accepted,
+            "stop_reason": stop_reason,
+            "stop_confirmed": facts.get("stop_confirmed"),
+            "progress": progress,
+            "steps_executed": steps_executed,
+            "executed_native_steps": reply.state_after.native_steps - reply.state_before.native_steps,
+            "no_execution": refused,
+        }
+        for key in (
+            "reason", "expected_joints", "measured_joints", "post_stop_joints",
+            "max_joint_error_rad", "joint_tracking_tolerance_rad",
+            "plan_start_joint_tolerance_rad", "diverged_arm", "exceeded_joint_indices",
+            "held_arms",
+        ):
+            if key in diag:
+                feedback[key] = diag[key]
+        if arms_feedback:
+            feedback["arms"] = arms_feedback
+        if not accepted:
+            feedback["stop_evidence"] = diag
+        camera_arms = diag.get("moving_arms") or list(reply.state_after.arms)
+        return self.action_output(
+            reply.model_copy(update={"feedback": feedback}),
+            cameras=self._action_cameras(camera_arms),
+            facts=facts,
+        )
+
     def move(self, targets=None, profile=None, max_steps=None, steps=None,
-             position_tolerance_m=None, orientation_tolerance_rad=None, *, base=None, torso=None):
+             position_tolerance_m=None, orientation_tolerance_rad=None, *, base=None, torso=None, plan_id=None):
+        if plan_id is not None:
+            if not supports_planned_execution(getattr(self.episode.description, "capabilities", ())):
+                raise RequestRejected("Planned joint execution is not supported by this environment")
+            if not isinstance(plan_id, str) or not plan_id.strip():
+                raise RequestRejected("plan_id must be a non-empty string")
+            if any(value is not None for value in (targets, profile, max_steps, steps,
+                                                    position_tolerance_m, orientation_tolerance_rad, base, torso)):
+                raise RequestRejected("Use plan_id on its own, without targets, profile, step, tolerance, or body options")
+            return self._execute_plan(plan_id.strip())
         request, opening_feedback = self._motion_request(
             targets, profile, max_steps, steps, position_tolerance_m, orientation_tolerance_rad, base=base, torso=torso)
         if isinstance(request, (BaseCommand, TorsoCommand)):
@@ -456,6 +596,8 @@ class GripperTools(ToolProvider):
         )
 
     def check_move_feasibility(self, **arguments) -> ToolOutput:
+        if "plan_id" in arguments:
+            raise RequestRejected("check_move_feasibility does not accept plan_id; pass move targets to create a plan")
         request, _ = self._motion_request(**arguments)
         self.episode.require_active()
         start = self.episode.env.measure_state()
@@ -466,9 +608,10 @@ class GripperTools(ToolProvider):
             grippers = (request.grippers if isinstance(request, StationaryRequest) else
                         {target.arm: target.gripper for target in request.targets if target.gripper is not None})
             if grippers and GRIPPER_PATH_CHECK in self.episode.description.capabilities:
-                path = GripperPathCheckRequest(waypoints=waypoints, start=start, grippers=grippers)
+                path = GripperPathCheckRequest(waypoints=waypoints, start=start, grippers=grippers,
+                                               reaches_goal=reaches_goal)
             else:
-                path = PosePathCheckRequest(waypoints=waypoints, start=start)
+                path = PosePathCheckRequest(waypoints=waypoints, start=start, reaches_goal=reaches_goal)
         result = self.episode.env.check_pose_path(path)
         evidence = {
             "kinematically_feasible": result.failure is None and reaches_goal,
@@ -479,6 +622,8 @@ class GripperTools(ToolProvider):
             evidence["failure"] = result.failure.model_dump(mode="json", exclude_none=True)
         elif not reaches_goal:
             evidence["failure"] = {"reason": "step_budget_exhausted"}
+        elif result.plan_id is not None:
+            evidence["plan_id"] = result.plan_id
         return ToolOutput(extra=evidence)
 
     def _action_cameras(self, arms):
