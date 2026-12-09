@@ -208,7 +208,7 @@ def summarize_run(
         "custom_instruction": custom_instruction,
         "task": (result or {}).get("task_id") or launch.get("task"),
         "integration": integration,
-        "profile": launch.get("profile") or config.get("runtime_profile"),
+        "profile": launch.get("profile") or config.get("robot_sim") or config.get("runtime_profile"),
         "benchmark": (result or {}).get("suite") or launch.get("benchmark"),
         "embodiment": launch.get("embodiment"),
         "robot": target.robot if target else None,

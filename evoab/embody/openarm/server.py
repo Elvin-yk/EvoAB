@@ -9,7 +9,8 @@ import socket
 import subprocess
 
 from evoab.envs.simulation import serve_episode
-from .deployment import DEFAULT_PORT, TASKS
+from . import GAZEBO
+from .deployment import TASKS
 
 
 def ros_command(*command):
@@ -78,7 +79,7 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--port", type=int, default=GAZEBO.default_port)
     args = parser.parse_args()
     from .adapter import OpenArmAdapter
 

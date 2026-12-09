@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 from evoab.agent.context.prompt import PromptContribution
-from evoab.tools.gripper.pose import quaternion_to_rpy
+from evoab.envs.protocol.pose import quaternion_to_rpy
 from evoab.tools.presentation import round_physical
 
 

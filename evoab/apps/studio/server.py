@@ -48,7 +48,7 @@ def create_app(runs_root: Path) -> FastAPI:
     video_encoder = asyncio.Lock()
     # Only the operator starting Studio can register prepared robot destinations.
     services = {url.strip().rstrip("/") for url in os.environ.get(
-        "EVOAB_STUDIO_ROBOT_URLS", "http://127.0.0.1:18790,http://127.0.0.1:18791"
+        "EVOAB_STUDIO_ROBOT_URLS", "http://127.0.0.1:18790,http://127.0.0.1:18791,http://127.0.0.1:18792"
     ).split(",") if url.strip()}
 
     def authorize_operator(request: Request) -> None:
@@ -250,7 +250,9 @@ def create_app(runs_root: Path) -> FastAPI:
     @app.post("/api/runs", status_code=201)
     def run_start(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         from evoab.embody import ROBOT_BACKENDS
-        if payload.get("integration") in ROBOT_BACKENDS:
+        if payload.get("integration") == "robot_sim":
+            authorize_operator(request)
+        elif payload.get("integration") in ROBOT_BACKENDS:
             authorize_robot(request, str(payload.get("env_url") or ""))
         return bench.launch(payload)
 

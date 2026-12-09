@@ -13,6 +13,10 @@ from typing import Any
 from uuid import uuid4
 
 from evoab.envs.protocol.contracts import (
+    BODY_CAPABILITIES,
+    BodyPathCheckRequest,
+    GRIPPER_PATH_CHECK,
+    GripperPathCheckRequest,
     GoalRegionRequest,
     GoalRegionReply,
     ActionReply,
@@ -24,6 +28,7 @@ from evoab.envs.protocol.contracts import (
     INSTRUCTION_AWARE_FINISH,
     LIVE_ROBOT_STATE,
     POSE_PATH_IK,
+    PathCheckRequest,
     PosePathCheckReply,
     PosePathCheckRequest,
     PosePathFailure,
@@ -169,7 +174,7 @@ class EnvironmentService:
         if self._image_stride is not None and (type(self._image_stride) is not int or self._image_stride < 1):
             raise ValueError("Image recording stride must be a positive native step count")
         if self._image_stride and artifacts.root is not None:
-            self._info.capabilities.append("sampled_image_index")
+            self._info.capabilities.append("sampled_artifact_index")
         self._next_image_step = 0
         self._last_sampled_step = -1
         self._current_state_version = 0
@@ -228,10 +233,20 @@ class EnvironmentService:
                 raise KeyError(request_id)
             return dict(self._requests[request_id])
 
-    def check_pose_path(self, request: PosePathCheckRequest) -> PosePathCheckReply:
+    def check_pose_path(self, request: PathCheckRequest) -> PosePathCheckReply:
         """Solve under the episode lock without allocating an execution receipt."""
-        if self._check_pose_path is None:
-            raise ServiceError("unsupported_capability", "Pose path IK is unavailable", status=404)
+        if isinstance(request, BodyPathCheckRequest):
+            check = getattr(self.backend, "check_body_path", None)
+            if BODY_CAPABILITIES[request.command.kind] not in self._info.capabilities:
+                check = None
+            count = 1
+        else:
+            check = self._check_pose_path
+            if isinstance(request, GripperPathCheckRequest) and GRIPPER_PATH_CHECK not in self._info.capabilities:
+                check = None
+            count = len(request.waypoints)
+        if check is None:
+            raise ServiceError("unsupported_capability", "The requested path check is unavailable", status=404)
         with self._motion_lock:
             if self._closed:
                 raise ServiceError("episode_closed", "The episode is closed")
@@ -240,10 +255,10 @@ class EnvironmentService:
                 raise ServiceError("stale_state", "Pose path start state is stale")
             if state.ended:
                 raise ServiceError("episode_closed", "The episode has ended")
-            failure = self._check_pose_path(request)
+            failure = check(request)
             return PosePathCheckReply(
                 state_version=state.state_version,
-                solved_waypoints=len(request.waypoints) if failure is None else failure.waypoint_index,
+                solved_waypoints=count if failure is None else failure.waypoint_index,
                 failure=failure,
             )
 
@@ -261,6 +276,9 @@ class EnvironmentService:
         The tool layer owns any multi-step loop or stopping policy.
         """
         def execute() -> dict:
+            capability = BODY_CAPABILITIES.get(request.command.kind)
+            if capability and capability not in self._info.capabilities:
+                raise RequestRejected(f"Unsupported motion group: {request.command.kind}")
             current = self.backend.read_state()
             if current.state_version != request.expected_state_version:
                 raise RequestRejected("Stale action proposal; capture a fresh observation")
@@ -408,6 +426,8 @@ class EnvironmentService:
                 status = "rejected"
             if reason == "planning_rejected" and after.native_steps == before.native_steps:
                 status = "rejected"
+            if feedback.get("execution_outcome") in {"partial", "unknown"}:
+                status = feedback["execution_outcome"]
             result = ActionReply(
                 identity=identity, state_before=before, state_after=after,
                 feedback=feedback, snapshot=None, trace=trace,

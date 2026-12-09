@@ -26,11 +26,19 @@ class RemoteArtifactMirror:
         self.store = store
         self._refs: dict[str, dict] = {}
 
-    def mirror_ref(self, reference: dict) -> dict:
+    def mirror_ref(self, reference: dict, *, retain: bool = False) -> dict:
         """Fetch one remote ref once and return its local artifact reference."""
         remote_id = _artifact_id(reference)
         cached = self._refs.get(remote_id)
+        if cached is not None and retain and self.store.describe(cached["artifact_id"])["persistence"] == "failed":
+            # A later sample sync may refetch evidence after a failed durable write.
+            cached = None
         if cached is not None:
+            if retain and cached.get("temporary"):
+                local = self.store.put_bytes(self.store.read_bytes(cached["artifact_id"]), cached["media_type"], retain=True)
+                cached = {**cached, **local}
+                cached.pop("temporary", None)
+                self._refs[remote_id] = cached
             return dict(cached)
 
         data = bytes(self.client.artifact_bytes(remote_id))
@@ -41,8 +49,10 @@ class RemoteArtifactMirror:
         if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
             raise ValueError(f"Remote artifact hash mismatch: {remote_id}")
 
-        local = self.store.put_bytes(data, reference.get("media_type") or "application/octet-stream",
-                                     retain=False if reference.get("temporary") else None)
+        persistence = None
+        if retain or reference.get("temporary"):
+            persistence = retain
+        local = self.store.put_bytes(data, reference.get("media_type") or "application/octet-stream", retain=persistence)
         # Local IDs include the media type and may differ from remote IDs.
         # Keep both identities: local storage reads use the returned artifact_id.
         result = {

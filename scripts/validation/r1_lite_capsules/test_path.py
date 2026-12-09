@@ -4,7 +4,7 @@ from unittest.mock import patch
 import numpy as np
 
 from evoab.embody.capsule_path import LinkCapsule, SerialCapsuleGuard, nonadjacent_pairs
-from evoab.embody.r1_lite.kinematics import KinematicArm, PosePathIK
+from evoab.embody.kinematics import KinematicArm, PosePathIK
 
 
 class R1LiteCapsulePathTests(unittest.TestCase):
@@ -12,7 +12,7 @@ class R1LiteCapsulePathTests(unittest.TestCase):
         # The distal capsule swings through the base at zero angle.
         model = KinematicArm.from_reference(
             [0, 1], [[-2, 2], [-2, 2]], [[0, 0, 0], [0, 0, 0]],
-            [[0, 0, 1], [0, 0, 1]], [1, 0, 0], [1, 0, 0, 0],
+            [[0, 0, 1], [0, 0, 1]], [1, 0, 0], [1, 0, 0, 0], joint_names=("joint1", "joint2"),
         )
         capsules = [
             LinkCapsule("base", 0, [1, 0, 0], [1, 0, 0], 0.1),

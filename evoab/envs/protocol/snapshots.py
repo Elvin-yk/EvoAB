@@ -252,20 +252,12 @@ class SnapshotStore:
         return result
 
     def sampled_images(self, start: int) -> list[dict]:
-        """Resolve archived paths after the corresponding files are published."""
+        """Return portable references to the archived manifests in publication order."""
         with self._lock:
             if not 0 <= start <= len(self._samples):
                 raise LookupError("Invalid sample cursor")
             ids = self._samples[start:]
-        samples = []
-        for snapshot_id in ids:
-            path = self.artifacts.local_path(snapshot_id)
-            manifest = self.artifacts.read_json(snapshot_id)
-            images = {name: str(self.artifacts.local_path(frame["rgb"]["artifact_id"]))
-                      for name, frame in manifest["cameras"].items()}
-            samples.append({"native_step": manifest["sampled_step"], "captured_at": manifest["captured_at"],
-                            "snapshot_ref": str(path), "image_paths": images})
-        return samples
+        return [self.artifacts.describe(snapshot_id) for snapshot_id in ids]
 
     def get(self, snapshot_id: str) -> dict:
         try:

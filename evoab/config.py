@@ -73,7 +73,15 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
         raise ValueError("--episode-instance-id requires a robot target")
     # Read environment variables at the entry point; business modules receive resolved values.
     local = getattr(args, "deploy", None) == "local"
-    if args.env_url is None and not local:
+    robot_sim = getattr(args, "robot_sim", None)
+    if robot_sim is not None:
+        from evoab.embody.mujoco.manifest import load_profile
+        if not args.task:
+            raise ValueError("--robot-sim requires --task")
+        sim_task = load_profile(robot_sim).task(args.task)
+        if args.env_url:
+            raise ValueError("--robot-sim owns its service and cannot accept --env-url")
+    if args.env_url is None and not (local or robot_sim):
         args.env_url = runtime_env("ENV_URL")
     for name in (
         "action_model_url",
@@ -92,6 +100,8 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     if getattr(args, "command", None) == "run":
         args.verifier_url = getattr(args, "verifier_url", None) or runtime_env("VERIFIER_URL")
         raw_verifier_model = (getattr(args, "verifier_model", None) or runtime_env("VERIFIER_MODEL") or "").strip()
+        if robot_sim and not sim_task.evaluator and not (raw_verifier_model or args.verifier_url):
+            raw_verifier_model = args.model or ""
         args.verifier_model = None if (not raw_verifier_model or raw_verifier_model.lower() == "none") else raw_verifier_model
         if args.verifier_url and args.verifier_model:
             raise ValueError("--verifier-url and --verifier-model are mutually exclusive")
@@ -125,7 +135,7 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
             raise ValueError("A prepared robot service provides a single episode")
     if local and args.env_url:
         raise ValueError("A managed environment and --env-url (including EVOAB_ENV_URL) are mutually exclusive")
-    if not args.env_url and not local:
+    if not args.env_url and not (local or robot_sim):
         raise ValueError("--env-url or EVOAB_ENV_URL is required")
     if local:
         from evoab.envs.docker.config import validate_deployment

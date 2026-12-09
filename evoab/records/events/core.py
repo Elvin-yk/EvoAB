@@ -130,7 +130,6 @@ class AgentActivity(Event):
 @dataclass
 class ToolCall(Event):
     call_id: str = ""
-    parent_call_id: str | None = None
     batch_id: str = ""
     execution_id: str = ""
     tool_name: str = ""
@@ -143,7 +142,6 @@ class ToolCall(Event):
 @dataclass
 class ToolResult(Event):
     call_id: str = ""
-    parent_call_id: str | None = None
     batch_id: str = ""
     execution_id: str = ""
     tool_name: str = ""
@@ -168,7 +166,6 @@ class ToolExecution(Event):
     """Actual runtime work, distinct from an SDK submission acknowledgement."""
     execution_id: str = ""
     call_id: str = ""
-    parent_call_id: str | None = None
     batch_id: str = ""
     job_id: str = ""
     tool_name: str = ""

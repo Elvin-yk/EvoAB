@@ -46,8 +46,11 @@ class ArtifactStore:
         temporary = self.root is not None and not retain
         with self._lock:
             existing = self._metadata.get(artifact_id)
-            if existing is not None and (temporary or not existing.get("temporary")):
-                return dict(existing)
+            if existing is not None:
+                if existing["persistence"] != "failed" and (temporary or not existing.get("temporary")):
+                    return dict(existing)
+                # Republishing failed bytes retries their write without reducing retention.
+                temporary = temporary and bool(existing.get("temporary"))
             if temporary and self._temporary is None:
                 self._temporary = TemporaryDirectory(prefix="evoab-observations-")
             ref = {

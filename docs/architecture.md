@@ -17,7 +17,7 @@ method as a **recipe** over them:
 | Policies | A VLA/WAM or other policy as one callable tool, or none | `hybrid` capability (`actor_act`) |
 | Roles | One agent, or roles that delegate to each other | `delegate` capability |
 | Experience | Programs carried across episodes | `loop.episodes.carry: [programs]` (RAX) |
-| Context | Persistent conversation history with automatic compaction and optional Step 0 initial observation | per role |
+| Context | Fixed initial prompt, in-place `robot_state` / `located_objects` / `working_memory` slots, and latest tool turn | per role |
 
 If a paper does not fit, the missing tool capability is added to EvoAB rather than
 special-cased in the method.
@@ -124,8 +124,19 @@ checked against:
 
 - **Chunk representations** (`gripper.options.chunk_representation` for `move_chunk`):
   `abs_eef`, `delta_eef` (through the environment's IK), `joint_abs`.
-- **Context**: unified agent sessions keep their transcript (the built-in agent
-  consolidates long histories automatically).
+- **Context**: each tool-calling request sends the fixed initial prompt
+  (instructions, task, and any initial observation), a maintained state block
+  containing in-place updated `robot_state` (embodiment-adaptive `arms`,
+  optional `base` and `torso`), per-object `located_objects` (keyed by
+  `locate`'s `target`), and bounded text-only `working_memory` (for loaded
+  skills, continuous `write_code`/`run_code` workspace state, `delegate_<role>`
+  reports, `check_move_feasibility`/failure diagnostics, and custom `@tool`
+  receipts), plus only the latest assistant tool-call batch, its receipts, and
+  its images. All slots start absent (pure visual closed-loop runs omit
+  `working_memory`), persist across compacted turns, and `robot_state` /
+  `located_objects` update monotonically by `(state_version, measured_at)` so
+  historical lookups, unversioned updates, or failed calls never roll them back.
+  Full round history is still recorded on disk for replay.
 - **Loops**: single episode, or an episode sequence that carries programs.
 
 Perception: `locate` uses SAM3 when the recipe enables `segmentation` (the run
@@ -238,10 +249,41 @@ Tools report what an action did in `ToolOutput.action` (`executed` none/some/unk
 | **A tool for your own methods** | A `@tool` function in a file selected with `user_tools` ([guide](guide.md#methods-and-recipes)); no EvoAB code changes. |
 | **A capability** | A `ToolModule` (provider factory `create(session, selection)`, policies, selectable `tools`, typed `options`, label) whose schemas and handlers live in `tools/<family>/`; integrations that support it publish it in `tool_modules`. |
 | **An action chunk representation** | A `Representation` in `tools/gripper/chunks.py` selected through `gripper.options.chunk_representation`. |
-| **A robot** | Declare the backends in `embody/<robot>/` and register them in `embody/`. Each backend supplies an integration spec and an expected episode identity. The CLI, SDK and Studio use the same catalog. Native dependencies load on the service host. |
+| **A robot** | Declare the backends in `embody/<robot>/` and register them in `embody/`. Each backend supplies an integration spec, an expected episode identity and the default service port. The CLI, SDK and Studio use the same catalog. Native dependencies load on the service host. |
 | **A benchmark** | An integration package with `get_integration_spec()`: native execution, observations and outcome in the adapter, an accurate description (arms, frames, units, limits, cameras, calibration), the tool modules it supports, a deployment module with a `container.toml` naming a published simulator image pinned by digest (EvoAB supports only benchmarks that publish one; see `envs/docker/container.py`), optional `suites` on its spec when task IDs are `SUITE/TASK` (one `Suite(name, summary)` each; `evoab benchmarks tasks` groups the image's tasks by them), and a section in [benchmarks](benchmarks.md). Environments run only in containers. It must not define its own model tools. |
 | **An action model** | An `ActorBackend` registered in `servers/actor/registry.py`; environment-specific conversion stays in the integration's binding. |
 | **A model vendor** | Add a provider and preset with `evoab models` (or Studio, 设置 → 模型); no code changes. |
+
+### Adapting a robot simulation
+
+Shared serial-arm IK and URDF loading live in embody/kinematics.py; workspace
+and pose-step guards live in embody/pose_control.py, and quaternion math lives
+in envs/protocol/pose.py. These modules use NumPy and typed environment contracts,
+without a simulator runtime. Fixed-base MuJoCo backends share their native
+execution and rendering adapter in embody/mujoco/. Robot packages supply model,
+gripper, camera and task bindings. MuJoCo is installed only in the service
+environment; CLI discovery, recipe validation and hardware bridges do not need it.
+
+1. Pin the model revision and identify the controllable groups, units, frames,
+   joint order and permitted combinations.
+2. Verify actuators, joint limits, collision shapes and contacts in the native
+   simulator. For a mobile base, measure chassis travel and settling.
+3. Register a peer robot backend in `embody/` and expose its prepared episode
+   through the existing environment service. Advertise only supported capabilities.
+4. Bind the shared motion and observation tools to native execution, measured
+   state, calibrated cameras and definitive or partial execution receipts.
+5. Bind read-only path checks to the same model and starting state as execution.
+   Exercise unreachable targets, intermediate collisions and stale state versions.
+6. Drive a successful task and a refused motion through the public tool path on
+   the simulation host. Record the model revision, measured results and regression
+   results for existing integrations.
+
+Mobile robots may declare `base_motion` and/or `torso_motion` to extend
+`move`, its read-only check, and measured status. The tool selects one group;
+the typed command carries the state version observed by the caller. The service
+rejects a stale move before execution. A read-only check takes its own fresh
+measurement and leaves the caller's action version unchanged. Native wheel or
+joint control, collision geometry and feedback tracking belong to the backend.
 
 ### Read-only move feasibility
 
@@ -254,7 +296,7 @@ lock, and returns the first failed waypoint without sending motion commands.
 For offline callers, use
 `evoab.embody.feasibility.check_pose_path(model, joints, waypoints)` with a
 configured `OpenArmKinematics(side)` or the R1 Lite model returned by
-`load_hardware_kinematics(...)` from their respective kinematics modules.
+`evoab.embody.kinematics.load_urdf_kinematics(...)`.
 Supply joint angles in radians in the configured joint order and complete
 waypoints keyed by arm. Targets are expressed in the model's base frame
 (`arm_origin` for OpenArm, configured URDF base link for R1 Lite), with metre
@@ -269,6 +311,9 @@ before solving.
 ```bash
 python scripts/validation/recipe_composition.py     # recipes, roles, experience, write_code/run_code, move_chunk
 python scripts/validation/tool_composition.py       # tool schemas, visibility, 3-layer prompts, startup ordering
+python scripts/validation/tool_context.py           # bounded tool-turn context, maintained slots, locate.target validation
+python scripts/validation/robot_kinematics.py       # simulator-free serial IK and sampled artifact mirroring
+python scripts/validation/body_motion.py            # body tools and receipts; set H1_NATIVE_ROOT for MuJoCo limit checks
 python scripts/validation/calvin_actor.py           # CALVIN Hybrid execution against fixture services
 python scripts/validation/libero_actor.py           # LIBERO policy observation and native action binding
 python scripts/validation/observation_toolpackage.py

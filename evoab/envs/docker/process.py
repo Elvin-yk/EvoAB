@@ -49,6 +49,13 @@ def gpu_environment(index):
     return {'CUDA_VISIBLE_DEVICES': selected}
 
 
+def free_port() -> int:
+    """Choose a currently free loopback port for one environment service."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def require_free_port(url):
     address = urlsplit(url)
     with socket.socket() as sock:

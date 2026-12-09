@@ -3,7 +3,7 @@ from dataclasses import replace
 
 from evoab.agent.context.prompt import PromptContribution
 from evoab.runtime.scheduler import ToolExecutionPolicy
-from evoab.envs.protocol.contracts import BASE_VELOCITY, LIVE_ROBOT_STATE, CaptureRequest, EnvironmentDescription
+from evoab.envs.protocol.contracts import BASE_VELOCITY, BODY_CAPABILITIES, LIVE_ROBOT_STATE, CaptureRequest, EnvironmentDescription
 from evoab.tools.presentation import round_physical, state_for_model
 from evoab.tools.scene.perception import locate, snapshot_images, snapshot_metadata
 from evoab.tools.toolkit import ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
@@ -100,16 +100,33 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
             "Use snapshot_id for 2D segmentation when exposed; capture does not recover calibration."))
             for spec in specs]
     if methods:
+        properties["target"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "Short name of the object or feature being localized (for example 'mint green scissors'). "
+                "Reuse the same name on later calls to update its maintained world position in context."
+            ),
+        }
+        descriptions.append(
+            "Pass target (object or feature name) to add or update its entry in the context's located_objects table; "
+            "target is required for pixels and triangulate"
+            + (", and method=segment defaults target to prompt." if segmentation_enabled else ".")
+        )
         description = (
             " ".join(descriptions) + " Geometry does not establish object identity or a safe grasp point."
             if depth_cameras else
             "Locate a feature in one immutable captured snapshot. Coordinates start at top-left. "
             + " ".join(descriptions) + " Geometry does not establish a safe grasp point.")
-        required = ("method", "snapshot_id") if "triangulate" in methods else ("method", "snapshot_id", "camera")
+        required_fields = ["method", "snapshot_id"]
+        if "triangulate" not in methods:
+            required_fields.append("camera")
+        if not segmentation_enabled:
+            required_fields.append("target")
         specs.append(ToolSpec("locate", description,
             schema({"method": {"type": "string", "enum": methods},
                     "snapshot_id": {"type": "string", "minLength": 1}, "camera": camera,
-                    **properties}, required), True))
+                    **properties}, tuple(required_fields)), True))
     return specs
 
 
@@ -142,7 +159,11 @@ class SceneTools(ToolProvider):
                 "Measure the robot's current state without taking images or executing actions. "
                 "Returns named joint angles in radians, end-effector poses in each arm's control frame "
                 "(position in metres, quaternion wxyz), normalized gripper openings (0 closed, 1 open), "
-                "and the measurement time in seconds.",
+                "and the measurement time in seconds."
+                + (" Measured base pose and torso joints are included when available."
+                   if set(BODY_CAPABILITIES.values()).intersection(self.episode.description.capabilities) else "")
+                + (" Measured base odometry is included when available."
+                   if BASE_VELOCITY in self.episode.description.capabilities else ""),
                 schema({}), True,
             ))
         if not any(spec.name == "locate" for spec in specs):
@@ -224,7 +245,11 @@ class SceneTools(ToolProvider):
             }
         return ToolOutput(extra={
             "measured_at": measurement.measured_at,
+            "state_version": measurement.state.state_version,
+            "step": measurement.state.native_steps,
             "arms": round_physical(arms),
+            **{name: round_physical(group.model_dump()) for name in ("base", "torso")
+               if (group := getattr(measurement.state, name, None)) is not None},
             **({"base_odometry": round_physical(measurement.state.metadata["base_odometry"])}
                if "base_odometry" in measurement.state.metadata else {}),
         })

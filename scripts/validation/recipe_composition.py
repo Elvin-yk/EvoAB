@@ -1141,7 +1141,8 @@ class HarnessEfficiencyTests(unittest.TestCase):
         )
         from evoab.tools.gripper.contracts import MOTION_PROFILES, MoveRequest
         from evoab.tools.gripper.motion import nominal_pose_path
-        from evoab.tools.gripper.pose import pose_waypoint, quaternion_distance, rpy_to_quaternion
+        from evoab.envs.protocol.pose import quaternion_distance, rpy_to_quaternion
+        from evoab.tools.gripper.pose import pose_waypoint
 
         self.assertLessEqual(MOTION_PROFILES["approach"].position_tolerance_m, 0.01)
         self.assertLessEqual(MOTION_PROFILES["precision"].position_tolerance_m, 0.005)
@@ -1194,41 +1195,6 @@ class HarnessEfficiencyTests(unittest.TestCase):
         rot_both = 2 * 0.15 * math.sin(quaternion_distance(q0, wp_both[3:]) / 2)
         trans_both = float(np.linalg.norm(wp_both[:3] - cur[:3]))
         self.assertLessEqual(rot_both + trans_both, 0.04 + 1e-9)
-
-    def test_prune_stale_images_batches_and_preserves_text(self):
-        from evoab.agent.calls import prune_stale_images
-
-        def img_msg(tag: str) -> dict:
-            return {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": f"obs {tag}"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tag}"}},
-                ],
-            }
-
-        messages = [
-            {"role": "system", "content": "system prompt"},
-            {"role": "user", "content": [{"type": "text", "text": "pick pan"}, {"type": "image_url", "image_url": {"url": "data:0"}}]},
-            {"role": "assistant", "content": "ok"},
-            img_msg("1"),
-            img_msg("2"),
-            img_msg("3"),
-        ]
-        # 4 image messages == threshold: must NOT mutate yet (preserves KV prefix cache).
-        self.assertEqual(prune_stale_images(messages, keep_recent=2, prune_threshold=4), 0)
-
-        # 5th image message crosses threshold: prunes oldest 3 down to newest 2 while keeping len(messages) & text.
-        messages.append(img_msg("4"))
-        pruned = prune_stale_images(messages, keep_recent=2, prune_threshold=4)
-        self.assertEqual(pruned, 3)
-        self.assertEqual(len(messages), 7)
-        # Instruction text in message 1 preserved; image stripped.
-        self.assertTrue(any(p.get("text") == "pick pan" for p in messages[1]["content"]))
-        self.assertFalse(any(p.get("type") == "image_url" for p in messages[1]["content"]))
-        # Newest 2 image messages keep their images intact.
-        self.assertTrue(any(p.get("type") == "image_url" for p in messages[-2]["content"]))
-        self.assertTrue(any(p.get("type") == "image_url" for p in messages[-1]["content"]))
 
     def test_libero_osc_closing_axis_local(self):
         import numpy as np

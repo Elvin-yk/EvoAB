@@ -192,21 +192,6 @@ class _Responses(ResponsesBackend):
 
 
 class _OpenAIProvider(OpenAICompatProvider):
-    _image_pruner = None
-
-    def set_image_pruner(self, pruner) -> None:
-        self._image_pruner = pruner
-
-    async def chat(self, messages, *args, **kwargs):
-        if self._image_pruner is not None:
-            messages = self._image_pruner.prune(messages)
-        return await super().chat(messages, *args, **kwargs)
-
-    async def chat_stream(self, messages, *args, **kwargs):
-        if self._image_pruner is not None:
-            messages = self._image_pruner.prune(messages)
-        return await super().chat_stream(messages, *args, **kwargs)
-
     @classmethod
     def _extract_usage(cls, response):
         # Both Chat Completions and its stream accumulator call this decoder.
@@ -253,7 +238,7 @@ class _OpenAIProvider(OpenAICompatProvider):
         return result
 
 
-def make_provider(config, preset, *, image_pruner=None):
+def make_provider(config, preset):
     """Use the configured nanobot routes and attach breakdowns on compatible leaves."""
     def make_leaf(item):
         setup = resolve_provider_route(config, preset=item)
@@ -269,8 +254,6 @@ def make_provider(config, preset, *, image_pruner=None):
         )
         provider._responses = _Responses()
         provider.generation = item.to_generation_settings()
-        if image_pruner is not None:
-            provider.set_image_pruner(image_pruner)
         return provider
 
     primary = make_leaf(preset)

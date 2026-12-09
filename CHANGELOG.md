@@ -2,6 +2,72 @@
 
 ## Unreleased
 
+- Add embodiment-independent planar mobile-base velocity control (`move_base`),
+  depth-backed obstacle-aware navigation (`get_base_clearance`, `navigate_to`),
+  the physical YHS FW-mini SocketCAN chassis backend (`openarm / hardware`,
+  default port `18791`), and the OpenArm 2.0 + FW-mini mobile manipulation
+  MuJoCo backend (`openarm_mobile / mujoco`, default port `18795`, coexisting
+  with fixed-pedestal `openarm / mujoco`). Includes receipt odometry checks,
+  configurable stall timeouts (`BaseMotionLimits.stall_timeout_s`), cameraless
+  `SceneTools` schemas, `base_odometry` tracking in `ToolTurnContext`, and
+  optional-capability narrowing in Studio's tool picker.
+
+- Studio robot debugging and `evoab run --robot-sim PROFILE --task TASK` can
+  launch a host-configured MuJoCo scene and release it after the run. To use
+  automatic startup, install a robot profile on the simulation host. Existing
+  benchmark and external-service commands require no migration.
+
+- Bound tool-calling agent requests to the fixed initial prompt, an in-place
+  maintained state block (`robot_state` adapted to the connected embodiment,
+  per-object `located_objects` keyed by `locate`'s `target` argument, and
+  bounded text-only `working_memory` for skills, `write_code`/`run_code`
+  workspace state, `delegate_<role>` reports, `check_move_feasibility` /
+  failure diagnostics, and custom `@tool` receipts), and only the most recent
+  tool turn (including parallel calls, receipts, and images). Supports both
+  default and `style: compact` (`result_view` / `state_view`) payloads, omits
+  redundant top-level `"frame": "world"` from `robot_state` in favor of each
+  arm's `control_frame`, emits `state_version` and `step` in `get_robot_status`
+  for unified monotonic anti-rollback across mixed live/recorded state reads,
+  and requires `target` for `locate(method="pixels"|"triangulate")` even when
+  segmentation is enabled. Full transcripts are still recorded for replay.
+  - Removed the superseded `WatermarkedImagePruner`, `prune_stale_images`,
+    `ModelClient(..., prune_stale_images=...)`, `make_provider(..., image_pruner=...)`,
+    and `_scoped_compaction` paths now that `ToolTurnContext` bounds images and
+    context directly at the context-governor layer.
+
+- Fixed-base MuJoCo preview and execution both reject out-of-workspace starts.
+  Standalone replay reads sampled camera frames from the client run directory.
+  Studio uses the default port declared by each robot backend and preserves
+  manually entered URLs. Manual package publishing requires robot validation.
+
+- Integrate the OpenArm MuJoCo reach and fixed-pedestal stacking backend with the
+  unified agent, CLI, SDK and Studio. The Gazebo backend and Zerith H1 remain
+  registered. Native MuJoCo execution and rendering stay in optional services;
+  shared IK, pose math and hardware guards do not depend on MuJoCo.
+- Share fixed-base simulation execution and camera capture between OpenArm and
+  R1 Lite. Preserve R1 Lite sampled capsule path checks and main motion
+  tolerances. Both backends verify pinned model and mesh checksums.
+- Migration: import shared IK from evoab.embody.kinematics and use
+  load_urdf_kinematics with explicit arm joint names. Import pose math from
+  evoab.envs.protocol.pose. Robot packages provide
+  optional collision profiles. Initial images use the unified agent recipe's
+  initial_observation setting rather than the former branch's Studio checkbox.
+- Restart prepared environment services and clients together: sampled recordings
+  now advertise sampled_artifact_index and mirror portable RGB/manifest
+  references into each client run directory. Upgrade and roll back both sides as
+  one deployment: an older client cannot record samples from the new service.
+  Existing run evidence is retained. A later sample sync can retry failed local
+  artifact writes after storage recovers, independently of robot commands.
+
+
+- Add the Zerith H1 Pro MuJoCo robot with separately commanded base, torso and
+  dual arms, live body state and collision-aware motion previews. The additional
+  `base` and `torso` targets are capability-gated; existing arm clients keep their
+  arguments. A supported episode can include jaw targets in its pose-path check.
+  Update the client and simulation service together when enabling these capabilities.
+  Body moves use the caller's observed version. H1 preflight and execution
+  accept independent torso moves when a held joint settles past a soft limit.
+
 - Improve agent latency, visual/text token efficiency, VLM verifier reliability,
   and stop/custom-instruction lifecycle:
   - Enforce prefix-cache-friendly visual context pruning (`WatermarkedImagePruner`)

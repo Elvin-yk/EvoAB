@@ -29,6 +29,8 @@ class Episode:
     def __init__(self, env, description, output, *, artifacts):
         self.env, self.description, self.output = env, description, Path(output)
         self.artifacts = artifacts
+        if "sampled_image_index" in description.capabilities:
+            raise ValueError("Restart the prepared environment with the matching EvoAB version for sampled recordings")
         if description.environment.metadata.get("image_recording_stride") is not None:
             self.artifacts.retain_images = False
         # The service owns the authoritative snapshot sequence.  The episode
@@ -85,14 +87,24 @@ class Episode:
         self._sync_samples()
 
     def _sync_samples(self, count: int | None = None) -> None:
-        if self._emit_event is None or "sampled_image_index" not in self.description.capabilities:
+        if self._emit_event is None or "sampled_artifact_index" not in self.description.capabilities:
             return
         with self._sample_lock:
             if count is not None and count <= self._sample_cursor:
                 return
             try:
-                for item in self.env.sampled_images(self._sample_cursor):
-                    self._emit_event(ObservationSampled(**item))
+                for reference in self.env.sampled_images(self._sample_cursor):
+                    manifest_id = self.artifact_mirror.mirror_ref(reference, retain=True)["artifact_id"]
+                    manifest = self.artifacts.read_json(manifest_id)
+                    images = {}
+                    for camera, frame in manifest["cameras"].items():
+                        rgb = self.artifact_mirror.mirror_ref(frame["rgb"], retain=True)
+                        images[camera] = str(self.artifacts.local_path(rgb["artifact_id"]).relative_to(self.output.resolve()))
+                    self._emit_event(ObservationSampled(
+                        native_step=manifest["sampled_step"], captured_at=manifest["captured_at"],
+                        snapshot_ref=str(self.artifacts.local_path(manifest_id).relative_to(self.output.resolve())),
+                        image_paths=images,
+                    ))
                     self._sample_cursor += 1
                 self.storage_errors.pop("sample_index", None)
             except Exception as error:

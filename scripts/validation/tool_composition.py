@@ -392,10 +392,14 @@ class CompositionChecks(unittest.TestCase):
         from evoab.envs.protocol.service import EnvironmentService
         from evoab.records.artifacts.trajectory import read_run_records
 
-        for backend, integration, physical in (("hardware", "r1_lite", True),
-                                                ("mujoco", "r1_lite_mujoco", False)):
+        from evoab.embody import ROBOT_BACKENDS
+        from evoab.envs import load_integration
+        from evoab.envs.protocol.contracts import BASE_VELOCITY, BaseMotionLimits
+        for entry in ROBOT_BACKENDS.values():
+            backend, integration, physical = entry.backend, entry.integration, entry.physical
+            module_names = {m.name for m in load_integration(integration).get_integration_spec().tool_modules}
             with self.subTest(backend=backend), tempfile.TemporaryDirectory() as root:
-                cfg = SessionConfig(robot="r1_lite", backend=backend, env_url="http://fixture.invalid",
+                cfg = SessionConfig(robot=entry.robot, backend=backend, env_url="http://fixture.invalid",
                                     output_dir=Path(root), instruction="Fixture instruction")
                 with self.assertRaisesRegex(ValueError, "--robot"):
                     resolve_benchmark(integration)
@@ -405,11 +409,15 @@ class CompositionChecks(unittest.TestCase):
                 env.info.environment.metadata["physical_hardware"] = not physical
                 with patch("evoab.envs.prepared_episode.EnvironmentClient", return_value=env), patch.object(
                         env, "record", side_effect=AssertionError("Read snapshot before identity validation")):
-                    with self.assertRaisesRegex(ValueError, "Expected r1_lite"):
+                    with self.assertRaisesRegex(ValueError, f"Expected {entry.robot}"):
                         Session(cfg).start()
                 self.assertTrue(env.closed)
                 env = Environment(integration)
                 env.info.environment.metadata["physical_hardware"] = physical
+                if "gripper" not in module_names and "base" in module_names:
+                    env.info.environment.metadata[BASE_VELOCITY] = BaseMotionLimits(
+                        max_linear_mps=0.2, max_angular_radps=0.5, braking_steps=4,
+                    ).model_dump(mode="json")
                 outcome = {"task_success": False, "reason": "session_finished"}
                 adapter = Mock(spec=["finish", "close"])
                 adapter.finish.return_value = outcome
@@ -421,7 +429,8 @@ class CompositionChecks(unittest.TestCase):
                 with patch("evoab.envs.prepared_episode.EnvironmentClient", return_value=env), patch.object(
                         env, "finish", create=True, side_effect=lambda request: service.finish(identity, request)):
                     with Session(cfg) as session:
-                        self.assertIn("move", {item["name"] for item in session.tools.list()})
+                        expected_motion = "move" if "gripper" in module_names else "move_base"
+                        self.assertIn(expected_motion, {item["name"] for item in session.tools.list()})
                 self.assertEqual(session.result.exit_code, 0)
                 self.assertIsNone(session.result.task_success)
                 records = read_run_records(session.result.session_dir)

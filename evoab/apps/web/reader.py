@@ -6,6 +6,7 @@ from pathlib import Path
 import threading
 import time
 
+from evoab.records.artifacts.discovery import safe_run_relpath, sampled_camera_paths
 from evoab.records.artifacts.trajectory import read_run_records
 
 
@@ -61,6 +62,7 @@ class RunReader:
         from .archive import ArchivedSnapshots
         self.archive = ArchivedSnapshots(self.root, archive_scopes)
         self.events = JsonLines(self.root / 'trajectory.jsonl')
+        self.sampled = {}
         self.frames = JsonLines(self.root / 'monitor_frames.jsonl')
         self.lock = threading.RLock()
         self.version = 0
@@ -79,10 +81,33 @@ class RunReader:
         with self.lock:
             return self.preview_images.get(path)
 
+    def _refresh_events(self):
+        previous = self.events.records
+        start = len(previous)
+        changed = self.events.refresh()
+        if previous is not self.events.records:
+            self.sampled.clear()
+            start = 0
+        for event in self.events.records[start:]:
+            if event.get('type') != 'observation_sampled':
+                continue
+            ref = safe_run_relpath(self.root, event.get('snapshot_ref'))
+            if ref is None:
+                continue
+            manifest = read_json(self.root / ref)
+            if manifest.get('artifact_type') != 'environment_snapshot' or manifest.get('sampled_step') != event.get('native_step'):
+                continue
+            cameras = sampled_camera_paths(self.root, event)
+            if cameras:
+                sid = Path(ref).name
+                self.sampled[sid] = {**manifest, 'snapshot_id': sid,
+                                     'cameras': {name: {'path': path} for name, path in cameras.items()}}
+        return changed or previous is not self.events.records
+
     def refresh(self):
         from .state import project
         with self.lock:
-            changed = self.events.refresh() | self.frames.refresh()
+            changed = self._refresh_events() | self.frames.refresh()
             names = ('monitor.json', 'deployment.json', 'supervisor.json')
             metadata = {n[:-5]: read_json(self.root / n) for n in names}
             if changed or self.metadata is None:
@@ -116,8 +141,14 @@ class RunReader:
                     identity = metadata['result'].get('episode_identity') or {}
                     self.archive.load(ordered, identity)
                 preview = [self.preview] if self.preview is not None and not metadata['result'] else []
-                snapshots = sorted(self.archive.records + self.frames.records + preview,
-                                   key=lambda s: s.get('captured_at') or 0)
+                by_id = {}
+                for snapshot in (*self.archive.records, *self.frames.records, *preview, *self.sampled.values()):
+                    sid = snapshot.get('snapshot_id')
+                    if not sid:
+                        continue
+                    cameras = {**by_id.get(sid, {}).get('cameras', {}), **snapshot.get('cameras', {})}
+                    by_id[sid] = {**snapshot, 'cameras': cameras}
+                snapshots = sorted(by_id.values(), key=lambda s: s.get('captured_at') or 0)
                 self.state = project(ordered, snapshots,
                     metadata, self.root.name)
                 self.state['read_errors'] = self.events.errors + self.frames.errors
