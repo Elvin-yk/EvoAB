@@ -85,7 +85,9 @@ class NativeAgent:
             usage=usage)
 
     def run(self, *, prompt, task: str, toolkit, executor, max_turns: int = 50, event_bus=None,
-            session_dir: Path | None = None, role: str | None = None, environment=None) -> AgentResult:
+            session_dir: Path | None = None, role: str | None = None, environment=None,
+            initial_robot_state: dict[str, Any] | None = None,
+            current_robot_state: dict[str, Any] | None = None) -> AgentResult:
         """Tool calling with only EvoAB's robot tools registered."""
 
         from nanobot.agent.runner import AgentRunner, AgentRunResult, AgentRunSpec
@@ -93,7 +95,7 @@ class NativeAgent:
         from nanobot.llm_usage.context import llm_usage_source
         from nanobot.utils.llm_runtime import LLMRuntime
 
-        from evoab.agent.calls import ImageInbox, RecordingHook, robot_tools
+        from evoab.agent.calls import ImageInbox, RecordingHook, encode_model_image, robot_tools
         from evoab.agent.context.tool_turn import ToolTurnContext, arm_control_frames, no_history_summary
         from evoab.agent.models.catalog import ModelClient
 
@@ -114,10 +116,16 @@ class NativeAgent:
         user = [{"type": "text", "text": prompt.user}]
         for image in prompt.images:
             from nanobot.utils.helpers import build_image_content_blocks
-            user += build_image_content_blocks(image.data, image.mime_type, image.name or "image", image.name or "image")
+            data, mime = encode_model_image(image.data, image.mime_type)
+            user += build_image_content_blocks(data, mime, image.name or "image", image.caption or image.name or "image")
         messages = ([{"role": "system", "content": prompt.system}] if prompt.system else []) + [{"role": "user", "content": user}]
         runner = AgentRunner()
-        runner.context_governor = ToolTurnContext(messages, arm_control_frames=arm_control_frames(environment))
+        runner.context_governor = ToolTurnContext(
+            messages,
+            arm_control_frames=arm_control_frames(environment),
+            initial_robot_state=initial_robot_state,
+            current_robot_state=current_robot_state,
+        )
         session_key = f"evoab:{root.parent.name}"
         spec = AgentRunSpec(
             initial_messages=messages, tools=registry, runtime=runtime,

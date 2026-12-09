@@ -23,7 +23,7 @@ RESULT_NOTES = (PromptContribution(system=(
     "feedback preserves arrival/opening outcomes, errors, tolerances, steps and stop reason. "
     "Recovery, rejected/uncertain motion and publication failures retain their evidence; do not replay motion to fetch it. "
     "observation.image_cameras identifies image attachments in order. observation.cameras contains their "
-    "image_path (a directly readable image file), image_size [height,width], intrinsic_K and "
+    "image_path (a directly readable image file), image_size {width_px,height_px}, intrinsic_K and "
     "T_world_from_optical when available. Image paths remain available after old inline images leave context. "
     "Each matrix describes that captured image, not a future view. Camera/physical values are rounded to "
     "at most five decimals for display; observation.artifact_ref is snapshot JSON with original calibration, "
@@ -76,8 +76,8 @@ def feedback_view(feedback):
             or (feedback.get("ik_statistics") or {}).get("ik_request_failures", 0)):
         return deepcopy(feedback)
     result = deepcopy(feedback)
-    for key in ("goal_recovery", "ik_statistics", "control_frames", "profile",
-                "requested_max_steps", "requested_steps", "action", "stop_evidence", "no_execution"):
+    for key in ("goal_recovery", "ik_statistics", "control_frames", "motion_parameters",
+                "requested_max_steps", "action", "stop_evidence", "no_execution"):
         result.pop(key, None)
     # Keep aggregate pose arrival: public tool descriptions explicitly name it.
     for arm in result.get("arms", {}).values():

@@ -2,22 +2,63 @@
 
 ## Unreleased
 
-- `locate` now accepts a `target` object/feature name (required when
-  segmentation is unavailable; `method=segment` defaults `target` to `prompt`),
-  and tool-calling context maintains a per-object `located_objects` table
-  alongside `robot_state`. The first valid localization for an object adds its
-  entry; later valid localizations with the same normalized name update it in
-  place monotonically by `state_version` without losing other objects or rolling
-  back on failed/historical calls.
+- Make `locate` pixel coordinates explicit: replace every `[row, col]` input
+  with `{"x_px": col, "y_px": row}` in `points`, segment `point`, and
+  triangulation `observations[].pixel` (including batched `correspondences`).
+  Both fields are required integers in the supplied image grid, with origin
+  at the top-left pixel; positional pairs and out-of-bounds values are rejected.
+  Returned sample pixels use the same objects. Model-facing `image_size` in
+  scene metadata and locate geometry is now `{"width_px": W, "height_px": H}`;
+  migrate consumers of the previous `[H, W]` list. Native snapshot manifests
+  and geometry-array indexing retain their existing row/column convention.
+  Locate overlay captions identify target, camera and snapshot without changing
+  the image grid. `coordinate_order` is removed for named pixels; segment
+  boxes still use `xyxy`. No coordinate-order guessing or aliases are provided.
 
-- Tool-calling context now maintains an embodiment-adaptive `robot_state` slot
-  instead of embedding a static step-0 `Initial measured state` in the initial
-  prompt. The slot starts absent, is created on the first successful
-  state-bearing tool call (`view_env_state`, `capture_scene`, `move`,
-  `get_robot_status`, `actor_act`), updates in place monotonically by
-  `state_version` (or live `measured_at`) so historical lookups never roll it
-  back, and includes only the connected embodiment's present groups (`arms`
-  with registered `control_frame`, optional `base`, optional `torso`).
+- Simplify the arm `move` and `check_move_feasibility` protocols. Rename `steps`
+  to `max_steps` for gripper-only commands and holds; pose goals keep the same
+  field. All three accept 1-40 control steps, with unchanged defaults of 24 for
+  pose goals, 6 for gripper-only commands and 1 for holds. Budgets remain
+  caller-controlled; execution and stopping policies are unchanged. Stationary
+  feedback now reports `requested_max_steps` instead of `requested_steps`.
+  Whole-path segment and read-only waypoint limits also increase from 24 to 40;
+  update the environment service with the client before using budgets above 24.
+  Replace the flat `position_tolerance_m` and `orientation_tolerance_rad`
+  arguments with optional `tolerance.position_m` and
+  `tolerance.orientation_rad`. Remove the model-facing `profile` argument:
+  interpolation distance and default accuracy now come from the environment's
+  single `motion_parameters` mapping. Migrate `motion_profiles` metadata to
+  that mapping (the previous `standard` values preserve default behavior).
+  Callers that selected `approach` or `precision` should specify their required
+  tolerance explicitly; interpolation is no longer selected per call. Pose
+  feedback records the resolved `motion_parameters` instead of a profile name.
+  Old argument names are rejected; there are no compatibility aliases.
+
+- Transcode opaque RGB PNG model/verifier transport frames to same-resolution
+  JPEG (`quality=85`) via `encode_model_image` (ported from upstream PR #133)
+  in `ImageInbox`, `NativeAgent.run`, and the VLM verifier so inline base64
+  batches stay well below `nanobot`'s 1 MB budget without slow PNG re-encoding
+  or lossy downscaling while keeping stored PNG artifacts untouched.
+
+- `locate` now accepts a `target` object/feature name (required for `pixels`
+  and `triangulate` even when segmentation is enabled; `method=segment`
+  defaults `target` to `prompt`), and tool-calling context maintains a
+  per-object `located_objects` table alongside `robot_state`. The first valid
+  localization for an object adds its entry; later valid localizations with the
+  same normalized name update it in place monotonically by `state_version`
+  without losing other objects or rolling back on failed, unversioned, or
+  historical calls.
+
+- Tool-calling context now maintains a required embodiment-adaptive
+  `robot_state` slot containing two snapshots—immutable Step-0 `initial_pose`
+  and monotonically updated `now_pose` (supporting both standard and `style:
+  compact` `result_view`/`state_view` payloads, and omitting hardcoded
+  top-level `"frame": "world"` in favor of each arm's `control_frame`)—seeded
+  from Turn 1 for both entry and delegated roles so arm-reset tasks never need
+  to re-query `view_env_state(step=0)`. `get_robot_status` emits
+  `state_version` and `step` so mixed live and recorded state reads update
+  `now_pose` monotonically by `(state_version, measured_at)` without rolling
+  back.
 
 - Tool-calling roles now send their original task and instructions and only the
   most recent tool turn, including parallel calls, receipts and camera frames.
