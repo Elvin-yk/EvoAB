@@ -35,18 +35,21 @@ def cancellation_signals():
             signal.signal(sig, handler)
 
 
-def gpu_environment(index):
-    if index < 0:
+def selected_gpu_device(index: int) -> str:
+    """Resolve a logical index within currently visible GPUs to a host GPU id or UUID."""
+    if isinstance(index, bool) or index < 0:
         raise ValueError('GPU index must be nonnegative')
     visible = os.environ.get('CUDA_VISIBLE_DEVICES')
     if visible is None:
-        selected = str(index)
-    else:
-        devices = [s.strip() for s in visible.split(',') if s.strip() and s.strip() != '-1']
-        if index >= len(devices):
-            raise ValueError(f'GPU {index} is not in CUDA_VISIBLE_DEVICES')
-        selected = devices[index]
-    return {'CUDA_VISIBLE_DEVICES': selected}
+        return str(index)
+    devices = [s.strip() for s in visible.split(',') if s.strip() and s.strip() != '-1']
+    if index >= len(devices):
+        raise ValueError(f'GPU {index} is not in CUDA_VISIBLE_DEVICES')
+    return devices[index]
+
+
+def gpu_environment(index):
+    return {'CUDA_VISIBLE_DEVICES': selected_gpu_device(index)}
 
 
 def free_port() -> int:

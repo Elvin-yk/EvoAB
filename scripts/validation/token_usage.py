@@ -1326,6 +1326,41 @@ class AccountingReviewTests(unittest.TestCase):
             self.assertIn("read_error", summary["episodes"][0])
             self.assertIsNone(summary["episodes"][1]["task_success"])
 
+    def test_sequence_does_not_early_stop_or_fabricate_success_when_verdict_is_null(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out_root = root / "runs"
+            out_root.mkdir()
+            calls = []
+
+            def launch(command, *, env):
+                ep_idx = len(calls) + 1
+                calls.append(ep_idx)
+                if ep_idx <= 2:
+                    # Unverified episode (e.g. custom instruction): task_success=None, exit_code=0.
+                    ep_dir = out_root / f"libero_native_{2000 + ep_idx}_ep{ep_idx}"
+                    ep_dir.mkdir()
+                    Path(env["_EVOAB_SEQUENCE_RECEIPT"]).write_text(str(ep_dir), encoding="utf-8")
+                    _write_sealed_run(ep_dir, task_success=None)
+                # Episode 3 omits receipt altogether while still returning exit_code=0.
+                return 0
+
+            args = SimpleNamespace(
+                output_dir=out_root,
+                recipe_id="code_iterate",
+                experience_dir=None,
+                recipe=SimpleNamespace(loop=SimpleNamespace(episodes=SimpleNamespace(repeat=3, stop_on_success=True))),
+            )
+            with patch("evoab.recipe.episodes.subprocess.call", side_effect=launch):
+                code = run_sequence(["run", "--benchmark", "libero"], args)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(calls), 3)
+            summary = json.loads((out_root / SEQUENCE_SUMMARY).read_text(encoding="utf-8"))
+            self.assertEqual(summary["episodes_run"], 3)
+            self.assertEqual(summary["success_count"], 0)
+            self.assertIsNone(summary["task_success"])
+            self.assertEqual([ep["task_success"] for ep in summary["episodes"]], [None, None, None])
+
 
 class ArchiveAndProviderTests(unittest.TestCase):
     def test_reasoning_field_precedence_with_explicit_zero(self):
