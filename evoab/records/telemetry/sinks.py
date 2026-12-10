@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import queue
 import threading
 from collections import defaultdict
@@ -11,6 +12,7 @@ from typing import Protocol
 
 from evoab.records.telemetry.model import MetricRecord, SpanRecord
 
+logger = logging.getLogger(__name__)
 Record = SpanRecord | MetricRecord
 
 
@@ -111,7 +113,9 @@ class AsyncSink:
         self._sink = sink
         self._queue: queue.Queue[Record | object] = queue.Queue(capacity)
         self._dropped = 0
+        self._errors = 0
         self._closed = False
+        self._close_lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._drain,
             name="evoab-telemetry",
@@ -123,24 +127,47 @@ class AsyncSink:
     def dropped(self) -> int:
         return self._dropped
 
+    @property
+    def errors(self) -> int:
+        return self._errors
+
     def emit(self, record: Record) -> None:
+        if self._closed:
+            return
         try:
             self._queue.put_nowait(record)
         except queue.Full:
             self._dropped += 1
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        # Control has already stopped; wait for accepted records to finish writing.
-        self._queue.put(self._STOP)
-        self._thread.join()
-        self._sink.close()
+    def close(self, *, timeout_s: float = 5.0) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            if self._thread.is_alive():
+                while True:
+                    try:
+                        self._queue.put_nowait(self._STOP)
+                        break
+                    except queue.Full:
+                        try:
+                            self._queue.get_nowait()
+                            self._dropped += 1
+                        except queue.Empty:
+                            pass
+                self._thread.join(timeout=timeout_s)
+        finally:
+            self._sink.close()
 
     def _drain(self) -> None:
         while True:
             record = self._queue.get()
             if record is self._STOP:
                 return
-            self._sink.emit(record)
+            try:
+                self._sink.emit(record)
+            except Exception as error:  # noqa: BLE001 - telemetry I/O failure must not kill drain thread or block close().
+                self._errors += 1
+                if self._errors == 1:
+                    logger.warning("Telemetry sink emit failed; subsequent errors will be counted: %s", error)

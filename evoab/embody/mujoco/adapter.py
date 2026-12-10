@@ -270,12 +270,29 @@ class FixedBaseMuJoCoAdapter:
 
         seed = self.ik.seed_from_joints({side: arm.joints for side, arm in state.arms.items()})
         control = self.data.ctrl.copy()
+        solved_joints: dict[str, np.ndarray] = {}
         for side, (pose, gripper) in requested.items():
             joints = self.ik.solve(side, pose, seed=seed)
             if isinstance(joints, PosePathFailure):
                 return rejected_ik_step(joints, state)
+            solved_joints[side] = joints
             control[self.arms[side].drives] = joints
             self._set_gripper_control(control, side, gripper)
+
+        for side, guard in self.ik.capsule_guards.items():
+            contact = guard.check_segment(seed[self.arms[side].qpos], solved_joints[side])
+            if contact is not None:
+                return rejected_ik_step(
+                    PosePathFailure(
+                        arm=side,
+                        waypoint_index=0,
+                        reason="self_collision",
+                        collision_links=contact.links,
+                        collision_clearance_m=contact.clearance_m,
+                        segment_fraction=contact.segment_fraction,
+                    ),
+                    state,
+                )
 
         self.data.ctrl[:] = control
         for _ in range(self.substeps):

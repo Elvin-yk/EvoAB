@@ -596,6 +596,182 @@ assert "mujoco" not in sys.modules
             if saved_runner is not None:
                 sys.modules["evoab.embody.mujoco.runner"] = saved_runner
 
+    def test_openarm_frame_capsule_guard_and_live_step_pose_rejection(self):
+        import math
+        from evoab.embody.openarm.self_collision import make_openarm_collision_from_frames, openarm_capsule_links
+        from evoab.embody.mujoco.adapter import FixedBaseMuJoCoAdapter
+        from evoab.envs.protocol.contracts import ArmCommand, ArmState, EnvironmentState, Pose, PoseCommand
+
+        # 1) Build OpenArm left/right guards from zero-pose pedestal frames without robot_runtime or MuJoCo.
+        offsets_l = np.array([
+            [0.0, 0.0925, 0.697],
+            [0.0, 0.06, 0.0],
+            [0.0, 0.0, -0.06625],
+            [0.0, 0.0, -0.15375],
+            [0.0, 0.0, -0.0955],
+            [0.0, 0.0, -0.1205],
+            [0.0, 0.0, 0.0],
+        ], dtype=float)
+        axes_l = np.array([
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ], dtype=float)
+        positions_l = [
+            [0.0, 0.03, 0.697],
+            [0.0, 0.0925, 0.697],
+            [0.0, 0.1525, 0.697],
+            [0.0, 0.1525, 0.63075],
+            [0.0, 0.1525, 0.477],
+            [0.0, 0.1525, 0.3815],
+            [0.0, 0.1525, 0.261],
+            [0.0, 0.1525, 0.261],
+        ]
+        frames_l = {name: (np.array(pos, dtype=float), np.eye(3)) for name, pos in zip(openarm_capsule_links("left"), positions_l, strict=True)}
+        guard = make_openarm_collision_from_frames("left", offsets_l, axes_l, frames_l)
+        home = [0.0, 0.0, 0.0, math.pi / 2.0, 0.0, 0.0, 0.0]
+        self.assertIsNone(guard.check_segment(home, home))
+        # Folded self-colliding configuration (clear start -> colliding end).
+        q_start = [-0.5, -0.4, 0.0, 2.2, 0.0, 0.0, 0.0]
+        q_coll = [-0.5, -0.4, 0.0, 2.6, 0.0, 0.0, 0.0]
+        hit = guard.check_segment(q_start, q_coll)
+        self.assertIsNotNone(hit)
+        self.assertLessEqual(hit.clearance_m, 0.0)
+
+        # Missing frame fails explicitly.
+        bad_frames = dict(frames_l)
+        bad_frames.pop("openarm_left_link4")
+        with self.assertRaisesRegex(ValueError, "openarm_left_link4"):
+            make_openarm_collision_from_frames("left", offsets_l, axes_l, bad_frames)
+
+        # 2) FixedBaseMuJoCoAdapter.step_pose rejects colliding step BEFORE any ctrl write or mj_step.
+        from types import SimpleNamespace
+        fake_adapter = object.__new__(FixedBaseMuJoCoAdapter)
+        fake_adapter.outcome = None
+        fake_adapter.steps = 0
+        fake_adapter.max_steps = 10
+        fake_adapter.workspace = {}
+        fake_adapter.max_step_m = 0.05
+        fake_adapter.max_step_rad = 0.25
+        fake_adapter.substeps = 1
+        fake_adapter.arms = {
+            "left": SimpleNamespace(qpos=np.arange(7), drives=np.arange(7)),
+        }
+        p0 = Pose(position=(0.2, 0.15, 0.4), quaternion=(1.0, 0.0, 0.0, 0.0))
+        p1 = Pose(position=(0.21, 0.15, 0.4), quaternion=(1.0, 0.0, 0.0, 0.0))
+        fake_state = EnvironmentState(
+            arms={"left": ArmState(control_pose=p0, joints=list(q_start), gripper=0.0, gripper_command=0.0)},
+            state_version=0,
+            native_steps=0,
+        )
+        fake_adapter.read_state = lambda: fake_state
+        fake_adapter.validate_commands = lambda cmds, mode: None
+        fake_adapter._set_gripper_control = lambda ctrl, side, opening: None
+        ctrl_buf = np.zeros(7, dtype=float)
+        fake_adapter.data = SimpleNamespace(ctrl=ctrl_buf)
+        fake_adapter.ik = SimpleNamespace(
+            seed_from_joints=lambda j: np.array(j["left"], dtype=float),
+            solve=lambda side, pose, seed: np.array(q_coll, dtype=float),
+            capsule_guards={"left": guard},
+        )
+        # Ensure mujoco import does not fail on CPU-only host by stubbing it cleanly for step_pose.
+        saved_mj = sys.modules.get("mujoco")
+        sys.modules["mujoco"] = SimpleNamespace(mj_step=Mock(side_effect=AssertionError("mj_step must not run")))
+        try:
+            receipt = fake_adapter.step_pose(PoseCommand(arms={"left": ArmCommand(pose=p1, gripper=0.0)}))
+        finally:
+            if saved_mj is None:
+                sys.modules.pop("mujoco", None)
+            else:
+                sys.modules["mujoco"] = saved_mj
+        self.assertFalse(receipt.accepted)
+        self.assertEqual(receipt.execution_outcome, "none")
+        self.assertEqual(receipt.diagnostics["reason"], "self_collision")
+        np.testing.assert_array_equal(ctrl_buf, np.zeros(7, dtype=float))
+
+    def test_snapshot_publisher_close_timeout_unknown_lifecycle_and_async_sink_safety(self):
+        import threading
+        from evoab.envs.protocol.contracts import (
+            ArmCommand, ArmDescription, ArmState, CameraDescription, EnvironmentDescription,
+            EnvironmentState, EpisodeInfo, Pose, PoseCommand, RequestIdentity, StepReceipt, StepRequest,
+        )
+        from evoab.envs.protocol.service import EnvironmentService, _SnapshotPublisher
+        from evoab.records.telemetry.model import MetricRecord
+        from evoab.records.telemetry.sinks import AsyncSink
+
+        # 1) _SnapshotPublisher.close(timeout_s=...) must not hang when a camera capture blocks.
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[str | None] = []
+        pub = _SnapshotPublisher(on_error=errors.append, max_pending=1)
+        self.assertTrue(pub.submit(lambda: (entered.set(), release.wait(timeout=5.0))))
+        self.assertTrue(entered.wait(timeout=2.0))
+        # Queue is now full (1 pending) while worker is busy -> 2nd pending succeeds, 3rd returns False.
+        self.assertTrue(pub.submit(lambda: None))
+        self.assertFalse(pub.submit(lambda: None))
+        pub.close(timeout_s=0.05)
+        release.set()
+        self.assertTrue(any(e and "did not stop" in e for e in errors), errors)
+
+        # 2) EnvironmentService._run transitions lifecycle to "failed" on execution_outcome="unknown".
+        p0 = Pose(position=(0.2, 0.0, 0.3), quaternion=(1.0, 0.0, 0.0, 0.0))
+        st = EnvironmentState(
+            arms={"arm": ArmState(control_pose=p0, joints=[0.0], gripper=0.0, gripper_command=0.0)},
+            state_version=0, native_steps=0,
+        )
+        desc = EnvironmentDescription(
+            arms=[ArmDescription(name="arm", control_frame="world", grasp_site_description="tip",
+                                 rotation_radius_m=0.1, joint_names=["j1"])],
+            cameras=[], control_frequency_hz=10, max_episode_steps=10,
+        )
+
+        class _UnknownBackend:
+            description = desc
+            def read_state(self): return st
+            def step_pose(self, _cmd):
+                return StepReceipt(accepted=False, state=st, execution_outcome="unknown", diagnostics={"reason": "lost_ack"})
+            def step_joints(self, _cmd): raise AssertionError
+            def step_native(self, _cmd): raise AssertionError
+            def validate_commands(self, _cmds, _mode): return None
+            def preview_joints(self, _cmds): raise AssertionError
+            def capture(self, cameras=None, *, high_resolution=False): raise AssertionError
+            def finish(self, reason, status=None): return {"task_success": False}
+            def close(self): return None
+
+        artifacts = Mock()
+        artifacts.root = None
+        artifacts.put_json.return_value = {"artifact_id": "a1", "media_type": "application/json"}
+        info = EpisodeInfo(episode_id="ep-unk", task="t", integration="fake", environment=desc, capabilities=["pose"])
+        svc = EnvironmentService(_UnknownBackend(), info, artifacts)
+        self.addCleanup(svc.close)
+        reply = svc.step(
+            RequestIdentity(episode_id="ep-unk", request_id="r1", sequence=1),
+            StepRequest(command=PoseCommand(arms={"arm": ArmCommand(pose=p0, gripper=0.0)}), expected_state_version=0),
+        )
+        self.assertEqual(reply["execution_status"], "unknown")
+        self.assertEqual(svc.info().lifecycle, "failed")
+
+        # 3) AsyncSink survives emit() exceptions and closes cleanly even when the queue is full.
+        class _FailingSink:
+            def __init__(self):
+                self.closed = False
+            def emit(self, _record):
+                raise OSError("disk full")
+            def close(self):
+                self.closed = True
+
+        inner = _FailingSink()
+        async_sink = AsyncSink(inner, capacity=2)
+        for i in range(10):
+            async_sink.emit(MetricRecord(name="m", wall_ns=i, values={"v": i}))
+        async_sink.close(timeout_s=2.0)
+        self.assertTrue(inner.closed)
+        self.assertGreater(async_sink.errors, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

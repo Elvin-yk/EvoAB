@@ -81,13 +81,15 @@ class _SnapshotPublisher:
             while self._queue or self._active:
                 self._cond.wait()
 
-    def close(self) -> None:
+    def close(self, *, timeout_s: float = 5.0) -> None:
         with self._cond:
             if self._closed:
                 return
             self._closed = True
             self._cond.notify_all()
-        self._worker.join()
+        self._worker.join(timeout=timeout_s)
+        if self._worker.is_alive():
+            self._on_error(f"SnapshotPublisher worker did not stop within {timeout_s:g}s")
 
     def _run(self) -> None:
         while True:
@@ -425,6 +427,9 @@ class EnvironmentService:
                 status = "rejected"
             if feedback.get("execution_outcome") in {"partial", "unknown"}:
                 status = feedback["execution_outcome"]
+            if status == "unknown":
+                with self._state_lock:
+                    self._lifecycle = "failed"
             result = ActionReply(
                 identity=identity, state_before=before, state_after=after,
                 feedback=feedback, snapshot=None, trace=trace,
@@ -464,13 +469,18 @@ class EnvironmentService:
             capture_cameras = self._capture_cameras
 
             def publish_live() -> None:
+                with self._state_lock:
+                    superseded = not ended and self._current_state_version > state_version
+                if superseded:
+                    return
                 captured_at, frames = capture_cameras(None)
                 captured = CapturedObservation(
                     episode_id, state_version, captured_at, state_payload, frames, terminated=ended,
                 )
                 self._publish_prepared(captured, record=True, retain=True, sampled_step=sampled_step)
 
-            self._snapshot_publisher.submit(publish_live)
+            if not self._snapshot_publisher.submit(publish_live):
+                return "SnapshotPublisher queue is full; dropped step snapshot"
             return None
 
         try:
@@ -481,7 +491,8 @@ class EnvironmentService:
         def publish_frozen() -> None:
             self._publish_prepared(captured, record=True, retain=True, sampled_step=sampled_step)
 
-        self._snapshot_publisher.submit(publish_frozen)
+        if not self._snapshot_publisher.submit(publish_frozen):
+            return "SnapshotPublisher queue is full; dropped step snapshot"
         return None
 
     def _publish_prepared(self, captured: CapturedObservation, *, record: bool,

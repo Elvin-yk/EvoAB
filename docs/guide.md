@@ -329,8 +329,12 @@ OpenArm reach task halves the allowed pose increment to preserve the speed bound
 The `reach_left` and `reach_right` tasks ask the selected wrist to rise 4 cm along world +Z while
 keeping its orientation. At finish the native evaluator checks the measured
 site against the goal within 5 mm and 0.05 rad. Both grippers start closed in the official home keyframe.
-They report 0 closed and 1 open on either side. The kinematic preview solves the requested
-waypoints within the model's joint and actuator ranges. The simulation uses
+They report 0 closed and 1 open on either side. The kinematic preview (`check_move_feasibility`) and
+live `step_pose` enforce sampled same-arm capsule clearance across each arm's `base_link`,
+`link1`–`link6`, and `ee_base_link` (0.05 rad segment sampling; adjacent pairs plus overlapping
+home-pose neighbours `base_link`–`link2`, `link1`–`link3`, and `link5`–`ee_base_link` excluded;
+inter-arm, pedestal/torso, gripper-finger, camera, and table/world collisions are outside this
+same-arm capsule guard). The simulation uses
 Enactic's [OpenArm MuJoCo 3.0.0 assets](https://github.com/enactic/openarm_mujoco/tree/d06b67e74840637e1024dbeaf84336eba79aa547/v2).
 
 For a left-wrist reach check, start a fresh `reach_left` episode and exercise

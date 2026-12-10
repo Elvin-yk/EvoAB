@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Wire OpenArm MuJoCo self-collision guards, enforce live `step_pose`
+  self-collision checks, and harden episode protocol and telemetry teardown:
+  - Added `openarm_capsule_links` / `make_openarm_collision_from_frames` and
+    bound them in `OpenArm._capsule_guards()` (`evoab/embody/openarm/mujoco_sim.py`),
+    closing the missing same-arm capsule preflight in OpenArm MuJoCo (#139).
+  - Enforced `capsule_guards` during live `FixedBaseMuJoCoAdapter.step_pose`
+    before any actuator write, and updated `R1LiteHardware.step_pose` to
+    respect `config.kinematics.capsule_self_collision` instead of hardcoding
+    `check_self_collision=False`.
+  - Hardened `EnvironmentService` (`_SnapshotPublisher.close(timeout_s=...)`,
+    dropped-snapshot error surfacing, skipping superseded async live camera
+    captures, and transitioning `self._lifecycle = "failed"` when a step
+    returns `execution_outcome="unknown"`).
+  - Hardened `AsyncSink` (`evoab/records/telemetry/sinks.py`) so sink `emit()`
+    exceptions never kill the drain thread or deadlock `close()` on a full queue.
+
 - Studio robot debugging and `evoab run --robot-sim PROFILE --task TASK` can
   launch a host-configured MuJoCo scene and release it after the run. To use
   automatic startup, install a robot profile on the simulation host. Existing
