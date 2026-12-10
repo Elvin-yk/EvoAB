@@ -2501,6 +2501,27 @@ run().then(() => process.exit(0)).catch((err) => {
             with self.assertRaisesRegex(ValueError, "unknown profile"):
                 bench_mod.start_setup(root, "libero", "bogus")
 
+            # 6) viewFrames() handles redacted /replay frames (where path is stripped and url remains).
+            import shutil
+            import subprocess
+            node = shutil.which("node")
+            if node:
+                frames_js = Path(__file__).resolve().parents[2] / "evoab" / "apps" / "web" / "static" / "frames.js"
+                script = (
+                    f"import {{ viewFrames }} from {json.dumps(frames_js.as_uri())};"
+                    "const state = { frames: ["
+                    "  { id: 'f1', snapshot_id: 's1', camera: 'front', url: '/replay/api/runs/r1/frames/img1.png', timestamp: 2 },"
+                    "  { id: 'f2', snapshot_id: 's1', camera: 'front', url: '/replay/api/runs/r1/frames/img1.png', batch_id: 'b1', timestamp: 2 },"
+                    "  { id: 'f3', snapshot_id: 's2', camera: 'wrist', timestamp: 1 }"
+                    "] };"
+                    "const out = viewFrames(state);"
+                    "if (out.length !== 2 || out[0].id !== 'f3' || out[1].batch_id !== 'b1') {"
+                    "  throw new Error('unexpected viewFrames output: ' + JSON.stringify(out));"
+                    "}"
+                )
+                proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
