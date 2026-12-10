@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Require local loopback operator authorization (with strict same-origin and
+  `Sec-Fetch-Site` CSRF checks) on all mutating Studio routes, host-log/import
+  inspection endpoints, and `/model-ui/*` settings/action routes, and restrict
+  `/replay/api/runs`, `/replay/api/runs/{run_id}`, and `/replay/api/runs/{run_id}/events`
+  to redacted run summaries and preview frame URLs for non-operator viewers.
+  Reject `user_tools` and `prompt.files` injection through workbench launch
+  overrides, contain `prompt.files` strictly inside the recipe's method
+  directory, and validate benchmark setup profiles before creating setup records.
+
 - Wire OpenArm MuJoCo self-collision guards, enforce live `step_pose`
   self-collision checks, and harden episode protocol and telemetry teardown:
   - Added `openarm_capsule_links` / `make_openarm_collision_from_frames` and

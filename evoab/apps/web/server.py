@@ -18,6 +18,36 @@ from .reader import RunReader
 
 STATIC = Path(__file__).parent / 'static'
 IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'}
+_PUBLIC_FRAME_KEYS = ('id', 'timestamp', 'camera', 'snapshot_id', 'state_version', 'url')
+_PUBLIC_STATE_KEYS = (
+    'id', 'name', 'task', 'integration', 'model', 'status', 'started_at', 'finished_at',
+    'elapsed_s', 'steps', 'max_steps', 'episode_timeout_s', 'score', 'task_success',
+    'revision', 'total_calls', 'total_frames', 'total_batches', 'history_limited',
+)
+
+
+def _public_frame(frame):
+    if frame is None:
+        return None
+    return {k: frame[k] for k in _PUBLIC_FRAME_KEYS if k in frame}
+
+
+def _public_state(state):
+    """Strip operator-only trace details for non-operator replay viewers."""
+    summary = {k: state[k] for k in _PUBLIC_STATE_KEYS if k in state}
+    summary.update(
+        instruction='',
+        directory='',
+        error=None,
+        calls=[],
+        batches=[],
+        models=[],
+        queue={},
+        messages=[],
+        read_errors=0,
+        frames=[_public_frame(frame) for frame in state.get('frames', [])],
+    )
+    return summary
 
 
 @lru_cache(maxsize=128)
@@ -67,31 +97,51 @@ class Collection:
 def create_monitor_app(collection, *, authorize_original=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
+    def _is_operator(request: Request) -> bool:
+        if authorize_original is None:
+            return True
+        try:
+            authorize_original(request)
+            return True
+        except HTTPException:
+            return False
+
+    def _visible_state(run_id: str, operator: bool) -> dict:
+        state = collection.state(run_id)
+        return state if operator else _public_state(state)
+
     @app.get('/api/runs')
-    def runs():
-        return collection.overview()
+    def runs(request: Request):
+        entries = collection.overview()
+        if _is_operator(request):
+            return entries
+        return [
+            {**entry, 'directory': '', 'frame': _public_frame(entry.get('frame'))}
+            for entry in entries
+        ]
 
     @app.get('/api/runs/{run_id}')
-    def state(run_id: str):
-        return collection.state(run_id)
+    def state(run_id: str, request: Request):
+        return _visible_state(run_id, _is_operator(request))
 
     @app.get('/api/runs/{run_id}/events')
     async def events(run_id: str, request: Request):
         collection.reader(run_id)
+        operator = _is_operator(request)
         async def stream():
             # Full idempotent state on reconnect; no event loss or duplicate call insertion.
             revision = None
             while not collection.closing.is_set():
                 if await request.is_disconnected():
                     break
-                state = await run_in_threadpool(collection.state, run_id)
+                state = await run_in_threadpool(_visible_state, run_id, operator)
                 if state['revision'] != revision:
                     revision = state['revision']
                     yield f'id: {revision}\nevent: state\ndata: {json.dumps(state, ensure_ascii=False, allow_nan=False)}\n\n'
                 else:
                     yield ': heartbeat\n\n'
                 await asyncio.sleep(0.5)
-            final = await run_in_threadpool(collection.state, run_id)
+            final = await run_in_threadpool(_visible_state, run_id, operator)
             yield f'event: state\ndata: {json.dumps(final, ensure_ascii=False)}\n\n'
         return StreamingResponse(stream(), media_type='text/event-stream',
             headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})

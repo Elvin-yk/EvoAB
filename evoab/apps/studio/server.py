@@ -43,7 +43,6 @@ def _digest(name: str) -> str:
 
 def create_app(runs_root: Path) -> FastAPI:
     app = FastAPI(title="EvoAB Studio", docs_url=None, redoc_url=None)
-    app.include_router(model_settings_router())
     bench = Workbench(runs_root)
     video_encoder = asyncio.Lock()
     # Only the operator starting Studio can register prepared robot destinations.
@@ -59,8 +58,10 @@ def create_app(runs_root: Path) -> FastAPI:
         except ValueError:
             local_peer = False
         origin = request.headers.get("origin")
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
         if (not local_peer or request.url.hostname not in local_names
-                or (origin and origin != f"{request.url.scheme}://{request.url.netloc}")):
+                or (origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}")
+                or (sec_fetch_site and sec_fetch_site not in {"same-origin", "none"})):
             raise HTTPException(status_code=403, detail="Use loopback Studio or an authenticated loopback tunnel")
 
     def authorize_robot(request: Request, env_url: str) -> None:
@@ -68,6 +69,7 @@ def create_app(runs_root: Path) -> FastAPI:
         if env_url.rstrip("/") not in services:
             raise HTTPException(status_code=403, detail="Register the episode URL in EVOAB_STUDIO_ROBOT_URLS")
 
+    app.include_router(model_settings_router(authorize_operator=authorize_operator))
     collection = RescanningCollection(bench.runs_root)
     app.mount("/replay", create_monitor_app(collection, authorize_original=authorize_operator))
     app.mount("/static", StaticFiles(directory=STATIC), name="studio-static")
@@ -102,11 +104,13 @@ def create_app(runs_root: Path) -> FastAPI:
         return bench.components(integration)
 
     @app.get("/api/trace/{run_id}/graph")
-    def run_graph(run_id: str) -> dict[str, Any]:
+    def run_graph(run_id: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.run_graph(run_id)
 
     @app.put("/api/settings")
-    def save_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def save_settings(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.update_settings(payload)
 
     # -- benchmarks -----------------------------------------------------------
@@ -133,7 +137,8 @@ def create_app(runs_root: Path) -> FastAPI:
         return bench.team_tools(integration)
 
     @app.post("/api/targets/{integration}/team-preview")
-    def team_preview(integration: str, payload: dict = Body(...), graph: bool = False) -> dict:
+    def team_preview(integration: str, request: Request, payload: dict = Body(...), graph: bool = False) -> dict:
+        authorize_operator(request)
         return bench.team_preview(integration, payload, graph=graph)
 
     @app.get("/api/targets/{integration}/tools")
@@ -185,16 +190,19 @@ def create_app(runs_root: Path) -> FastAPI:
         return bench.system_check()
 
     @app.get("/api/benchmarks/image-imports")
-    def image_imports() -> dict[str, Any]:
+    def image_imports(request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.image_imports()
 
     @app.post("/api/benchmarks/{integration}/{profile}/setup")
-    def benchmark_setup(integration: str, profile: str,
+    def benchmark_setup(integration: str, profile: str, request: Request,
                         accept_license: str | None = None, image_archive: str | None = None) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.prepare(integration, profile, accept_license=accept_license, image_archive=image_archive)
 
     @app.delete("/api/benchmarks/{integration}/{profile}/setup")
-    def benchmark_uninstall(integration: str, profile: str) -> dict[str, Any]:
+    def benchmark_uninstall(integration: str, profile: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.uninstall(integration, profile)
 
     # -- models: providers, presets, usage ------------------------------------
@@ -204,36 +212,44 @@ def create_app(runs_root: Path) -> FastAPI:
         return bench.model_settings(agent)
 
     @app.post("/api/models/probe")
-    def model_probe(agent: str = Body(...), preset: str = Body(...),
+    def model_probe(request: Request, agent: str = Body(...), preset: str = Body(...),
                     reasoning_effort: str = Body(...)) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.probe_model(agent, preset, reasoning_effort)
 
     @app.post("/api/models/presets", status_code=201)
-    def preset_create(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def preset_create(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.save_preset(payload)
 
     @app.put("/api/models/presets/{name}")
-    def preset_update(name: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def preset_update(name: str, request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.save_preset(payload, existing=name)
 
     @app.delete("/api/models/presets/{name}")
-    def preset_delete(name: str) -> dict[str, Any]:
+    def preset_delete(name: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.delete_preset(name)
 
     @app.post("/api/models/providers", status_code=201)
-    def provider_create(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def provider_create(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.save_provider(payload)
 
     @app.put("/api/models/providers/{name}")
-    def provider_update(name: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def provider_update(name: str, request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.save_provider(payload, existing=name)
 
     @app.delete("/api/models/providers/{name}")
-    def provider_delete(name: str) -> dict[str, Any]:
+    def provider_delete(name: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.delete_provider(name)
 
     @app.get("/api/models/providers/{name}/models")
-    def provider_model_list(name: str, refresh: bool = False) -> dict[str, Any]:
+    def provider_model_list(name: str, request: Request, refresh: bool = False) -> dict[str, Any]:
+        authorize_operator(request)
         return bench.provider_models(name, refresh)
 
     @app.get("/api/usage")
@@ -250,9 +266,8 @@ def create_app(runs_root: Path) -> FastAPI:
     @app.post("/api/runs", status_code=201)
     def run_start(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         from evoab.embody import ROBOT_BACKENDS
-        if payload.get("integration") == "robot_sim":
-            authorize_operator(request)
-        elif payload.get("integration") in ROBOT_BACKENDS:
+        authorize_operator(request)
+        if payload.get("integration") in ROBOT_BACKENDS:
             authorize_robot(request, str(payload.get("env_url") or ""))
         return bench.launch(payload)
 
@@ -281,10 +296,12 @@ def create_app(runs_root: Path) -> FastAPI:
 
     @app.post("/api/runs/{launch_id}/stop")
     def run_stop(launch_id: str, request: Request) -> dict[str, Any]:
-        return bench.stop(launch_id, authorize_robot=lambda: authorize_operator(request))
+        authorize_operator(request)
+        return bench.stop(launch_id)
 
     @app.get("/api/runs/{launch_id}/log")
-    def run_log(launch_id: str) -> dict[str, Any]:
+    def run_log(launch_id: str, request: Request) -> dict[str, Any]:
+        authorize_operator(request)
         return {"log": bench.log(launch_id)}
 
     # -- trace: step-by-step reconstruction of one run ------------------------

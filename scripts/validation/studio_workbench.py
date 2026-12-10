@@ -2354,6 +2354,176 @@ run().then(() => process.exit(0)).catch((err) => {
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("FRONTEND_REGRESSIONS_OK", res.stdout)
 
+    def test_studio_operator_auth_csrf_and_recipe_path_containment(self):
+        from fastapi.testclient import TestClient
+        from evoab.apps.studio.server import create_app
+        from evoab.apps.workbench import benchmarks as bench_mod
+        from evoab.apps.workbench.launcher import LaunchRequest, resolve_run_recipe
+        from evoab.recipe.compiler import _resolve
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(root)
+
+            class _LoopbackApp:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope.get("type") == "http":
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await self._inner(scope, receive, send)
+
+            # 1) Non-loopback client (Starlette TestClient peer='testclient') must be rejected (403)
+            #    across all mutating routes, sensitive host-info routes, and /model-ui/* routes.
+            with TestClient(app, base_url="http://127.0.0.1:8770") as unauth:
+                checks = [
+                    ("PUT", "/api/settings", {"image_import_dir": str(root / "imports")}),
+                    ("GET", "/api/benchmarks/image-imports", None),
+                    ("POST", "/api/benchmarks/libero/default/setup", None),
+                    ("DELETE", "/api/benchmarks/libero/default/setup", None),
+                    ("POST", "/api/models/probe", {"agent": "native", "preset": "p", "reasoning_effort": "low"}),
+                    ("POST", "/api/models/presets", {"name": "p"}),
+                    ("PUT", "/api/models/presets/p", {"name": "p"}),
+                    ("DELETE", "/api/models/presets/p", None),
+                    ("POST", "/api/models/providers", {"name": "p"}),
+                    ("PUT", "/api/models/providers/p", {"name": "p"}),
+                    ("DELETE", "/api/models/providers/p", None),
+                    ("GET", "/api/models/providers/p/models", None),
+                    ("POST", "/api/runs", {"integration": "libero", "profile": "default", "task": "t", "model": "m"}),
+                    ("POST", "/api/runs/run-1/stop", None),
+                    ("GET", "/api/runs/run-1/log", None),
+                    ("POST", "/api/targets/libero/team-preview", {"cards": []}),
+                    ("GET", "/api/trace/run-1/graph", None),
+                    ("GET", "/model-ui/settings", None),
+                    ("GET", "/model-ui/settings/nanobot-features", None),
+                    ("GET", "/model-ui/settings/provider-models", None),
+                    ("POST", "/model-ui/actions/settings.provider.create", {}),
+                ]
+                for method, path, body in checks:
+                    resp = unauth.request(method, path, json=body)
+                    self.assertEqual(resp.status_code, 403, f"{method} {path} returned {resp.status_code}")
+
+            # 2) Loopback client with cross-origin Origin or Sec-Fetch-Site must be rejected (403).
+            with TestClient(_LoopbackApp(app), base_url="http://127.0.0.1:8770") as local:
+                self.assertEqual(
+                    local.post(
+                        "/api/runs",
+                        json={"integration": "libero", "profile": "default", "task": "t", "model": "m"},
+                        headers={"Origin": "https://evil.example"},
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    local.post(
+                        "/api/benchmarks/libero/default/setup",
+                        headers={"Sec-Fetch-Site": "cross-site"},
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    local.put(
+                        "/api/settings",
+                        json={"image_import_dir": str(root / "imports")},
+                        headers={"Origin": "null"},
+                    ).status_code,
+                    403,
+                )
+                # Same-origin loopback succeeds past auth (returns 409 WorkbenchError on unknown profile, not 403).
+                bad_prof = local.post(
+                    "/api/benchmarks/libero/not-a-profile/setup",
+                    headers={"Origin": "http://127.0.0.1:8770", "Sec-Fetch-Site": "same-origin"},
+                )
+                self.assertEqual(bad_prof.status_code, 409, bad_prof.text)
+                self.assertIn("unknown profile", bad_prof.text)
+                self.assertFalse((root / ".studio" / "setup" / "libero-not-a-profile.json").exists())
+
+            # 3) Recipe launch overrides must not inject user_tools or prompt.files.
+            tool_file = root / "evil_tool.py"
+            tool_file.write_text("raise RuntimeError('should never execute')\n", encoding="utf-8")
+            secret_file = root / "secret.txt"
+            secret_file.write_text("TOP_SECRET\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "user_tools"):
+                resolve_run_recipe(
+                    LaunchRequest(
+                        integration="libero",
+                        profile="default",
+                        task="t",
+                        model="m",
+                        params={
+                            "roles.main.capabilities": [
+                                {"id": "user_tools", "options": {"file": str(tool_file)}}
+                            ]
+                        },
+                    ),
+                    {"id": "agent"},
+                )
+            with self.assertRaisesRegex(ValueError, "user_tools"):
+                resolve_run_recipe(
+                    LaunchRequest(
+                        integration="libero",
+                        profile="default",
+                        task="t",
+                        model="m",
+                        params={
+                            "roles.main.capabilities": [
+                                {"id": "user_tools", "options": {"file": [str(tool_file)]}}
+                            ]
+                        },
+                    ),
+                    {"id": "agent"},
+                )
+            with self.assertRaisesRegex(ValueError, "prompt.files"):
+                resolve_run_recipe(
+                    LaunchRequest(
+                        integration="libero",
+                        profile="default",
+                        task="t",
+                        model="m",
+                        params={"roles.main.prompt.files": [str(secret_file)]},
+                    ),
+                    {"id": "agent"},
+                )
+
+            # 4) compiler._resolve must reject absolute prompt files outside method directory.
+            method_dir = root / "method"
+            method_dir.mkdir()
+            inside = method_dir / "note.md"
+            inside.write_text("ok\n", encoding="utf-8")
+            self.assertEqual(_resolve("note.md", method_dir), inside.resolve())
+            self.assertEqual(_resolve(str(inside), method_dir), inside.resolve())
+            with self.assertRaisesRegex(ValueError, "must stay inside its method directory"):
+                _resolve(str(secret_file), method_dir)
+            with self.assertRaisesRegex(ValueError, "needs a method directory"):
+                _resolve(str(secret_file), None)
+
+            # 5) start_setup rejects unknown profiles for benchmarks with empty info.profiles.
+            with self.assertRaisesRegex(ValueError, "unknown profile"):
+                bench_mod.start_setup(root, "libero", "bogus")
+
+            # 6) viewFrames() handles redacted /replay frames (where path is stripped and url remains).
+            import shutil
+            import subprocess
+            node = shutil.which("node")
+            if node:
+                frames_js = Path(__file__).resolve().parents[2] / "evoab" / "apps" / "web" / "static" / "frames.js"
+                frames_mjs = root / "frames.mjs"
+                shutil.copyfile(frames_js, frames_mjs)
+                script = (
+                    f"import {{ viewFrames }} from {json.dumps(frames_mjs.as_uri())};"
+                    "const state = { frames: ["
+                    "  { id: 'f1', snapshot_id: 's1', camera: 'front', url: '/replay/api/runs/r1/frames/img1.png', timestamp: 2 },"
+                    "  { id: 'f2', snapshot_id: 's1', camera: 'front', url: '/replay/api/runs/r1/frames/img1.png', batch_id: 'b1', timestamp: 2 },"
+                    "  { id: 'f3', snapshot_id: 's2', camera: 'wrist', timestamp: 1 }"
+                    "] };"
+                    "const out = viewFrames(state);"
+                    "if (out.length !== 2 || out[0].id !== 'f3' || out[1].batch_id !== 'b1') {"
+                    "  throw new Error('unexpected viewFrames output: ' + JSON.stringify(out));"
+                    "}"
+                )
+                proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_runs_launch_set_parsing_custom_uninstall_and_pose_only_capabilities(self):
         from evoab.apps.workbench import benchmarks as wb_benchmarks
         from evoab.apps.workbench.cli import _runs_launch

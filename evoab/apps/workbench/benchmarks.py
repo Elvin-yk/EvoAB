@@ -516,10 +516,6 @@ def start_setup(runs_root: Path, integration: str, profile: str, wheel: str | No
             raise ValueError("Image import requires a supported container deployment")
         environment = {**(environment or {}), DIRECTORY_ENV: str(directory)}
     info = next((b for b in REGISTRY if b.integration == integration), None)
-    record_path = _setup_record(runs_root, integration, profile)
-    existing = jobs.read_record(record_path)
-    if existing and jobs.is_running(existing):
-        raise ValueError(f"{integration}/{profile} is already being prepared")
     evoab = [sys.executable, "-m", "evoab", "images"]
     check = None
     if integration == "custom":
@@ -527,9 +523,11 @@ def start_setup(runs_root: Path, integration: str, profile: str, wheel: str | No
         manifests.load(profile)
         pull = [*evoab, "pull", profile]
     else:
+        if info is None:
+            raise ValueError(f"unknown benchmark {integration!r}")
         if container_info(integration) is None:
             raise ValueError(f"{integration} has no container recipe")
-        if info is not None and info.profiles and profile not in info.profiles:
+        if profile not in (info.profiles or ("default",)):
             raise ValueError(f"unknown profile {profile!r} for {integration}")
         pull = [*evoab, "pull", integration]
         if image_archive:
@@ -538,6 +536,10 @@ def start_setup(runs_root: Path, integration: str, profile: str, wheel: str | No
             check = [*evoab, "check", integration]
         if accept_license:
             pull += ["--accept-license", accept_license]
+    record_path = _setup_record(runs_root, integration, profile)
+    existing = jobs.read_record(record_path)
+    if existing and jobs.is_running(existing):
+        raise ValueError(f"{integration}/{profile} is already being prepared")
     if wheel:
         wheel_path = Path(wheel).expanduser()
         if not wheel_path.is_file():
