@@ -68,7 +68,7 @@ evoab/
 │   ├── protocol/    the environment HTTP protocol (snapshots, receipts)
 │   ├── observation/ observation pipeline and ToolPackage proxy
 │   └── docker/      benchmark images (pull) and containers (start)
-├── embody/      robot targets, their simulation and hardware backends, and vendor SDK bindings
+├── embody/      robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and vendor SDK bindings
 ├── servers/     user-run services: actor (VLA/WAM), perception (SAM3), session verifier
 ├── records/     artifacts, telemetry and events of a run
 ├── apps/        console, Studio, replay and the runs/benchmarks commands (workbench/)
@@ -118,13 +118,16 @@ editing them changes method behavior.
   the environment's IK), `joint_abs`.
 - **Context.** Each tool-calling role sends an independent model request with its
   original instructions and task (including any initial reference images), a
-  maintained state block (`robot_state` once any state-bearing tool succeeds and
-  per-object `located_objects` keyed by `locate`'s `target` once localization
-  succeeds), plus the latest assistant tool-call batch, every matching receipt
-  and the resulting observations. Both slots start absent, adapt to the
-  connected embodiment (`arms`, optional `base` and `torso`) and localization
-  method, and update monotonically by `state_version` (or live `measured_at`) so
-  historical lookups or failed calls never roll them back. Corrections during
+  maintained state block (required `robot_state` containing immutable Step-0
+  `initial_pose` and monotonically updated `now_pose`, plus optional per-object
+  `located_objects` keyed by `locate`'s `target` once localization succeeds),
+  plus the latest assistant tool-call batch, every matching receipt and the
+  resulting observations. `robot_state` is seeded from Turn 1 for both entry
+  and delegated roles so arm-reset tasks never need to re-query
+  `view_env_state(step=0)`, adapts to the connected embodiment (`arms`,
+  optional `base` and `torso`), and updates `now_pose` and `located_objects`
+  monotonically by `(state_version, measured_at)` so historical lookups,
+  unversioned updates, or failed calls never roll them back. Corrections during
   response recovery stay with the current turn. Request parameters and
   registered tool schemas accompany each normal request. The recorder consumes
   the full episode transcript. A role acting only through `action` sees its
@@ -158,7 +161,7 @@ check stopping conditions; the service exposes one primitive step per request.
   execution lock. It leaves the snapshot store, action sequence and receipts intact.
 - **Pose path IK** is an optional adapter operation advertised as `pose_path_ik`.
   The shared gripper tool generates nominal waypoints with the same interpolation,
-  profile and tolerances as stepwise `move`. `POST /pose-path-checks` binds those
+  embodiment motion parameters and tolerances as stepwise `move`. `POST /pose-path-checks` binds those
   waypoints to the measured start state and solves them under the execution
   lock without advancing the environment or allocating an action receipt.
   The service checks the start version, and the hardware adapter re-reads
@@ -171,7 +174,8 @@ check stopping conditions; the service exposes one primitive step per request.
   replayed. Model-request retries never authorize physical retries.
 - **Metadata** in the environment description adjusts shared tools without new
   schemas: `finish_statuses` (default `["success"]`; also `failure`, `give_up`),
-  `motion_profiles`, `physical_hardware`, `motion_execution` (`stepwise` or
+  `motion_parameters` (`max_step_m`, `position_tolerance_m`, `orientation_tolerance_rad`),
+  `physical_hardware`, `motion_execution` (`stepwise` or
   `wholepath`), `normalized_opening_tolerance`.
 - **Outcomes**: tool success, agent completion and task success are separate.
   `finish` returns an acknowledgement; the official outcome is recorded for
@@ -308,11 +312,21 @@ solved waypoint count and the first failure. No episode or simulator is
 needed. Online, the adapter checks the freshness of the starting state
 before solving.
 
+### Uniform embodiment runtime
+
+`evoab/embody/runtime/` provides the shared Plane C boundary isolating EvoAB's agent and tools (Systems 2 and 1, over HTTP protocol v4) from real-time and simulated control loops (System 0):
+
+- `RobotEpisodeAdapter` owns lifecycle state, feedback freshness, controller health checks, workspace and per-step bounds, `HoldTarget` resolution (`held_poses_at_dispatch`), IK/self-collision preflight, fault latching (`requires_operator_recovery`), and safe teardown (`hold_or_stop()`).
+- Each robot backend plugs in only its System 0 drivers: a `MotionDriver` (IPC to Dora, ROS 2, CAN, Gazebo, or an in-process MuJoCo loop), an optional `KinematicsModel` (FK, IK, and capsule self-collision), an optional decoupled `CameraDriver` (executed off the motion thread via `OwnedAdapter.capture_cameras`), and an optional `TaskEvaluator` (for simulation oracles; omitted on physical robots).
+- `run_episode_server()` and `build_hardware_integration_spec()` provide the uniform `--probe` / `--enable-motion` CLI and `PreparedEpisodeSession` registration (`allow_automatic_retry = False`) shared by physical backends such as `r1_lite` and `openarm`.
+
 ## Validation
 
 ```bash
 python scripts/validation/recipe_composition.py     # recipes, roles, experience, run_program
 python scripts/validation/tool_composition.py       # tool schemas, visibility, prompts, act combinations
+python scripts/validation/move_protocol.py           # unified budgets, tolerances and unchanged motion outcomes
+python scripts/validation/uniform_robot_runtime.py  # uniform RobotEpisodeAdapter, OpenArm Dora driver, R1 Lite migration, sim parity
 python scripts/validation/body_motion.py            # body tools and receipts; set H1_NATIVE_ROOT for MuJoCo limit checks
 python scripts/validation/episode_stop.py           # terminal rounds, queued commands, receipt reconciliation
 python scripts/validation/tool_context.py           # model request window, retries and episode replay

@@ -76,7 +76,10 @@ def _pose6(position, quaternion) -> tuple[float, float, float, float, float, flo
     )
 
 HAS_SCIPY = importlib.util.find_spec("scipy") is not None
-HAS_OPENARM_IK = importlib.util.find_spec("robot_runtime.openarm_ik") is not None
+HAS_OPENARM_IK = (
+    importlib.util.find_spec("robot_runtime") is not None
+    and importlib.util.find_spec("robot_runtime.openarm_ik") is not None
+)
 HAS_MUJOCO = importlib.util.find_spec("mujoco") is not None
 
 R1_HOME: dict[str, list[float]] = {
@@ -294,6 +297,53 @@ class BundleAndFailClosedTests(unittest.TestCase):
             np.savez(bad_nan, **{**payload, "hull_vertices": nan_verts})
             with self.assertRaises(ValueError):
                 CheckConvexHullCollision("r1_lite", bundle_path=bad_nan)
+
+            # Invalid joint_types must be rejected.
+            bad_jtypes = payload["joint_types"].copy()
+            bad_jtypes[0] = 9
+            bad_jt_path = root / "bad_jtypes.npz"
+            np.savez(bad_jt_path, **{**payload, "joint_types": bad_jtypes})
+            with self.assertRaises(ValueError):
+                CheckConvexHullCollision("r1_lite", bundle_path=bad_jt_path)
+
+            # Self-referencing mimic joint must be rejected.
+            bad_mimic = payload["joint_mimic_index"].copy()
+            bad_mimic[0] = 0
+            bad_mimic_path = root / "bad_mimic.npz"
+            np.savez(bad_mimic_path, **{**payload, "joint_mimic_index": bad_mimic})
+            with self.assertRaises(ValueError):
+                CheckConvexHullCollision("r1_lite", bundle_path=bad_mimic_path)
+
+            # Non-topological joint order must be rejected (child before parent).
+            rev = np.arange(len(payload["joint_names"]) - 1, -1, -1)
+            bad_topo_path = root / "bad_topo.npz"
+            topo_payload = dict(payload)
+            for key in (
+                "joint_names", "joint_types", "joint_parent_link", "joint_child_link",
+                "joint_origin_xyz", "joint_origin_rot", "joint_axis", "joint_limits",
+                "joint_defaults", "joint_mimic_index", "joint_mimic_multiplier", "joint_mimic_offset",
+            ):
+                topo_payload[key] = payload[key][rev]
+            np.savez(bad_topo_path, **topo_payload)
+            with self.assertRaises(ValueError):
+                CheckConvexHullCollision("r1_lite", bundle_path=bad_topo_path)
+
+            # Non-monotonic hull_adj_indptr must be rejected.
+            bad_indptr = payload["hull_adj_indptr"].copy()
+            bad_indptr[1] = bad_indptr[2] + 1
+            bad_indptr_path = root / "bad_indptr.npz"
+            np.savez(bad_indptr_path, **{**payload, "hull_adj_indptr": bad_indptr})
+            with self.assertRaises(ValueError):
+                CheckConvexHullCollision("r1_lite", bundle_path=bad_indptr_path)
+
+            # Overwriting a custom bundle at the same path must invalidate the cache.
+            mutable_path = root / "mutable.npz"
+            np.savez(mutable_path, **{**payload, "source_revision": np.array("rev-1")})
+            first = CheckConvexHullCollision("r1_lite", bundle_path=mutable_path)
+            self.assertEqual(first.bundle.source_revision, "rev-1")
+            np.savez(mutable_path, **{**payload, "source_revision": np.array("rev-2-longer")})
+            second = CheckConvexHullCollision("r1_lite", bundle_path=mutable_path)
+            self.assertEqual(second.bundle.source_revision, "rev-2-longer")
 
     def test_invalid_joint_states_and_missing_urdf_links_fail_explicitly(self):
         checker = CheckConvexHullCollision("r1_lite")
@@ -534,6 +584,41 @@ class OpenArmOfflineTests(unittest.TestCase):
         assert same is not None
         self.assertTrue(all(l.startswith("openarm_left_") for l in same.links))
 
+    def test_openarm_held_joints_validation_fails_closed(self):
+        from evoab.embody.openarm.self_collision import validate_openarm_held_joints
+
+        full = {
+            **{f"openarm_right_joint{i+1}": 0.0 for i in range(7)},
+            "openarm_left_finger_joint1": 0.0,
+            "openarm_right_finger_joint1": 0.0,
+        }
+        self.assertEqual(validate_openarm_held_joints(("left",), full), full)
+        # Empty dict, missing one held-arm joint, missing finger, non-mapping, bool, NaN all fail.
+        with self.assertRaises(ValueError):
+            validate_openarm_held_joints(("left",), {})
+        with self.assertRaises(ValueError):
+            validate_openarm_held_joints(("left",), None)
+        with self.assertRaises(ValueError):
+            validate_openarm_held_joints(("left",), ["not", "a", "mapping"])
+        missing_arm = dict(full)
+        missing_arm.pop("openarm_right_joint7")
+        with self.assertRaises(ValueError):
+            validate_openarm_held_joints(("left",), missing_arm)
+        missing_finger = dict(full)
+        missing_finger.pop("openarm_right_finger_joint1")
+        with self.assertRaises(ValueError):
+            validate_openarm_held_joints(("left",), missing_finger)
+        with self.assertRaises(ValueError):
+            validate_openarm_held_joints(("left",), {**full, "openarm_right_joint1": True})
+        with self.assertRaises(ValueError):
+            validate_openarm_held_joints(("left",), {**full, "openarm_right_joint1": math.nan})
+
+        # Dual-arm active mode still requires both pinch finger joints.
+        dual_fingers = {"openarm_left_finger_joint1": -0.2, "openarm_right_finger_joint1": -0.1}
+        self.assertEqual(validate_openarm_held_joints(("left", "right"), dual_fingers), dual_fingers)
+        with self.assertRaises(ValueError):
+            validate_openarm_held_joints(("left", "right"), {"openarm_left_finger_joint1": -0.2})
+
     @unittest.skipUnless(HAS_OPENARM_IK, "RuboClaw robot_runtime.openarm_ik not on PYTHONPATH")
     def test_openarm_ik_and_tool_feasibility_integration(self):
         from robot_runtime.openarm_ik import arm as oa_arm, fk as oa_fk
@@ -542,38 +627,39 @@ class OpenArmOfflineTests(unittest.TestCase):
             p = oa_fk(side, q)
             return Pose(position=p[:3], quaternion=p[3:])
 
-        # Feasible small move for both sides.
-        for side in ("left", "right"):
-            home = list(oa_arm(side).home)
-            goal = home.copy()
-            goal[3] += 0.02
-            res = check_pose_path(
-                OpenArmKinematics(side), {side: home},
-                [{side: pose_at(side, home)}, {side: pose_at(side, goal)}],
-            )
-            self.assertTrue(res.kinematically_feasible)
-            self.assertEqual(res.solved_waypoints, 2)
-
-        # Unreachable target retains ik_no_solution.
-        res_ik = check_pose_path(
-            OpenArmKinematics("right"),
-            {"right": list(oa_arm("right").home)},
-            [{"right": Pose(position=(10.0, 0.0, 0.0), quaternion=(1.0, 0.0, 0.0, 0.0))}],
-        )
-        self.assertFalse(res_ik.kinematically_feasible)
-        assert res_ik.failure is not None
-        self.assertEqual(res_ik.failure.reason, "ik_no_solution")
-
-        # Adapter rejects missing bimanual joint_positions (fail-closed) and rejects torso collision via tool.
         lh = list(oa_arm("left").home)
         rh = list(oa_arm("right").home)
-        lp = oa_fk("left", lh)
         full_joints = {
             **{f"openarm_left_joint{i+1}": lh[i] for i in range(7)},
             "openarm_left_finger_joint1": 0.0,
             **{f"openarm_right_joint{i+1}": rh[i] for i in range(7)},
             "openarm_right_finger_joint1": 0.0,
         }
+
+        # Feasible small move for both sides with full measured held_joints.
+        for side in ("left", "right"):
+            home = list(oa_arm(side).home)
+            goal = home.copy()
+            goal[3] += 0.02
+            failure = OpenArmKinematics(side).check_joint_pose_path(
+                {side: home},
+                [{side: pose_at(side, home)}, {side: pose_at(side, goal)}],
+                held_joints=full_joints,
+            )
+            self.assertIsNone(failure)
+
+        # Unreachable target retains ik_no_solution.
+        failure_ik = OpenArmKinematics("right").check_joint_pose_path(
+            {"right": rh},
+            [{"right": Pose(position=(10.0, 0.0, 0.0), quaternion=(1.0, 0.0, 0.0, 0.0))}],
+            held_joints=full_joints,
+        )
+        self.assertIsNotNone(failure_ik)
+        assert failure_ik is not None
+        self.assertEqual(failure_ik.reason, "ik_no_solution")
+
+        # Adapter rejects missing or partial bimanual joint_positions (fail-closed) and rejects torso collision via tool.
+        lp = oa_fk("left", lh)
         sample_full = {
             "joints": lh, "finger_rad": 0.0, "joint_positions": full_joints,
             "controller_ready": True, "pose": list(lp), "sim_time_ns": 100,
@@ -585,25 +671,33 @@ class OpenArmOfflineTests(unittest.TestCase):
 
         out = tools.check_move_feasibility(
             targets=[{"arm": "left", "pose": _pose6([0.10, 0.02, -0.20], lp[3:])}],
-            profile="precision",
             max_steps=24,
         )
         self.assertFalse(out.extra["kinematically_feasible"])
         self.assertEqual(out.extra["failure"]["reason"], "self_collision")
         self.assertIn("openarm_body_link0", out.extra["failure"]["collision_links"])
 
-        # Missing joint_positions must fail explicitly rather than silently skipping the held arm.
-        sample_incomplete = dict(sample_full)
-        sample_incomplete.pop("joint_positions")
-        native_bad = Mock(side_effect=lambda op, *a: {"sample": dict(sample_incomplete), "joint_target": lh})
-        adapter_bad = OpenArmAdapter(native_bad, "left", "fixture-bad")
-        tools_bad = _inprocess_gripper_tools(adapter_bad, "openarm_gazebo", adapter_bad.description)
-        self.addCleanup(tools_bad._fixture_service.close)
-        with self.assertRaises(RequestRejected):
-            tools_bad.check_move_feasibility(
-                targets=[{"arm": "left", "pose": _pose6(lp[:3], lp[3:])}],
-                profile="precision",
-            )
+        # Missing or partial joint_positions must fail explicitly rather than falling back to defaults.
+        for bad_label, bad_map in (
+            ("missing", None),
+            ("empty", {}),
+            ("partial_other_arm", {k: v for k, v in full_joints.items() if k != "openarm_right_joint4"}),
+            ("missing_finger", {k: v for k, v in full_joints.items() if k != "openarm_right_finger_joint1"}),
+        ):
+            with self.subTest(bad_joint_positions=bad_label):
+                sample_incomplete = dict(sample_full)
+                if bad_map is None:
+                    sample_incomplete.pop("joint_positions")
+                else:
+                    sample_incomplete["joint_positions"] = bad_map
+                native_bad = Mock(side_effect=lambda op, *a: {"sample": dict(sample_incomplete), "joint_target": lh})
+                adapter_bad = OpenArmAdapter(native_bad, "left", f"fixture-{bad_label}")
+                tools_bad = _inprocess_gripper_tools(adapter_bad, "openarm_gazebo", adapter_bad.description)
+                self.addCleanup(tools_bad._fixture_service.close)
+                with self.assertRaises(RequestRejected):
+                    tools_bad.check_move_feasibility(
+                        targets=[{"arm": "left", "pose": _pose6(lp[:3], lp[3:])}],
+                    )
 
 
 class LatencyTests(unittest.TestCase):
@@ -679,7 +773,7 @@ def run_r1_lite_live_mujoco(native_root: Path) -> dict:
                             {"targets": [{"arm": "left", "pose": _pose6(
                                 [lp.position[0], lp.position[1], lp.position[2] + 0.03],
                                 lp.quaternion,
-                            )}], "profile": "standard"},
+                            )}]},
                         ),
                         (
                             "r1_inter_arm_fingers",
@@ -693,7 +787,7 @@ def run_r1_lite_live_mujoco(native_root: Path) -> dict:
                                     [0.23, 0.0, 1.49],
                                     [math.sqrt(1.0 - 0.52269 ** 2), 0.0, 0.0, 0.52269],
                                 )},
-                            ], "profile": "standard", "max_steps": 24},
+                            ], "max_steps": 24},
                         ),
                         (
                             "r1_arm_vs_head_camera",
@@ -701,7 +795,7 @@ def run_r1_lite_live_mujoco(native_root: Path) -> dict:
                             {"targets": [{"arm": "left", "pose": _pose6(
                                 [0.1352, 0.10949, 1.44917],
                                 [0.76993, 0.03711, 0.04496, -0.63545],
-                            )}], "profile": "standard", "max_steps": 24},
+                            )}], "max_steps": 24},
                         ),
                     ]
                     records = []
@@ -742,7 +836,6 @@ def run_r1_lite_live_mujoco(native_root: Path) -> dict:
                             [0.23, 0.0, 1.49],
                             [math.sqrt(1.0 - 0.52269 ** 2), 0.0, 0.0, 0.52269],
                         )}],
-                        profile="standard",
                         max_steps=24,
                     )
                     tools.move(
@@ -750,7 +843,6 @@ def run_r1_lite_live_mujoco(native_root: Path) -> dict:
                             [0.23, 0.22, 1.49],
                             [math.sqrt(1.0 - 0.35 ** 2), 0.0, 0.0, -0.35],
                         )}],
-                        profile="standard",
                         max_steps=24,
                     )
                     parked = client.measure_state().state
@@ -761,7 +853,6 @@ def run_r1_lite_live_mujoco(native_root: Path) -> dict:
                             [0.23, -0.04, 1.49],
                             [math.sqrt(1.0 - 0.52269 ** 2), 0.0, 0.0, -0.52269],
                         )}],
-                        profile="standard",
                         max_steps=24,
                     )
                     held_ms = (time.perf_counter() - t0) * 1000.0
@@ -800,7 +891,6 @@ def run_r1_lite_live_mujoco(native_root: Path) -> dict:
                         t0 = time.perf_counter()
                         fold_res = fold_tools.check_move_feasibility(
                             targets=[{"arm": "left", "pose": _pose6(fold_goal.position, fold_goal.quaternion)}],
-                            profile="precision",
                             max_steps=24,
                         )
                         fold_ms = (time.perf_counter() - t0) * 1000.0
@@ -902,7 +992,6 @@ def run_openarm_mujoco_sim(openarm_description: Path) -> dict:
             t0 = time.perf_counter()
             res = tools.check_move_feasibility(
                 targets=[{"arm": "left", "pose": _pose6(target.position, target.quaternion)}],
-                profile="precision",
                 max_steps=steps,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0

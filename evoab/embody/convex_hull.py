@@ -1028,12 +1028,20 @@ def _read_bundle_npz(path: Path, *, expected_embodiment: str | None) -> ConvexHu
             raise ValueError(f"Non-finite values in {label} in {path}")
     if int(hull_vertex_offsets[0]) != 0 or int(hull_vertex_offsets[-1]) != len(hull_vertices):
         raise ValueError(f"Corrupt hull_vertex_offsets bounds in {path}")
+    if np.any((hull_vertex_offsets < 0) | (hull_vertex_offsets > len(hull_vertices))):
+        raise ValueError(f"Out-of-range hull_vertex_offsets in {path}")
+    if int(hull_adj_indptr[0]) != 0 or int(hull_adj_indptr[-1]) != len(hull_adj_indices):
+        raise ValueError(f"Corrupt hull_adj_indptr bounds in {path}")
+    if np.any(hull_adj_indptr[1:] < hull_adj_indptr[:-1]):
+        raise ValueError(f"Non-monotonic hull_adj_indptr in {path}")
     if np.any((hull_link_index < 0) | (hull_link_index >= n_links)):
         raise ValueError(f"Out-of-range hull_link_index in {path}")
     if len(check_pairs) and np.any((check_pairs < 0) | (check_pairs >= n_hulls)):
         raise ValueError(f"Out-of-range check_pairs index in {path}")
     if np.any(hull_sphere_radius < 0.0) or np.any(hull_aabb_half < 0.0):
         raise ValueError(f"Negative hull bounding radius or extent in {path}")
+    if n_joints and np.any((joint_types < _JOINT_FIXED) | (joint_types > _JOINT_PRISMATIC)):
+        raise ValueError(f"Invalid joint_types in {path}; expected values in (0, 1, 2)")
     if n_joints and (
         np.any((joint_parent_link < 0) | (joint_parent_link >= n_links))
         or np.any((joint_child_link < 0) | (joint_child_link >= n_links))
@@ -1041,6 +1049,26 @@ def _read_bundle_npz(path: Path, *, expected_embodiment: str | None) -> ConvexHu
         raise ValueError(f"Out-of-range joint link index in {path}")
     if n_joints and np.any((joint_mimic_index < -1) | (joint_mimic_index >= n_joints)):
         raise ValueError(f"Out-of-range joint_mimic_index in {path}")
+    visited_links: set[int] = {0}
+    for j in range(n_joints):
+        p_link = int(joint_parent_link[j])
+        c_link = int(joint_child_link[j])
+        if p_link not in visited_links:
+            raise ValueError(f"Non-topological joint order at joint {j} ({joint_names[j]!r}) in {path}")
+        if c_link in visited_links:
+            raise ValueError(f"Duplicate or cyclic child link at joint {j} ({joint_names[j]!r}) in {path}")
+        visited_links.add(c_link)
+        mimic_ref = int(joint_mimic_index[j])
+        if mimic_ref == j:
+            raise ValueError(f"Self-referencing joint_mimic_index at joint {j} ({joint_names[j]!r}) in {path}")
+        if mimic_ref >= 0 and (
+            int(joint_types[mimic_ref]) == _JOINT_FIXED or int(joint_mimic_index[mimic_ref]) >= 0
+        ):
+            raise ValueError(
+                f"Invalid mimic reference {mimic_ref} at joint {j} ({joint_names[j]!r}) in {path}"
+            )
+    if len(visited_links) != n_links:
+        raise ValueError(f"Unreachable links in kinematic tree of {path}")
 
     hulls: list[ConvexHullShape] = []
     for h_idx in range(n_hulls):
@@ -1106,7 +1134,13 @@ def _load_packaged_bundle(embodiment: str) -> ConvexHullBundle:
 
 
 @lru_cache(maxsize=16)
-def _load_custom_bundle(resolved_path: str, expected_embodiment: str | None) -> ConvexHullBundle:
+def _load_custom_bundle(
+    resolved_path: str,
+    expected_embodiment: str | None,
+    mtime_ns: int,
+    size: int,
+) -> ConvexHullBundle:
+    del mtime_ns, size
     return _read_bundle_npz(Path(resolved_path), expected_embodiment=expected_embodiment)
 
 
@@ -1116,8 +1150,12 @@ def load_convex_hull_bundle(
     """Load and cache the offline-precomputed convex hull bundle for an embodiment."""
     if bundle_path is None:
         return _load_packaged_bundle(embodiment)
-    resolved = str(Path(bundle_path).expanduser().resolve())
-    return _load_custom_bundle(resolved, embodiment)
+    resolved = Path(bundle_path).expanduser().resolve()
+    try:
+        st = resolved.stat()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Precomputed convex hull bundle not found: {resolved}") from None
+    return _load_custom_bundle(str(resolved), embodiment, st.st_mtime_ns, st.st_size)
 
 
 def supported_embodiments() -> tuple[str, ...]:

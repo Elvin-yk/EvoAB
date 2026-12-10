@@ -17,6 +17,7 @@ from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
 
 from . import reach_instruction
 from .kinematics import OpenArmKinematics, pose_matches
+from .self_collision import validate_openarm_held_joints
 
 LIFT_M = 0.04
 POSITION_TOL_M = 0.005
@@ -45,8 +46,11 @@ class OpenArmAdapter:
             cameras=[CameraDescription(name="scene", has_depth=False, has_calibration=False)],
             control_frequency_hz=20, max_episode_steps=40, observation_interval_steps=1,
             metadata={"physical_hardware": False, "observation_source": "gazebo_joint_states_and_tf", "normalized_opening_tolerance": 0.05,
+                      "motion_parameters": {"max_step_m": 0.01, "position_tolerance_m": POSITION_TOL_M,
+                                            "orientation_tolerance_rad": ORIENTATION_TOL_RAD},
                       "robot_prompt": "The task world is arm_origin on the torso. Only the selected wrist moves. "
-                                      "Use the precision profile and preserve the initial wrist orientation."})
+                                      "Use tolerance.position_m=0.005 and tolerance.orientation_rad=0.05, "
+                                      "and preserve the initial wrist orientation."})
 
     def episode_identity(self):
         return reach_instruction(self.side), {"benchmark": "openarm_gazebo", "task_id": f"reach_{self.side}", "seed": 0}
@@ -80,9 +84,10 @@ class OpenArmAdapter:
         if (any(abs(before - now) > 0.01 for before, now in zip(start.joints, joints))
                 or not pose_matches(actual_pose, start.control_pose, 0.001, 0.01)):
             raise RequestRejected("OpenArm moved since the pose path start was measured")
-        held_joints = sample.get("joint_positions")
-        if held_joints is None:
-            raise RequestRejected("OpenArm feedback is missing bimanual joint_positions for self-collision check")
+        try:
+            held_joints = validate_openarm_held_joints((self.side,), sample.get("joint_positions"))
+        except ValueError as error:
+            raise RequestRejected(str(error)) from error
         return self.kinematics.check_joint_pose_path(
             {self.side: joints}, request.waypoints, held_joints=held_joints,
         )
