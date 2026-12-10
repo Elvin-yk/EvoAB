@@ -52,6 +52,7 @@ def prepare(args, session_dir: Path) -> dict | None:
     staged.mkdir(exist_ok=True)
     plan = {"root": str(root), "staged": str(staged), "carry": list(carry)}
     if "programs" in carry:
+        _recover(root / "programs")
         target = Path(session_dir) / "scratch" / "programs"
         target.mkdir(parents=True, exist_ok=True)
         if (root / "programs").is_dir():
@@ -81,11 +82,35 @@ def persist(args, session_dir: Path, success: bool | None) -> dict | None:
     return record
 
 
-def _replace(source: Path, target: Path) -> None:
-    temporary = target.with_name(target.name + ".incoming")
+def _recover(target: Path) -> None:
+    """Restore a previous version left by an interrupted swap and drop stale staging trees."""
+    temporary = target.with_name(f"{target.name}.incoming")
+    backup = target.with_name(f"{target.name}.previous")
+    if not target.exists() and backup.exists():
+        backup.rename(target)
     if temporary.exists():
         shutil.rmtree(temporary)
+    if target.exists() and backup.exists():
+        shutil.rmtree(backup)
+
+
+def _replace(source: Path, target: Path) -> None:
+    _recover(target)
+    temporary = target.with_name(f"{target.name}.incoming")
+    backup = target.with_name(f"{target.name}.previous")
     shutil.copytree(source, temporary)
-    if target.exists():
-        shutil.rmtree(target)
-    temporary.rename(target)
+    moved_old = False
+    try:
+        if target.exists():
+            target.rename(backup)
+            moved_old = True
+        temporary.rename(target)
+    except BaseException:
+        if moved_old and not target.exists() and backup.exists():
+            backup.rename(target)
+        if temporary.exists():
+            shutil.rmtree(temporary, ignore_errors=True)
+        raise
+    else:
+        if moved_old and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)

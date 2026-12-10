@@ -190,9 +190,9 @@ def docker() -> str:
     return path
 
 
-def run_prefix(image: str, *, gpu: bool | int, environment: dict[str, str], mounts=(), name: str | None = None,
-               interactive: bool = False, root: bool = False, workdir: str | None = None,
-               code: bool = False) -> list[str]:
+def run_prefix(image: str, *, gpu: bool | int | str, environment: dict[str, str], mounts=(), name: str | None = None,
+               cidfile: Path | str | None = None, interactive: bool = False, root: bool = False,
+               workdir: str | None = None, code: bool = False) -> list[str]:
     """``docker run`` for one EvoAB process: host network, host user unless root, same-path mounts.
 
     ``code`` mounts the host's ``evoab`` package read-only at ``CODE_ROOT``.
@@ -211,6 +211,8 @@ def run_prefix(image: str, *, gpu: bool | int, environment: dict[str, str], moun
         command += ["--runtime=nvidia", "--gpus", "all" if gpu is True else f"device={gpu}"]
     if name:
         command += ["--name", name]
+    if cidfile is not None:
+        command += ["--cidfile", str(cidfile)]
     if interactive:
         command.append("-i")
     for path in mounts:
@@ -236,18 +238,22 @@ def python_command(python: str, arguments, *, environment=None, gpu: bool = Fals
                       code=code) + [inner, *map(str, arguments)]
 
 
-def wrap_plan(plan, runtime, *, gpu_index: int, name: str):
+def wrap_plan(plan, runtime, *, gpu_index: int | str, name: str, cidfile: Path | str | None = None):
     """Run a launch plan (written for the image's interpreter) inside the runtime's image."""
     from .config import LaunchPlan
+    from .process import selected_gpu_device
     image, inner = parse(runtime.python)
     if plan.command[0] != runtime.python:
         raise ValueError("A container launch plan must start with the runtime interpreter")
-    gpu = gpu_index if runtime.data.get("container", {}).get("gpu", True) else False
+    if runtime.data.get("container", {}).get("gpu", True):
+        gpu: bool | str = gpu_index if isinstance(gpu_index, str) else selected_gpu_device(gpu_index)
+    else:
+        gpu = False
     root, extra, code = options(runtime.python)
     mounts = ([plan.cwd] if plan.cwd else []) + extra
     environment = {**runtime.environment, **plan.environment}
-    command = run_prefix(image, gpu=gpu, environment=environment, mounts=mounts, name=name, root=root,
-                         code=code) + [inner, *plan.command[1:]]
+    command = run_prefix(image, gpu=gpu, environment=environment, mounts=mounts, name=name, cidfile=cidfile,
+                         root=root, code=code) + [inner, *plan.command[1:]]
     # The docker client itself needs the host proxy for nothing; keep the host environment minimal.
     return LaunchPlan(tuple(command), plan.url, plan.expected, {}, plan.cwd)
 

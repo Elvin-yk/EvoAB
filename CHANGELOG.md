@@ -23,6 +23,24 @@
     control mode (`end_effector_control` disabled) and configure `[kinematics]`
     in the R1 Lite hardware TOML before enabling motion.
 
+- Harden multi-episode sequences, Docker deployment ownership and GPU mapping,
+  experience promotion, and custom benchmark task IDs:
+  - `run_sequence` (`evoab/recipe/episodes.py`) only triggers `stop_on_success`
+    when an episode records an authoritative `task_success=True`, never
+    fabricates `task_success=True` when no receipt was read, and preserves
+    `task_success=None` in `sequence_summary.json` when no episode has a verdict.
+  - Docker `Deployment` (`evoab/envs/docker/manager.py`, `container.py`,
+    `process.py`) uses per-launch sanitized container names and `--cidfile` so
+    cleanup only removes a container created by that launch, maps logical
+    `--env-gpu`/`--gpu` indices through host `CUDA_VISIBLE_DEVICES` into
+    `docker run --gpus device=<host_id>`, and skips GPU resolution for
+    `gpu = false` CPU-only containers.
+  - `experience._replace` (`evoab/agent/memory/experience.py`) swaps via a
+    `.previous` backup with rollback on error and automatic recovery on the next
+    `prepare()`.
+  - `apply_target` (`evoab/envs/__init__.py`) preserves custom benchmark task
+    IDs containing `/` verbatim to match the custom benchmark manifest schema.
+
 - Studio robot debugging and `evoab run --robot-sim PROFILE --task TASK` can
   launch a host-configured MuJoCo scene and release it after the run. To use
   automatic startup, install a robot profile on the simulation host. Existing
