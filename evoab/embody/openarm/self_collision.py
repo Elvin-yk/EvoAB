@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
+import numpy as np
+
 from evoab.embody.capsule_path import LinkCapsule, SerialCapsuleGuard, nonadjacent_pairs
 
 # Metres, link-local. Capsules enclose the collision STL vertices in
@@ -21,6 +25,38 @@ _MIRRORED_LINKS = {"base_link", "link1", "link2", "link5", "link6", "ee_base_lin
 # These close-neighbour envelopes overlap in the nominal home pose:
 # base/shoulder, shoulder/upper arm, and forearm/gripper across the wrist.
 _NEIGHBOUR_ENVELOPE_EXCLUSIONS = {("base_link", "link2"), ("link1", "link3"), ("link5", "ee_base_link")}
+
+
+def openarm_capsule_links(side: str) -> tuple[str, ...]:
+    if side not in {"left", "right"}:
+        raise ValueError("OpenArm side must be left or right")
+    return tuple(f"openarm_{side}_{name}" for name, *_ in _RIGHT_CAPSULES)
+
+
+def make_openarm_collision_from_frames(
+    side: str,
+    offsets: np.ndarray,
+    axes: np.ndarray,
+    frames: Mapping[str, tuple[np.ndarray, np.ndarray]],
+) -> SerialCapsuleGuard:
+    """Place the OpenArm link-local capsule profile relative to zero-pose chain anchors."""
+    if side not in {"left", "right"}:
+        raise ValueError("OpenArm side must be left or right")
+    prefix = f"openarm_{side}_"
+    anchors = np.vstack((np.zeros(3), np.cumsum(np.asarray(offsets, dtype=float), axis=0)))
+    capsules = []
+    for index, (suffix, start, end, radius) in enumerate(_RIGHT_CAPSULES):
+        name = prefix + suffix
+        if name not in frames:
+            raise ValueError(f"OpenArm capsule profile requires the calibrated {name} frame")
+        s_vec = np.asarray((start[0], -start[1], start[2]) if side == "left" and suffix in _MIRRORED_LINKS else start, dtype=float)
+        e_vec = np.asarray((end[0], -end[1], end[2]) if side == "left" and suffix in _MIRRORED_LINKS else end, dtype=float)
+        position, rotation = frames[name]
+        shift = np.asarray(position, dtype=float) - anchors[index]
+        rot = np.asarray(rotation, dtype=float)
+        capsules.append(LinkCapsule(name, index, rot @ s_vec + shift, rot @ e_vec + shift, radius))
+    excluded = {frozenset(prefix + name for name in pair) for pair in _NEIGHBOUR_ENVELOPE_EXCLUSIONS}
+    return SerialCapsuleGuard(offsets, axes, capsules, nonadjacent_pairs(capsules, excluded))
 
 
 def make_openarm_collision(side: str) -> SerialCapsuleGuard:

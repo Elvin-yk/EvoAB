@@ -2507,8 +2507,10 @@ run().then(() => process.exit(0)).catch((err) => {
             node = shutil.which("node")
             if node:
                 frames_js = Path(__file__).resolve().parents[2] / "evoab" / "apps" / "web" / "static" / "frames.js"
+                frames_mjs = root / "frames.mjs"
+                shutil.copyfile(frames_js, frames_mjs)
                 script = (
-                    f"import {{ viewFrames }} from {json.dumps(frames_js.as_uri())};"
+                    f"import {{ viewFrames }} from {json.dumps(frames_mjs.as_uri())};"
                     "const state = { frames: ["
                     "  { id: 'f1', snapshot_id: 's1', camera: 'front', url: '/replay/api/runs/r1/frames/img1.png', timestamp: 2 },"
                     "  { id: 'f2', snapshot_id: 's1', camera: 'front', url: '/replay/api/runs/r1/frames/img1.png', batch_id: 'b1', timestamp: 2 },"
