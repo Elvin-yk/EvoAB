@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import argparse
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import mujoco
 import numpy as np
 
-from evoab.embody.kinematics import IKGuards
+from evoab.embody.capsule_path import SerialCapsuleGuard
+from evoab.embody.kinematics import IKGuards, KinematicArm
 from evoab.embody.mujoco import stack as mujoco_stack
 from evoab.embody.mujoco.adapter import FixedBaseMuJoCoAdapter, load_mujoco_hardware_config
 from evoab.embody.openarm import MUJOCO
+from evoab.embody.openarm.self_collision import make_openarm_collision_from_frames, openarm_capsule_links
 from evoab.embody.openarm.stack import TABLE_HEIGHT, build_stack_model
 from evoab.embody.pose_control import CONTROL_PERIOD_S, Workspace, bounded_motion_profiles, pose_step_limits
 from evoab.envs.protocol.contracts import (
@@ -111,6 +114,18 @@ class OpenArm(FixedBaseMuJoCoAdapter):
     def episode_identity(self) -> tuple[str, dict[str, str | int]]:
         return self.instruction, {"robot": MUJOCO.robot, "backend": MUJOCO.backend, "task_id": self.task,
                              "seed": self.seed, "native_revision": REVISION, "native_scene": SCENE, "simulator_version": mujoco.__version__}
+
+    def _capsule_guards(
+        self, reference: mujoco.MjData, chains: Mapping[str, KinematicArm],
+    ) -> dict[str, SerialCapsuleGuard]:
+        guards = {}
+        for side, chain in chains.items():
+            frames = {
+                name: (reference.body(name).xpos, reference.body(name).xmat.reshape(3, 3))
+                for name in openarm_capsule_links(side)
+            }
+            guards[side] = make_openarm_collision_from_frames(side, chain.offsets[:-1], chain.axes, frames)
+        return guards
 
     def _arm_gripper_state(self, side: str) -> tuple[float, float]:
         arm = self.arms[side]

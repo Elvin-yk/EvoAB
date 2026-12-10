@@ -81,13 +81,15 @@ class _SnapshotPublisher:
             while self._queue or self._active:
                 self._cond.wait()
 
-    def close(self) -> None:
+    def close(self, *, timeout_s: float = 5.0) -> None:
         with self._cond:
             if self._closed:
                 return
             self._closed = True
             self._cond.notify_all()
-        self._worker.join()
+        self._worker.join(timeout=timeout_s)
+        if self._worker.is_alive():
+            self._on_error(f"SnapshotPublisher worker did not stop within {timeout_s:g}s")
 
     def _run(self) -> None:
         while True:
@@ -425,6 +427,9 @@ class EnvironmentService:
                 status = "rejected"
             if feedback.get("execution_outcome") in {"partial", "unknown"}:
                 status = feedback["execution_outcome"]
+            if status == "unknown":
+                with self._state_lock:
+                    self._lifecycle = "failed"
             result = ActionReply(
                 identity=identity, state_before=before, state_after=after,
                 feedback=feedback, snapshot=None, trace=trace,
@@ -457,20 +462,8 @@ class EnvironmentService:
         self._last_published_step = after.native_steps
 
         if self._capture_cameras is not None:
-            state_payload = after.model_dump(mode="json")
-            state_version = after.state_version
-            ended = after.ended
-            episode_id = self._info.episode_id
-            capture_cameras = self._capture_cameras
-
-            def publish_live() -> None:
-                captured_at, frames = capture_cameras(None)
-                captured = CapturedObservation(
-                    episode_id, state_version, captured_at, state_payload, frames, terminated=ended,
-                )
-                self._publish_prepared(captured, record=True, retain=True, sampled_step=sampled_step)
-
-            self._snapshot_publisher.submit(publish_live)
+            if not self._submit_live_snapshot(after, record=True, sampled_step=sampled_step):
+                return "SnapshotPublisher queue is full; dropped step snapshot"
             return None
 
         try:
@@ -481,7 +474,8 @@ class EnvironmentService:
         def publish_frozen() -> None:
             self._publish_prepared(captured, record=True, retain=True, sampled_step=sampled_step)
 
-        self._snapshot_publisher.submit(publish_frozen)
+        if not self._snapshot_publisher.submit(publish_frozen):
+            return "SnapshotPublisher queue is full; dropped step snapshot"
         return None
 
     def _publish_prepared(self, captured: CapturedObservation, *, record: bool,
@@ -531,6 +525,28 @@ class EnvironmentService:
             lambda: self._publish_prepared(frozen, record=False, retain=True, sampled_step=sampled_step)
         )
 
+    def _submit_live_snapshot(self, state, *, record: bool, sampled_step: int | None) -> bool:
+        """Queue an async live camera capture, skipping superseded non-terminal steps."""
+        state_payload = state.model_dump(mode="json")
+        state_version = state.state_version
+        ended = state.ended
+        episode_id = self._info.episode_id
+        capture_cameras = self._capture_cameras
+        assert capture_cameras is not None
+
+        def publish_live() -> None:
+            with self._state_lock:
+                superseded = not ended and self._current_state_version > state_version
+            if superseded:
+                return
+            captured_at, frames = capture_cameras(None)
+            captured = CapturedObservation(
+                episode_id, state_version, captured_at, state_payload, frames, terminated=ended,
+            )
+            self._publish_prepared(captured, record=record, retain=True, sampled_step=sampled_step)
+
+        return self._snapshot_publisher.submit(publish_live)
+
     def _on_step(self, state) -> None:
         with self._state_lock:
             self._current_state_version = state.state_version
@@ -541,20 +557,7 @@ class EnvironmentService:
             return
         self._last_published_step = state.native_steps
         if self._capture_cameras is not None:
-            state_payload = state.model_dump(mode="json")
-            state_version = state.state_version
-            ended = state.ended
-            episode_id = self._info.episode_id
-            capture_cameras = self._capture_cameras
-
-            def publish_live() -> None:
-                captured_at, frames = capture_cameras(None)
-                captured = CapturedObservation(
-                    episode_id, state_version, captured_at, state_payload, frames, terminated=ended,
-                )
-                self._publish_prepared(captured, record=False, retain=True, sampled_step=None)
-
-            self._snapshot_publisher.submit(publish_live)
+            self._submit_live_snapshot(state, record=False, sampled_step=None)
             return
         try:
             frozen = self.backend.capture(None, high_resolution=False).freeze()
