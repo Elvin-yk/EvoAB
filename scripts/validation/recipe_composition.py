@@ -1259,5 +1259,411 @@ class HarnessEfficiencyTests(unittest.TestCase):
         self.assertEqual(vec, [1.0, 0.0, 0.0])
 
 
+class RuntimeAbortAndReplanningRegressions(unittest.TestCase):
+    def test_timeout_abort_does_not_mark_user_cancelled(self):
+        import threading
+        from evoab.session import Session
+
+        session = object.__new__(Session)
+        session._closed = False
+        session._assembly = None
+        session._agent = None
+        session._role_agents = set()
+        session._role_lock = threading.Lock()
+        session._cancel_event = threading.Event()
+        session._user_cancelled = threading.Event()
+
+        session._abort_active_work("timeout")
+        self.assertTrue(session._cancel_event.is_set())
+        self.assertFalse(session._user_cancelled.is_set())
+
+        session.cancel()
+        self.assertTrue(session._user_cancelled.is_set())
+
+    def test_scheduler_close_cancels_queued_jobs_without_executing_them(self):
+        import threading
+        import time
+        from evoab.runtime.scheduler import JobRegistry, ResourceScheduler, ToolExecutionPolicy
+
+        registry = JobRegistry()
+        scheduler = ResourceScheduler(registry)
+        started = threading.Event()
+        release = threading.Event()
+        executed = []
+
+        def first():
+            executed.append("first")
+            started.set()
+            release.wait(timeout=5.0)
+            return "first_done"
+
+        def second():
+            executed.append("second")
+            return "second_done"
+
+        j1 = registry.create("move", {}, "episode")
+        scheduler.submit(j1, first, concurrency="exclusive")
+        self.assertTrue(started.wait(timeout=2.0))
+        j2 = registry.create("move", {}, "episode")
+        scheduler.submit(j2, second, concurrency="exclusive")
+        self.assertEqual(registry.get(j2.job_id).status, "queued")
+
+        close_thread = threading.Thread(target=scheduler.close, kwargs={"drain_timeout": 5.0})
+        close_thread.start()
+        time.sleep(0.05)
+        release.set()
+        close_thread.join(timeout=5.0)
+
+        self.assertEqual(executed, ["first"])
+        self.assertEqual(registry.get(j1.job_id).status, "succeeded")
+        self.assertEqual(registry.get(j2.job_id).status, "cancelled")
+
+    def test_replanning_does_not_brick_move_chunk_run_code_or_actor_act(self):
+        from evoab.runtime.replanning import ReplanningToolExecutor
+        from evoab.tools.gripper.provider import MOVE_CHUNK, tool_policies as gripper_policies
+        from evoab.tools.hybrid.provider import HybridTools, tool_policies as hybrid_policies
+        from evoab.tools.code.provider import CodeTools, RUN_CODE, tool_policies as code_policies
+        from evoab.tools.toolkit import ActionOutcome, ToolOutput, ToolProvider, ToolSpec, Toolkit, bind_tools, schema
+
+        # 1) MOVE_CHUNK must not declare contradictory replan_observation=True.
+        self.assertFalse(gripper_policies()[MOVE_CHUNK].replan_observation)
+
+        # 2) run_code Python runtime error must not brick future run_code calls into operator_required.
+        with tempfile.TemporaryDirectory() as tmp:
+            code_tools = CodeTools(workspace_dir=Path(tmp) / "scratch", image_dir=Path(tmp) / "images")
+            try:
+                tk = Toolkit()
+                tk.register_tools(code_tools.get_tools())
+                executor = ReplanningToolExecutor(tk, code_policies(), tool_return_mode="immediate")
+                try:
+                    r1 = executor.call(RUN_CODE, {"code": "raise ValueError('typo')"})
+                    self.assertFalse(r1.output.success)
+                    self.assertNotIn("replan", r1.output.extra)
+                    r2 = executor.call(RUN_CODE, {"code": "print('recovered')"})
+                    self.assertTrue(r2.output.success, r2.output.error)
+                    self.assertIn("recovered", r2.output.extra["stdout"])
+                finally:
+                    executor.close()
+            finally:
+                code_tools.close()
+
+        # 3) actor_act zero-execution failure must not lock episode into operator_required.
+        class _DummyActorProvider(ToolProvider):
+            provider_id = "hybrid"
+
+            def __init__(self):
+                self.calls = 0
+
+            def get_tools(self):
+                return bind_tools(
+                    [ToolSpec("actor_act", "dummy", schema({}))],
+                    provider_id=self.provider_id,
+                    handlers={"actor_act": self.act},
+                )
+
+            def act(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return ToolOutput(
+                        success=False,
+                        error="actor offline",
+                        extra={"no_execution": True},
+                        action=ActionOutcome(complete=False, executed="none", stopped=True),
+                    )
+                return ToolOutput(
+                    success=True,
+                    extra={},
+                    action=ActionOutcome(complete=True, executed="full", stopped=True),
+                )
+
+        tk2 = Toolkit()
+        tk2.register_tools(_DummyActorProvider().get_tools())
+        exec2 = ReplanningToolExecutor(tk2, hybrid_policies(), tool_return_mode="immediate")
+        try:
+            a1 = exec2.call("actor_act", {})
+            self.assertFalse(a1.output.success)
+            self.assertNotIn("replan", a1.output.extra)
+            a2 = exec2.call("actor_act", {})
+            self.assertTrue(a2.output.success, a2.output.error)
+        finally:
+            exec2.close()
+
+        # Verify HybridTools.actor_act emits explicit ActionOutcome + top-level no_execution on failure.
+        fake_episode = SimpleNamespace(
+            latest_snapshot=None,
+            description=SimpleNamespace(environment=SimpleNamespace(cameras=[])),
+            state=SimpleNamespace(model_dump=lambda mode="json": {"step": 0, "arms": {}, "metadata": {}}),
+            artifact_mirror=None,
+            env=None,
+        )
+        ht = HybridTools(fake_episode, actor=object(), binding=object(), reviewer=None)
+        ht.runner = SimpleNamespace(
+            run=lambda **_: {
+                "chunks": [],
+                "acknowledged_commands": 0,
+                "execution_uncertain": False,
+                "execution_started": False,
+                "executed_actions": 0,
+                "chunks_executed": 0,
+                "duration_s": 0.01,
+                "stop_reason": "actor_error",
+                "error": "actor unavailable",
+                "error_stage": "predict",
+                "artifact_error": None,
+            }
+        )
+        out = ht.actor_act(instruction="x", active_groups=["arm"])
+        self.assertIsNotNone(out.action)
+        self.assertEqual(out.action.executed, "none")
+        self.assertTrue(out.extra.get("no_execution"))
+
+    def test_code_worker_isolates_fd1_and_large_stderr_and_strips_service_urls(self):
+        import os
+        from evoab.tools.code.provider import CodeTools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_env = os.environ.get("EVOAB_ENV_URL")
+            os.environ["EVOAB_ENV_URL"] = "http://127.0.0.1:9999"
+            try:
+                ct = CodeTools(workspace_dir=Path(tmp) / "scratch", image_dir=Path(tmp) / "images")
+                try:
+                    # Direct fd 1 write + >128KB fd 2 write must neither corrupt RPC nor deadlock.
+                    res1 = ct.run_code(
+                        code=(
+                            "import os, subprocess, sys\n"
+                            "os.write(1, b'raw-fd1-noise\\n')\n"
+                            "subprocess.run([sys.executable, '-c', "
+                            "'import sys; sys.stdout.write(\"subproc-noise\" + chr(10)); sys.stderr.write(\"E\" * 131072)'], check=True)\n"
+                            "print('clean-stdout')\n"
+                            "print('ENV_LEAK=', os.environ.get('EVOAB_ENV_URL'))\n"
+                        ),
+                        timeout_s=15.0,
+                    )
+                    self.assertTrue(res1.success, res1.error)
+                    self.assertIn("clean-stdout", res1.extra["stdout"])
+                    self.assertIn("ENV_LEAK= None", res1.extra["stdout"])
+                    # Worker must remain synchronized for subsequent calls.
+                    res2 = ct.run_code(code="print('still-in-sync')", timeout_s=10.0)
+                    self.assertTrue(res2.success, res2.error)
+                    self.assertIn("still-in-sync", res2.extra["stdout"])
+                finally:
+                    ct.close()
+            finally:
+                if old_env is None:
+                    os.environ.pop("EVOAB_ENV_URL", None)
+                else:
+                    os.environ["EVOAB_ENV_URL"] = old_env
+
+    def test_robot_tool_refuses_mid_batch_call_after_episode_ended(self):
+        import asyncio
+        from evoab.agent.calls import ImageInbox, RecordingHook, RobotTool
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ended = False
+            called = []
+
+            class _FakeExecutor:
+                def call(self, name, kwargs):
+                    called.append(name)
+                    raise AssertionError("Should not execute once episode ended")
+
+            hook = RecordingHook(Path(tmp), should_stop=lambda: ended)
+            tool = RobotTool(
+                {"name": "move", "description": "m", "input_schema": {}},
+                _FakeExecutor(),
+                ImageInbox(),
+                hook=hook,
+            )
+            ended = True
+            res = asyncio.run(tool.execute())
+            self.assertEqual(called, [])
+            self.assertTrue(hook.stopped_by_episode)
+            self.assertIn("episode_ended", str(res))
+
+    def test_run_code_mid_script_failure_propagates_inner_execution_outcome(self):
+        from evoab.runtime.replanning import ReplanningToolExecutor
+        from evoab.runtime.scheduler import ToolExecutionPolicy
+        from evoab.tools.code.bridge import CodePolicyBridge
+        from evoab.tools.code.provider import CodeTools, RUN_CODE, tool_policies as code_policies
+        from evoab.tools.toolkit import ActionOutcome, ToolOutput, ToolProvider, ToolSpec, Toolkit, bind_tools, schema
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {"moves": 0, "obs": 0}
+
+            class _WorldProvider(ToolProvider):
+                provider_id = "fake_world"
+
+                def get_tools(self):
+                    return bind_tools(
+                        [
+                            ToolSpec("ping", "read-only ping", schema({})),
+                            ToolSpec("bump", "mutating action", schema({"uncertain": {"type": "boolean"}})),
+                            ToolSpec("get_image", "observation", schema({})),
+                        ],
+                        provider_id=self.provider_id,
+                        handlers={
+                            "ping": lambda: ToolOutput(success=True, extra={"moves": state["moves"]}),
+                            "bump": self._bump,
+                            "get_image": self._obs,
+                        },
+                    )
+
+                def _bump(self, uncertain: bool = False):
+                    state["moves"] += 1
+                    if uncertain:
+                        return ToolOutput(
+                            success=False,
+                            error="lost ack",
+                            extra={"execution_uncertain": True},
+                            action=ActionOutcome(complete=False, executed="unknown", stopped=None),
+                        )
+                    return ToolOutput(success=True, extra={"moves": state["moves"]})
+
+                def _obs(self):
+                    state["obs"] += 1
+                    return ToolOutput(success=True, extra={"snapshot_id": f"snap-{state['obs']}"})
+
+            code_tools = CodeTools(workspace_dir=Path(tmp) / "scratch", image_dir=Path(tmp) / "images")
+            try:
+                tk = Toolkit()
+                tk.register_tools(_WorldProvider().get_tools())
+                tk.register_tools(code_tools.get_tools())
+                policies = {
+                    **code_policies(),
+                    "ping": ToolExecutionPolicy(resource_key="obs", concurrency="parallel", mutates_world=False),
+                    "bump": ToolExecutionPolicy(resource_key="arm", concurrency="exclusive", mutates_world=True),
+                    "get_image": ToolExecutionPolicy(
+                        resource_key="obs", concurrency="parallel", mutates_world=False, replan_observation=True
+                    ),
+                }
+                executor = ReplanningToolExecutor(tk, policies, tool_return_mode="immediate")
+                code_tools.bind_executor(executor)
+                try:
+                    # 1) Read-only inner call followed by script exception -> executed="none", no replan.
+                    r_ro = executor.call(RUN_CODE, {"code": "robot.call('ping')\nraise ValueError('read-only crash')"})
+                    self.assertFalse(r_ro.output.success)
+                    self.assertEqual(r_ro.output.action.executed, "none")
+                    self.assertNotIn("replan", r_ro.output.extra)
+
+                    # 2) Mutating inner call succeeds, then script crashes -> executed="partial", triggers replan!
+                    r_part = executor.call(RUN_CODE, {"code": "robot.call('bump')\nraise RuntimeError('mid-script crash')"})
+                    self.assertEqual(state["moves"], 1)
+                    self.assertFalse(r_part.output.success)
+                    self.assertEqual(r_part.output.action.executed, "partial")
+                    self.assertTrue(r_part.output.action.stopped)
+                    self.assertEqual(r_part.output.extra["replan"]["phase"], "observation_required")
+
+                    # Next run_code must be refused until a fresh observation clears the replan.
+                    r_blocked = executor.call(RUN_CODE, {"code": "print('should be blocked')"})
+                    self.assertFalse(r_blocked.output.success)
+                    self.assertEqual(r_blocked.output.extra.get("reason"), "replan_required")
+
+                    obs = executor.call("get_image", {})
+                    self.assertTrue(obs.output.success)
+                    self.assertEqual(obs.output.extra["replan"]["phase"], "ready_to_replan")
+
+                    # 3) Uncertain inner call -> executed="unknown", execution_uncertain=True, operator_required.
+                    r_unk = executor.call(RUN_CODE, {"code": "robot.call('bump', uncertain=True)"})
+                    self.assertFalse(r_unk.output.success)
+                    self.assertEqual(r_unk.output.action.executed, "unknown")
+                    self.assertTrue(r_unk.output.extra.get("execution_uncertain"))
+                    self.assertEqual(r_unk.output.extra["replan"]["phase"], "operator_required")
+                finally:
+                    executor.close()
+            finally:
+                code_tools.close()
+
+    def test_pr149_review_timeout_category_worker_crash_fd_cleanup_and_hybrid_uncertain(self):
+        import os
+        import time
+        from evoab.agent.contracts import AgentResult
+        from evoab.envs.prepared_episode import PreparedEpisodeSession
+        from evoab.tools.code.provider import CodeTools, RUN_CODE
+        from evoab.tools.hybrid.provider import HybridTools
+
+        # 1) PreparedEpisodeSession.finalize preserves stop_reason='timeout' over 'agent_error'.
+        prep = object.__new__(PreparedEpisodeSession)
+        prep.result = None
+        prep.episode = SimpleNamespace(
+            env=SimpleNamespace(uncertain=False),
+            task_success=False,
+            storage_errors={},
+            finalize=lambda *, reason: {"reason": reason, "task_success": False},
+        )
+        outcome = prep.finalize(
+            agent_result=AgentResult(success=False, error="Episode timeout budget exhausted", stop_reason="timeout"),
+            error=None,
+        )
+        self.assertEqual(outcome.failure_category, "timeout")
+        self.assertEqual(outcome.metadata["reason"], "timeout")
+
+        # 2) Worker crash (os._exit(1)) marks execution_uncertain=True and ActionOutcome(executed="unknown", stopped=None).
+        # 3) Non-inheritable EVOAB_CODE_RPC_FD + post-exit killpg: background child spawned via os.system
+        #    neither hangs execute() nor survives after worker exit/crash.
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            ct = CodeTools(workspace_dir=Path(tmp) / "scratch", image_dir=Path(tmp) / "images")
+            try:
+                t0 = time.monotonic()
+                res = ct.run_code(
+                    code=(
+                        "import os, subprocess, sys\n"
+                        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+                        "os._exit(1)\n"
+                    ),
+                    timeout_s=5.0,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 3.0, f"execute() hung waiting on inherited RPC FD ({elapsed:.2f}s)")
+                self.assertFalse(res.success)
+                self.assertTrue(res.extra.get("execution_uncertain"))
+                self.assertEqual(res.action.executed, "unknown")
+                self.assertIsNone(res.action.stopped)
+                if pid_file.is_file():
+                    child_pid = int(pid_file.read_text().strip())
+                    # Give kernel a brief moment to reap the SIGKILLed process group member.
+                    alive = True
+                    for _ in range(20):
+                        try:
+                            os.kill(child_pid, 0)
+                            time.sleep(0.05)
+                        except ProcessLookupError:
+                            alive = False
+                            break
+                    self.assertFalse(alive, f"orphaned child process {child_pid} survived worker exit")
+            finally:
+                ct.close()
+
+        # 4) HybridTools.actor_act with execution_uncertain=True and error=None reports success=False.
+        fake_episode = SimpleNamespace(
+            latest_snapshot=None,
+            description=SimpleNamespace(environment=SimpleNamespace(cameras=[])),
+            state=SimpleNamespace(model_dump=lambda mode="json": {"step": 0, "arms": {}, "metadata": {}}),
+            artifact_mirror=None,
+            env=None,
+        )
+        ht = HybridTools(fake_episode, actor=object(), binding=object(), reviewer=None)
+        ht.runner = SimpleNamespace(
+            run=lambda **_: {
+                "chunks": [],
+                "acknowledged_commands": 1,
+                "execution_uncertain": True,
+                "execution_started": True,
+                "executed_actions": 1,
+                "chunks_executed": 1,
+                "duration_s": 0.01,
+                "stop_reason": "uncertain",
+                "error": None,
+                "error_stage": None,
+                "artifact_error": None,
+            }
+        )
+        out = ht.actor_act(instruction="x", active_groups=["arm"])
+        self.assertFalse(out.success)
+        self.assertEqual(out.action.executed, "unknown")
+        self.assertIsNone(out.action.stopped)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

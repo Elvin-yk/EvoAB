@@ -54,7 +54,7 @@ def tool_policies(names=NAMES):
         "move": ToolExecutionPolicy(resource_key="episode", return_mode="background",
                                     concurrency="exclusive", mutates_world=True),
         MOVE_CHUNK: ToolExecutionPolicy(resource_key="episode", return_mode="background",
-                                        concurrency="exclusive", mutates_world=True, replan_observation=True),
+                                        concurrency="exclusive", mutates_world=True),
         CHECK_MOVE_FEASIBILITY: ToolExecutionPolicy(resource_key="episode", concurrency="exclusive"),
     }
     return {name: policies[name] for name in names}

@@ -13,9 +13,11 @@ import json
 import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 from evoab.agent.context.prompt import PromptContribution
@@ -23,7 +25,7 @@ from evoab.envs.composition import ModuleSelection, ToolModule
 from evoab.runtime.correlation import active_held_leases, current_call, current_role, current_role_run
 from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.tools.code.bridge import CodePolicyBridge
-from evoab.tools.toolkit import ImageAttachment, ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
+from evoab.tools.toolkit import ActionOutcome, ImageAttachment, ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
 
 WRITE_CODE = "write_code"
 RUN_CODE = "run_code"
@@ -34,7 +36,12 @@ MAX_IMAGES = 6
 _MAX_IMAGE_BYTES = 16 * 1024 * 1024
 _SHUTDOWN_GRACE_S = 1.5
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
-_SECRET_ENV_NAMES = frozenset({"EVOAB_AGENT_HOME"})
+_SECRET_ENV_NAMES = frozenset({
+    "EVOAB_AGENT_HOME",
+    "EVOAB_ENV_URL",
+    "EVOAB_SAM3_URL",
+    "EVOAB_ACTION_MODEL_URL",
+})
 
 
 def _build_worker_env(
@@ -166,6 +173,9 @@ class _PersistentWorker:
         self._proc_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._resp_queue: queue.Queue[str | None] | None = None
+        self._stderr_lock = threading.Lock()
+        self._stderr_chunks: list[str] = []
+        self._stderr_chars = 0
         self._cancelled = False
         self._closed = False
 
@@ -180,34 +190,83 @@ class _PersistentWorker:
             repo_root=self._repo_root,
             extra_env=self._extra_env,
         )
-        proc = subprocess.Popen(
-            [sys.executable, "-P", "-u", str(worker_script)],
-            cwd=str(self._repo_root),
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
+        rpc_r_fd, rpc_w_fd = os.pipe()
+        env["EVOAB_CODE_RPC_FD"] = str(rpc_w_fd)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-P", "-u", str(worker_script)],
+                cwd=str(self._repo_root),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                pass_fds=(rpc_w_fd,),
+                start_new_session=(os.name == "posix"),
+            )
+        except Exception:
+            os.close(rpc_r_fd)
+            os.close(rpc_w_fd)
+            raise
+        os.close(rpc_w_fd)
+        rpc_stream = os.fdopen(rpc_r_fd, "r", encoding="utf-8", errors="replace")
         resp_queue: queue.Queue[str | None] = queue.Queue()
+        with self._stderr_lock:
+            self._stderr_chunks = []
+            self._stderr_chars = 0
         self._proc = proc
         self._resp_queue = resp_queue
 
-        def _pump(target_proc: subprocess.Popen[str], target_queue: queue.Queue[str | None]) -> None:
-            assert target_proc.stdout is not None
+        def _pump_rpc(stream, target_queue: queue.Queue[str | None]) -> None:
             try:
-                for line in target_proc.stdout:
+                for line in stream:
                     target_queue.put(line)
             except OSError:
                 pass
             finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
                 target_queue.put(None)
 
+        def _drain_pipe(stream, *, record_stderr: bool) -> None:
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    if record_stderr:
+                        with self._stderr_lock:
+                            if self._stderr_chars < MAX_OUTPUT_CHARS:
+                                remaining = MAX_OUTPUT_CHARS - self._stderr_chars
+                                piece = chunk[:remaining]
+                                self._stderr_chunks.append(piece)
+                                self._stderr_chars += len(piece)
+            except (OSError, ValueError):
+                pass
+
         threading.Thread(
-            target=_pump,
-            args=(proc, resp_queue),
-            name="evoab-code-worker-reader",
+            target=_pump_rpc,
+            args=(rpc_stream, resp_queue),
+            name="evoab-code-worker-rpc",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=_drain_pipe,
+            args=(proc.stdout,),
+            kwargs={"record_stderr": False},
+            name="evoab-code-worker-stdout",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=_drain_pipe,
+            args=(proc.stderr,),
+            kwargs={"record_stderr": True},
+            name="evoab-code-worker-stderr",
             daemon=True,
         ).start()
         return proc, resp_queue
@@ -258,7 +317,32 @@ class _PersistentWorker:
                 proc.wait(timeout=min(0.4, timeout_s))
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
-        if proc.poll() is None:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                try:
+                    os.killpg(proc.pid, 0)
+                    time.sleep(min(0.05, timeout_s))
+                except OSError:
+                    pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        elif proc.poll() is None:
             try:
                 proc.terminate()
             except OSError:
@@ -278,19 +362,14 @@ class _PersistentWorker:
             except OSError:
                 pass
 
-    @staticmethod
-    def _bounded_stderr(proc: subprocess.Popen[str]) -> str:
+    def _bounded_stderr(self, proc: subprocess.Popen[str]) -> str:
         if proc.poll() is None:
             try:
                 proc.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
-                return ""
-        if proc.stderr is None:
-            return ""
-        try:
-            return proc.stderr.read(4096)
-        except OSError:
-            return ""
+                pass
+        with self._stderr_lock:
+            return "".join(self._stderr_chunks)[:4096]
 
     def execute(self, payload: dict[str, Any], *, timeout_s: float) -> dict[str, Any]:
         with self._exec_lock:
@@ -361,9 +440,22 @@ class _PersistentWorker:
                     ),
                     "traceback": "",
                     "defined_names": [],
+                    "execution_uncertain": True,
                     **({"cancelled": True} if was_cancelled else {}),
                 }
-            return json.loads(line)
+            try:
+                return json.loads(line)
+            except ValueError as error:
+                self._drop_and_terminate(proc, graceful=False, timeout_s=0.5)
+                return {
+                    "ok": False,
+                    "exit_code": None,
+                    "stdout": "",
+                    "stderr": f"Malformed worker RPC reply: {error}",
+                    "traceback": "",
+                    "defined_names": [],
+                    "execution_uncertain": True,
+                }
 
     def cancel(self) -> None:
         """Stop this worker immediately without waiting behind ``_exec_lock``."""
@@ -687,6 +779,7 @@ class CodeTools(ToolProvider):
         call_info = current_call()
         held_leases = active_held_leases()
         req = {"path": rel_path, "code": code, "entry": entry, "reset": bool(reset)}
+        receipt = None
         if self._bridge is not None:
             with self._bridge.active_scope(
                 role=caller_role,
@@ -694,7 +787,7 @@ class CodeTools(ToolProvider):
                 call_id=call_info.get("call_id"),
                 batch_id=call_info.get("batch_id", ""),
                 held_leases=held_leases,
-            ):
+            ) as receipt:
                 reply = worker.execute(req, timeout_s=float(timeout_s))
         else:
             reply = worker.execute(req, timeout_s=float(timeout_s))
@@ -720,8 +813,54 @@ class CodeTools(ToolProvider):
             extra["traceback"] = tb
         if images:
             extra["images"] = [image.name for image in images]
-        error_msg = None if ok else (tb.splitlines()[-1] if tb else stderr.splitlines()[-1] if stderr else "code execution failed")
-        return ToolOutput(success=ok, error=error_msg, extra=extra, images=images)
+        worker_uncertain = bool(extra.get("execution_uncertain"))
+        inner_uncertain = bool(receipt and receipt.any_uncertain)
+        inner_operator = bool(receipt and receipt.operator_required)
+        inner_mutated = bool(receipt and receipt.any_mutated)
+        inner_stopped = receipt.stopped if receipt is not None else True
+        if worker_uncertain or inner_uncertain:
+            extra["execution_uncertain"] = True
+            stopped = False if inner_stopped is False else None
+            action = ActionOutcome(
+                complete=False,
+                executed="unknown",
+                stopped=stopped,
+                operator_required=inner_operator,
+            )
+            ok = False
+        elif inner_operator:
+            executed = "full" if ok else ("partial" if inner_mutated else "none")
+            action = ActionOutcome(
+                complete=False,
+                executed=executed,
+                stopped=inner_stopped,
+                operator_required=True,
+            )
+            ok = False
+        elif ok:
+            if inner_stopped is not True:
+                action = ActionOutcome(
+                    complete=False,
+                    executed="partial" if inner_mutated else "unknown",
+                    stopped=inner_stopped,
+                )
+                ok = False
+            else:
+                action = ActionOutcome(complete=True, executed="full", stopped=True)
+        elif inner_mutated:
+            action = ActionOutcome(complete=False, executed="partial", stopped=inner_stopped)
+        else:
+            action = ActionOutcome(complete=False, executed="none", stopped=True)
+        error_msg = None if ok else (
+            tb.splitlines()[-1]
+            if tb
+            else stderr.splitlines()[-1]
+            if stderr
+            else "inner robot tool requires operator recovery or has uncertain execution"
+            if (inner_uncertain or inner_operator or inner_stopped is not True)
+            else "code execution failed"
+        )
+        return ToolOutput(success=ok, error=error_msg, extra=extra, images=images, action=action)
 
     def _snapshot_image_files(self) -> dict[str, tuple[int, int]]:
         """Snapshot regular image files (rel_path -> (mtime_ns, size)) before execution."""

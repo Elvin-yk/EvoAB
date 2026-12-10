@@ -139,6 +139,10 @@ class ToolExecutor(ABC):
         """Cancel only queued work; running physical actions are not interrupted."""
         raise KeyError(job_id)
 
+    def tool_mutates_world(self, name: str) -> bool:
+        """Return whether ``name`` is declared to mutate world state."""
+        return False
+
     @property
     @abstractmethod
     def tool_execution_seq(self) -> int:
