@@ -1,10 +1,10 @@
 """Serve nanobot's Models view with the Studio agent's configuration."""
 import gzip
 import re
+from collections.abc import Callable
 from functools import lru_cache, partial
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
@@ -28,19 +28,8 @@ _OPERATIONS = {
 }
 
 
-def model_settings_router(*, authorize_operator=None):
+def model_settings_router(*, authorize_operator: Callable[[Request], None]):
     router = APIRouter(prefix="/model-ui")
-
-    def _require_operator(request: Request) -> None:
-        if authorize_operator is not None:
-            authorize_operator(request)
-            return
-        peer = request.client.host if request.client else ""
-        if peer not in {"127.0.0.1", "::1"}:
-            raise HTTPException(403, "Use loopback Studio or an authenticated loopback tunnel")
-        origin = request.headers.get("origin")
-        if origin is not None and urlsplit(origin).netloc != request.headers.get("host"):
-            raise HTTPException(403, "Use loopback Studio or an authenticated loopback tunnel")
 
     @lru_cache(maxsize=1)
     def oauth_flows():
@@ -106,20 +95,20 @@ def model_settings_router(*, authorize_operator=None):
 
     @router.get("/settings")
     def settings(request: Request):
-        _require_operator(request)
+        authorize_operator(request)
         from nanobot.webui import settings_api
         catalog._activate()
         return settings_api.settings_payload(config_path=catalog.config_path())
 
     @router.get("/settings/nanobot-features")
     def features(request: Request):
-        _require_operator(request)
+        authorize_operator(request)
         from nanobot.webui.nanobot_features_api import nanobot_features_payload
         return nanobot_features_payload(config_path=catalog.config_path())
 
     @router.get("/settings/{kind}")
     def model_catalog(kind: str, request: Request):
-        _require_operator(request)
+        authorize_operator(request)
         from nanobot.webui import settings_api
         readers = {"provider-models": settings_api.provider_models_payload,
                    "model-api": settings_api.model_api_resolution_payload}
@@ -132,7 +121,7 @@ def model_settings_router(*, authorize_operator=None):
 
     @router.post("/actions/{action}")
     def mutate(action: str, request: Request, payload: dict = Body(...)):
-        _require_operator(request)
+        authorize_operator(request)
         from nanobot.optional_features import OptionalFeatureError
         from nanobot.webui import settings_api
         from nanobot.webui.nanobot_features_api import nanobot_features_action

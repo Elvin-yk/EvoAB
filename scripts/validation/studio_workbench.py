@@ -2458,6 +2458,21 @@ run().then(() => process.exit(0)).catch((err) => {
                     ),
                     {"id": "agent"},
                 )
+            with self.assertRaisesRegex(ValueError, "user_tools"):
+                resolve_run_recipe(
+                    LaunchRequest(
+                        integration="libero",
+                        profile="default",
+                        task="t",
+                        model="m",
+                        params={
+                            "roles.main.capabilities": [
+                                {"id": "user_tools", "options": {"file": [str(tool_file)]}}
+                            ]
+                        },
+                    ),
+                    {"id": "agent"},
+                )
             with self.assertRaisesRegex(ValueError, "prompt.files"):
                 resolve_run_recipe(
                     LaunchRequest(

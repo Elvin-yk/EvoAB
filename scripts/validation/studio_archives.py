@@ -61,6 +61,93 @@ class ArchiveTests(unittest.TestCase):
             with TestClient(create_monitor_app(collection)) as standalone:
                 self.assertEqual(standalone.get(route).content, path.read_bytes())
 
+    def test_monitor_redacts_state_and_sse_for_non_operators(self):
+        from fastapi import HTTPException
+        from fastapi.testclient import TestClient
+        from evoab.apps.web.server import Collection, create_monitor_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            run = root / "episode_secret"
+            (run / "images").mkdir(parents=True)
+            Image.new("RGB", (64, 64), (10, 20, 30)).save(run / "images/cam.png")
+            (run / "monitor.json").write_text(json.dumps({
+                "task": "open_drawer",
+                "integration": "calvin",
+                "model": "test-model",
+                "instruction": "SECRET_PROMPT_TEXT",
+                "state": "finished",
+            }))
+            (run / "trajectory.jsonl").write_text("\n".join(json.dumps(e) for e in [
+                {"type": "ToolCallBatch", "event_seq": 1, "batch_id": "b1", "timestamp": 10.0,
+                 "tool_calls": [{"call_id": "c1", "name": "move", "arguments": {"secret_arg": "PRIVATE_ARG"}}]},
+                {"type": "ToolResult", "event_seq": 2, "call_id": "c1", "tool_name": "move", "success": True,
+                 "timestamp": 11.0, "output": {"secret_result": "PRIVATE_OUTPUT"},
+                 "images": [{"name": "front", "path": "images/cam.png"}]},
+                {"type": "AssistantText", "event_seq": 3, "timestamp": 12.0, "text": "PRIVATE_ASSISTANT_MSG"},
+            ]) + "\n")
+            (run / "result.json").write_text(json.dumps({
+                "task": "open_drawer",
+                "integration": "calvin",
+                "model": "test-model",
+                "instruction": "SECRET_PROMPT_TEXT",
+                "task_success": True,
+                "error": "PRIVATE_ERROR_DETAIL",
+                "steps": 3,
+            }))
+
+            collection = Collection([run])
+            run_id = next(iter(collection.readers))
+
+            def deny(_request):
+                raise HTTPException(403, "operator only")
+
+            def allow(_request):
+                return None
+
+            with TestClient(create_monitor_app(collection, authorize_original=deny)) as viewer:
+                overview = viewer.get("/api/runs").json()
+                self.assertEqual(len(overview), 1)
+                self.assertEqual(overview[0]["directory"], "")
+                self.assertNotIn("call_id", overview[0]["frame"])
+                self.assertEqual(overview[0]["frame"]["url"], f"/api/runs/{run_id}/media/images/cam.png")
+
+                state = viewer.get(f"/api/runs/{run_id}").json()
+                self.assertEqual(state["task"], "open_drawer")
+                self.assertEqual(state["status"], "success")
+                self.assertEqual(state["instruction"], "")
+                self.assertEqual(state["directory"], "")
+                self.assertIsNone(state["error"])
+                self.assertEqual(state["calls"], [])
+                self.assertEqual(state["batches"], [])
+                self.assertEqual(state["models"], [])
+                self.assertEqual(state["messages"], [])
+                self.assertEqual(state["queue"], {})
+                self.assertEqual(len(state["frames"]), 1)
+                self.assertNotIn("call_id", state["frames"][0])
+                self.assertNotIn("PRIVATE_ARG", json.dumps(state))
+                self.assertNotIn("PRIVATE_OUTPUT", json.dumps(state))
+                self.assertNotIn("PRIVATE_ASSISTANT_MSG", json.dumps(state))
+                self.assertNotIn("SECRET_PROMPT_TEXT", json.dumps(state))
+
+                collection.closing.set()
+                sse_text = viewer.get(f"/api/runs/{run_id}/events").text
+                self.assertIn("event: state", sse_text)
+                self.assertNotIn("PRIVATE_ARG", sse_text)
+                self.assertNotIn("PRIVATE_OUTPUT", sse_text)
+                self.assertNotIn("PRIVATE_ASSISTANT_MSG", sse_text)
+                self.assertNotIn("SECRET_PROMPT_TEXT", sse_text)
+                self.assertNotIn(str(run), sse_text)
+
+            collection.closing.clear()
+            with TestClient(create_monitor_app(collection, authorize_original=allow)) as operator:
+                full_state = operator.get(f"/api/runs/{run_id}").json()
+                self.assertEqual(full_state["instruction"], "SECRET_PROMPT_TEXT")
+                self.assertEqual(len(full_state["calls"]), 1)
+                self.assertIn("PRIVATE_ARG", full_state["calls"][0]["arguments"])
+                self.assertEqual(len(full_state["messages"]), 1)
+                self.assertEqual(full_state["directory"], str(run))
+
     def test_a_root_name_can_also_be_a_nested_run_directory(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

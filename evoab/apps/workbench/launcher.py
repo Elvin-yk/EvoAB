@@ -11,7 +11,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from evoab.agent.contracts import AgentLaunch
 from evoab.agent.loop import agent_launch, list_agent_launches
@@ -310,13 +310,13 @@ def validate(request: LaunchRequest) -> dict:
     return task
 
 
-def _role_host_refs(recipe: Recipe) -> tuple[set[tuple[str, Any]], set[tuple[str, str]]]:
-    user_tool_files: set[tuple[str, Any]] = set()
+def _role_host_refs(recipe: Recipe) -> tuple[list[tuple[str, Any]], set[tuple[str, str]]]:
+    user_tool_files: list[tuple[str, Any]] = []
     prompt_files: set[tuple[str, str]] = set()
     for role_name, role in recipe.roles.items():
         for capability in role.capabilities:
             if capability.id == "user_tools":
-                user_tool_files.add((role_name, capability.options.get("file")))
+                user_tool_files.append((role_name, capability.options.get("file")))
         for file_path in role.prompt.files:
             prompt_files.add((role_name, file_path))
     return user_tool_files, prompt_files
@@ -326,7 +326,7 @@ def _check_safe_recipe_overrides(base: Recipe, overridden: Recipe) -> None:
     """Prevent launch parameters from injecting host Python modules or prompt files."""
     base_tools, base_prompts = _role_host_refs(base)
     next_tools, next_prompts = _role_host_refs(overridden)
-    if next_tools - base_tools:
+    if any(ref not in base_tools for ref in next_tools):
         raise ValueError("user_tools cannot be added or retargeted via launch parameters")
     if next_prompts - base_prompts:
         raise ValueError("prompt.files cannot be added or retargeted via launch parameters")

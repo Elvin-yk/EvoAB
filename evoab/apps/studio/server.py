@@ -297,7 +297,7 @@ def create_app(runs_root: Path) -> FastAPI:
     @app.post("/api/runs/{launch_id}/stop")
     def run_stop(launch_id: str, request: Request) -> dict[str, Any]:
         authorize_operator(request)
-        return bench.stop(launch_id, authorize_robot=lambda: authorize_operator(request))
+        return bench.stop(launch_id)
 
     @app.get("/api/runs/{launch_id}/log")
     def run_log(launch_id: str, request: Request) -> dict[str, Any]:
