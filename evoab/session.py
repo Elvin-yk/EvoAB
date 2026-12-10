@@ -19,7 +19,6 @@ from evoab.agent.context.prompt import (
     get_prompt_builder,
     without_evaluation_facts,
 )
-from evoab.agent.contracts import AgentInterrupted
 from evoab.agent.loop import NativeAgent
 from evoab.config import SessionConfig, runtime_env
 from evoab.envs import load_integration
@@ -715,13 +714,10 @@ class Session:
                 elif self._agent_result.stop_reason == "episode_ended" and episode.state.ended:
                     self._agent_result.message = "Episode ended."
             _log_agent_result(self._agent_result)
-        except KeyboardInterrupt as error:
+        except KeyboardInterrupt:
             self.cancel()
             error_msg = "Interrupted by user (Ctrl-C)"
-            if isinstance(error, AgentInterrupted):
-                self._agent_result = error.result
-            else:
-                self.events.emit(AgentRunFinished(success=False, message=error_msg))
+            self.events.emit(AgentRunFinished(success=False, message=error_msg))
             raise
         except Exception as error:
             error_msg = f"Agent crashed: {type(error).__name__}: {error}"
@@ -1284,7 +1280,6 @@ def _run_agent(
     """Run the unified built-in agent once."""
     event_bus = request.get("event_bus")
     result = None
-    interruption = None
     cleanup_errors = []
 
     def cancel_agent(reason):
@@ -1297,10 +1292,6 @@ def _run_agent(
         result = agent.run(**request)
         if result.stop_reason or result.error:
             cancel_agent(result.stop_reason or "agent_error")
-    except AgentInterrupted as error:
-        result = error.result
-        interruption = error
-        cancel_agent("interrupted")
     except BaseException:
         cancel_agent("interrupted")
         raise
@@ -1334,6 +1325,4 @@ def _run_agent(
                 elapsed_s=result.elapsed_s,
             )
         )
-    if interruption is not None:
-        raise interruption
     return result

@@ -593,6 +593,11 @@ class ObservationToolPackageTests(unittest.TestCase):
                             "ceramic_bowl",
                         )
 
+                        # 7b. GET /samples passes through cleanly (not 404)
+                        samples_resp = httpx.get(f"{proxy.url}/samples?start=0", trust_env=False)
+                        self.assertEqual(samples_resp.status_code, 200)
+                        self.assertIn("samples", samples_resp.json())
+
                         # 8. POST /finish and GET /outcome pass through cleanly
                         finish_reply = client.finish(FinishRequest(reason="done", status="success"))
                         self.assertTrue(finish_reply["outcome"]["success"])
@@ -649,6 +654,73 @@ class ObservationToolPackageTests(unittest.TestCase):
         self.assertEqual(proxy_check.returncode, 0, msg=proxy_check.stderr)
         printed = json.loads(proxy_check.stdout)
         self.assertEqual(printed["schema_version"], 1)
+
+    def test_proxy_nested_request_snapshot_mime_detection_and_plugin_client_locking(self):
+        import threading
+        from evoab.envs.observation.toolpackage.prompts import _image_media_type, extract_prompts_by_vlm
+        from evoab.envs.observation.toolpackage.proxy import ObservationProxyService
+
+        # 1. MIME detection handles JPEG, WebP, and PNG bytes accurately.
+        self.assertEqual(_image_media_type(b"\xff\xd8\xff\xe0rest"), "image/jpeg")
+        self.assertEqual(_image_media_type(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "image/webp")
+        self.assertEqual(_image_media_type(b"\x89PNG\r\n\x1a\nrest"), "image/png")
+
+        captured_payloads: list[dict] = []
+        fake_resp = httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"targets": [{"label": "cup", "prompt": "cup"}]})}}]},
+            request=httpx.Request("POST", "https://vlm.invalid/v1/chat/completions"),
+        )
+        def _fake_post(_url, *, json=None, **_kwargs):
+            captured_payloads.append(json)
+            return fake_resp
+
+        auto_cfg = AutoPromptConfig(
+            strategy="vlm",
+            vlm_base_url="https://vlm.invalid/v1",
+            vlm_model="test-vlm",
+            vlm_api_key_env="TEST_OB_VLM_MIME_KEY",
+            include_first_frame=True,
+        )
+        with patch.dict(os.environ, {"TEST_OB_VLM_MIME_KEY": "tok"}), \
+             patch("evoab.envs.observation.toolpackage.prompts.httpx.post", side_effect=_fake_post):
+            extract_prompts_by_vlm("Pick cup", auto_cfg, first_frame_png=b"\xff\xd8\xff\xe0jpegbytes")
+        img_url = captured_payloads[0]["messages"][1]["content"][1]["image_url"]["url"]
+        self.assertTrue(img_url.startswith("data:image/jpeg;base64,"), img_url[:40])
+
+        # 2. Proxy reply_snapshot enhances nested result.snapshot returned by GET /requests/{id}.
+        svc = object.__new__(ObservationProxyService)
+        nested_payload = {"status": "completed", "result": {"snapshot": {"snapshot_id": "s1", "cameras": {}}}}
+        svc._http = type("_Http", (), {
+            "request": lambda _self, *_a, **_kw: httpx.Response(200, json=nested_payload),
+        })()
+        svc.enhance_snapshot = lambda snap, headers=None: {**snap, "enhanced": True}
+        status, body, media = svc.forward_request("GET", "/requests/r1", enhance_mode="reply_snapshot")
+        self.assertEqual((status, media), (200, "application/json"))
+        decoded = json.loads(body)
+        self.assertTrue(decoded["result"]["snapshot"]["enhanced"])
+
+        # 3. Concurrent lazy client init in Sam3Processor and FoundationPoseProcessor builds only one client.
+        created_sam = []
+        created_fp = []
+        barrier = threading.Barrier(4)
+        with patch("evoab.envs.observation.toolpackage.plugins.sam3.PerceptionClient",
+                   side_effect=lambda *a, **kw: (created_sam.append(1) or object())), \
+             patch("evoab.envs.observation.toolpackage.plugins.foundationpose.httpx.Client",
+                   side_effect=lambda *a, **kw: (created_fp.append(1) or object())):
+            sam = Sam3Processor(endpoint="http://127.0.0.1:9999")
+            fp = FoundationPoseProcessor(endpoint="http://127.0.0.1:9998")
+            def _worker():
+                barrier.wait()
+                sam._ensure_client()
+                fp._ensure_http()
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+        self.assertEqual(len(created_sam), 1)
+        self.assertEqual(len(created_fp), 1)
 
 
 if __name__ == "__main__":

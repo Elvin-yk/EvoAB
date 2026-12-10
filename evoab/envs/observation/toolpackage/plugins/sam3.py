@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import Any
 
 import numpy as np
@@ -38,13 +39,15 @@ class Sam3Processor:
         self._compute_depth_geometry = bool(compute_depth_geometry)
         self._client = client
         self._owns_client = client is None
+        self._client_lock = threading.Lock()
 
     def _ensure_client(self) -> Any:
-        if self._client is None:
-            if not self._endpoint:
-                return None
-            self._client = PerceptionClient(self._endpoint, timeout_s=self._timeout_s)
-        return self._client
+        with self._client_lock:
+            if self._client is None:
+                if not self._endpoint:
+                    return None
+                self._client = PerceptionClient(self._endpoint, timeout_s=self._timeout_s)
+            return self._client
 
     def process(
         self,
@@ -123,8 +126,9 @@ class Sam3Processor:
         return produced
 
     def close(self) -> None:
-        if self._owns_client and self._client is not None:
-            try:
-                self._client.close()
-            finally:
+        with self._client_lock:
+            client = self._client if self._owns_client else None
+            if self._owns_client:
                 self._client = None
+        if client is not None:
+            client.close()

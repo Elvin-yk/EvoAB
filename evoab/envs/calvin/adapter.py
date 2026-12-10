@@ -5,7 +5,7 @@ import time
 import numpy as np
 
 from evoab.envs.protocol.contracts import (
-    ArmDescription, ArmState, CameraDescription, EnvironmentDescription,
+    ArmControlCapabilities, ArmDescription, ArmState, CameraDescription, EnvironmentDescription,
     EnvironmentState, Pose, PoseCommand, RequestRejected, StateMeasurement, StepReceipt,
 )
 from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation, image_recording_stride
@@ -71,6 +71,7 @@ class CalvinAdapter:
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                 joint_names=joint_names,
+                control=ArmControlCapabilities(commands=["pose"]),
                 grasp_site_description=(
                     "Native Panda TCP between the longer finger pads; binary opening, 0 closed and 1 open."
                     f"{closing_note}"

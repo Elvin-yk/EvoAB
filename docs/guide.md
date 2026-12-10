@@ -28,7 +28,7 @@ Extras add harness-side dependencies only (`agent` is required; `benchmarks`,
 
 **Docker**: Docker Engine and the user in the `docker` group, plus the NVIDIA
 Container Toolkit (`sudo nvidia-ctk runtime configure --runtime=docker`, then
-restart Docker). Allow about 60 GiB of disk for the benchmark images.
+restart Docker). Allow at least 120 GiB of disk for the benchmark images.
 `evoab benchmarks check` reports anything missing.
 
 **Networks.** If proxy variables break HTTPS to PyPI, install without them
@@ -351,7 +351,7 @@ The adapter adds a mobile chassis with tire and caster contacts, collision
 proxies, and a table with a graspable block. No vendor hardware SDK is required.
 
 ```bash
-python -m pip install -e . mujoco==3.11.0
+python -m pip install -e . mujoco==3.3.7
 git clone --filter=blob:none --no-checkout https://github.com/PhyAgentOS/adapter-robot-zerith-h1-pro.git ../zerith-h1-model
 git -C ../zerith-h1-model sparse-checkout set --no-cone '/assets/mjcf/' '/assets/urdf/Zerith_H1_PRO.urdf'
 git -C ../zerith-h1-model checkout --detach caa04ebd32a4cfb8460a1426bf34d6ce08e8a78a

@@ -24,8 +24,17 @@ from evoab.envs.protocol.contracts import (
 )
 from evoab.session import assemble_session
 from evoab.tools.hybrid.contracts import HybridCapabilities
-from evoab.tools.selection import TOOL_GROUPS
 from evoab.tools.toolkit import ToolOutput
+
+OBSERVATION_TOOLS = (
+    "capture_observation",
+    "get_latest_observation",
+    "get_observation",
+    "list_observations",
+    "publish_insight",
+    "get_latest_insight",
+    "read_insight_updates",
+)
 
 INTEGRATIONS = ("libero", "libero_pro", "calvin")
 HYBRID = ("calvin", "libero", "libero_pro")
@@ -363,7 +372,7 @@ class CompositionChecks(unittest.TestCase):
                    return_value=SimpleNamespace(create_observation_profile=lambda *a: profile)):
             cfg = config("libero", observation_profile="libero")
             with assembled(cfg, self.directory) as (assembly, *_):
-                self.assertTrue(set(TOOL_GROUPS["@observation"]) <= surface(assembly))
+                self.assertTrue(set(OBSERVATION_TOOLS) <= surface(assembly))
                 result = assembly.executor.call("capture_observation", {})
                 self.assertTrue(result.output.success)
                 self.assertIn("Fixture observer guidance", assembly.build_prompt("Observe").flatten())

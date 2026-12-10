@@ -188,8 +188,8 @@ model chunk by default. Use the policy recipe's default capabilities to enable
 both `actor_act` and the motion tools. The CALVIN binding runs without a chunk
 reviewer.
 
-Each benchmark package's `SOURCE.md` pins the sources, assets and weights it was
-validated with.
+Each benchmark package's `container.toml` and `deployment.toml` pin the
+upstream images, sources and assets it was validated with.
 
 ## OpenArm capsule clearance probe
 

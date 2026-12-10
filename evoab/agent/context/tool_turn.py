@@ -50,6 +50,7 @@ _MAX_DELEGATION_REPORT_CHARS = 1_500
 _MAX_INSTRUCTION_CHARS = 300
 _MAX_NOTES = 6
 _MAX_NOTE_CHARS = 800
+_MAX_LOCATED_OBJECTS = 24
 
 
 def arm_control_frames(environment: Any) -> dict[str, str]:
@@ -263,9 +264,9 @@ def latest_robot_state(
                 if version < max_version:
                     return
                 if version == max_version:
-                    if measured_at is not None and max_measured_at is not None and measured_at < max_measured_at:
+                    if max_measured_at is not None and (measured_at is None or measured_at < max_measured_at):
                         return
-                    if measured_at is not None and (max_measured_at is None or measured_at >= max_measured_at):
+                    if measured_at is not None:
                         max_measured_at = measured_at
                     latest = record
                     return
@@ -273,8 +274,7 @@ def latest_robot_state(
                 # Do not let a historical step-0 lookup roll back an unversioned live measurement.
                 return
             max_version = version
-            if measured_at is not None and (max_measured_at is None or measured_at >= max_measured_at):
-                max_measured_at = measured_at
+            max_measured_at = measured_at
             latest = record
         elif measured_at is not None:
             if max_measured_at is not None and measured_at < max_measured_at:
@@ -422,7 +422,12 @@ def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]
             versions[key] = version
         elif prev is not None:
             return
+        objects.pop(key, None)
         objects[key] = entry
+        while len(objects) > _MAX_LOCATED_OBJECTS:
+            oldest = next(iter(objects))
+            objects.pop(oldest, None)
+            versions.pop(oldest, None)
 
     for block in _iter_maintained_blocks(messages):
         prior = block.get("located_objects")
@@ -504,7 +509,7 @@ def _upsert_bounded(items: list[dict[str, Any]], entry: dict[str, Any], *, max_i
 def _compact_delegation_report(report: Any) -> Any:
     if isinstance(report, Mapping):
         compact: dict[str, Any] = {}
-        for key in ("success", "stop_reason", "turns_used", "tool_calls", "steps_used", "error"):
+        for key in ("success", "stop_reason", "turns", "turns_used", "tool_calls", "steps", "steps_used", "error"):
             if key in report and report[key] is not None:
                 value = report[key]
                 compact[key] = _clip_text(value, 400) if isinstance(value, str) else value

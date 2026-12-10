@@ -25,6 +25,7 @@ import gzip
 import json
 import math
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -54,7 +55,8 @@ def _read_json(path: Path) -> Any:
 
 def _read_gz_json(path: Path) -> Any:
     try:
-        return json.loads(gzip.open(path).read())
+        with gzip.open(path) as handle:
+            return json.loads(handle.read())
     except (OSError, ValueError, EOFError):
         return None
 
@@ -174,7 +176,8 @@ def describe_item(item: dict[str, Any], full: bool = False) -> dict[str, Any]:
 def _response_output(directory: Path) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Output items and usage of a recorded response stream (Responses SSE)."""
     try:
-        raw = gzip.open(directory / "response.codex.body.gz").read().decode("utf-8", errors="replace")
+        with gzip.open(directory / "response.codex.body.gz") as handle:
+            raw = handle.read().decode("utf-8", errors="replace")
     except (OSError, EOFError):
         return [], None
     done: list[dict[str, Any]] = []
@@ -221,15 +224,17 @@ class RunItems:
 
 
 _runs: dict[str, RunItems] = {}
+_runs_lock = threading.RLock()
 
 
 def _cache_for(run_dir: Path) -> RunItems:
     key = str(run_dir.resolve())
-    if key not in _runs:
-        if len(_runs) > 16:
-            _runs.pop(next(iter(_runs)))
-        _runs[key] = RunItems({}, {})
-    return _runs[key]
+    with _runs_lock:
+        if key not in _runs:
+            if len(_runs) > 16:
+                _runs.pop(next(iter(_runs)))
+            _runs[key] = RunItems({}, {})
+        return _runs[key]
 
 
 def load_exchange(directory: Path, cache: RunItems) -> Exchange | None:
@@ -239,7 +244,8 @@ def load_exchange(directory: Path, cache: RunItems) -> Exchange | None:
         stamp = meta_path.stat().st_mtime
     except OSError:
         return None
-    cached = cache.exchanges.get(directory.name)
+    with _runs_lock:
+        cached = cache.exchanges.get(directory.name)
     if cached and cached[0] == stamp:
         return cached[1]
     meta = _read_json(meta_path) or {}
@@ -250,16 +256,21 @@ def load_exchange(directory: Path, cache: RunItems) -> Exchange | None:
     meta.pop("response_headers", None)
     keys = []
     tool_count = len(request.get("tools") or [])
+    new_items: dict[str, dict[str, Any]] = {}
     for item in request.get("input") or []:
         key = item_key(item)
         keys.append(key)
-        if key not in cache.items:
-            cache.items[key] = describe_item(item)
+        with _runs_lock:
+            present = key in cache.items
+        if not present and key not in new_items:
+            new_items[key] = describe_item(item)
         if item.get("type") == "additional_tools":
             tool_count += len(_tool_names(item.get("tools") or []))
     exchange = Exchange(directory.name, meta, request.get("model"), (request.get("reasoning") or {}).get("effort"),
                         len(request.get("instructions") or ""), tool_count, keys, output)
-    cache.exchanges[directory.name] = (stamp, exchange)
+    with _runs_lock:
+        cache.items.update(new_items)
+        cache.exchanges[directory.name] = (stamp, exchange)
     return exchange
 
 
@@ -270,7 +281,9 @@ def load_exchanges(run_dir: Path) -> tuple[list[Exchange], dict[str, dict[str, A
         exchange = load_exchange(directory, cache)
         if exchange is not None:
             exchanges.append(exchange)
-    return exchanges, cache.items
+    with _runs_lock:
+        items_copy = dict(cache.items)
+    return exchanges, items_copy
 
 
 def _usage(meta: dict[str, Any]) -> dict[str, int]:

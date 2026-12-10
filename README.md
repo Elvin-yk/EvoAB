@@ -135,4 +135,4 @@ develop with `uv pip install -e '.[dev,agent]'`, and open pull requests against
 ## License
 
 MIT. Third-party code, assets and models keep their own licenses; each
-benchmark package's `SOURCE.md` records its provenance.
+benchmark package's `container.toml` and `deployment.toml` pin its upstream images and sources.

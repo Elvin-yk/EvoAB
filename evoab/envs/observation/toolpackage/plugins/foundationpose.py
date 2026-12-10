@@ -5,6 +5,7 @@ import base64
 import io
 import math
 import os
+import threading
 from typing import Any
 
 import httpx
@@ -108,17 +109,19 @@ class FoundationPoseProcessor:
         self._require_mesh = bool(require_mesh)
         self._http = http_client
         self._owns_http = http_client is None
+        self._client_lock = threading.Lock()
 
     def _ensure_http(self) -> Any:
-        if self._http is None:
-            if not self._endpoint:
-                return None
-            self._http = httpx.Client(
-                base_url=self._endpoint.rstrip("/"),
-                timeout=self._timeout_s,
-                trust_env=False,
-            )
-        return self._http
+        with self._client_lock:
+            if self._http is None:
+                if not self._endpoint:
+                    return None
+                self._http = httpx.Client(
+                    base_url=self._endpoint.rstrip("/"),
+                    timeout=self._timeout_s,
+                    trust_env=False,
+                )
+            return self._http
 
     def process(
         self,
@@ -214,8 +217,9 @@ class FoundationPoseProcessor:
         return produced
 
     def close(self) -> None:
-        if self._owns_http and self._http is not None:
-            try:
-                self._http.close()
-            finally:
+        with self._client_lock:
+            client = self._http if self._owns_http else None
+            if self._owns_http:
                 self._http = None
+        if client is not None:
+            client.close()
