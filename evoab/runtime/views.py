@@ -54,6 +54,9 @@ class ToolView(ToolExecutor):
     def cancel_job(self, job_id: str) -> bool:
         return self._executor.cancel_job(job_id)
 
+    def tool_mutates_world(self, name: str) -> bool:
+        return name in self._names and self._executor.tool_mutates_world(name)
+
     @property
     def tool_execution_seq(self) -> int:
         return self._executor.tool_execution_seq

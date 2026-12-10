@@ -758,6 +758,7 @@ class CodeTools(ToolProvider):
         call_info = current_call()
         held_leases = active_held_leases()
         req = {"path": rel_path, "code": code, "entry": entry, "reset": bool(reset)}
+        receipt = None
         if self._bridge is not None:
             with self._bridge.active_scope(
                 role=caller_role,
@@ -765,7 +766,7 @@ class CodeTools(ToolProvider):
                 call_id=call_info.get("call_id"),
                 batch_id=call_info.get("batch_id", ""),
                 held_leases=held_leases,
-            ):
+            ) as receipt:
                 reply = worker.execute(req, timeout_s=float(timeout_s))
         else:
             reply = worker.execute(req, timeout_s=float(timeout_s))
@@ -791,15 +792,53 @@ class CodeTools(ToolProvider):
             extra["traceback"] = tb
         if images:
             extra["images"] = [image.name for image in images]
-        error_msg = None if ok else (tb.splitlines()[-1] if tb else stderr.splitlines()[-1] if stderr else "code execution failed")
-        if ok:
-            action = ActionOutcome(complete=True, executed="full", stopped=True)
-        elif extra.get("execution_uncertain"):
-            action = ActionOutcome(complete=False, executed="unknown", stopped=None)
+        worker_uncertain = bool(extra.get("execution_uncertain"))
+        inner_uncertain = bool(receipt and receipt.any_uncertain)
+        inner_operator = bool(receipt and receipt.operator_required)
+        inner_mutated = bool(receipt and receipt.any_mutated)
+        inner_stopped = receipt.stopped if receipt is not None else True
+        if worker_uncertain or inner_uncertain:
+            extra["execution_uncertain"] = True
+            stopped = False if inner_stopped is False else None
+            action = ActionOutcome(
+                complete=False,
+                executed="unknown",
+                stopped=stopped,
+                operator_required=inner_operator,
+            )
+            ok = False
+        elif inner_operator:
+            executed = "full" if ok else ("partial" if inner_mutated else "none")
+            action = ActionOutcome(
+                complete=False,
+                executed=executed,
+                stopped=inner_stopped,
+                operator_required=True,
+            )
+            ok = False
+        elif ok:
+            if inner_stopped is not True:
+                action = ActionOutcome(
+                    complete=False,
+                    executed="partial" if inner_mutated else "unknown",
+                    stopped=inner_stopped,
+                )
+                ok = False
+            else:
+                action = ActionOutcome(complete=True, executed="full", stopped=True)
+        elif inner_mutated:
+            action = ActionOutcome(complete=False, executed="partial", stopped=inner_stopped)
         else:
-            # Inner robot actions enforce their own episode receipts/replanning via the bridge;
-            # a clean script exception or pre-execution cancel leaves the Python worker idle.
             action = ActionOutcome(complete=False, executed="none", stopped=True)
+        error_msg = None if ok else (
+            tb.splitlines()[-1]
+            if tb
+            else stderr.splitlines()[-1]
+            if stderr
+            else "inner robot tool requires operator recovery or has uncertain execution"
+            if (inner_uncertain or inner_operator or inner_stopped is not True)
+            else "code execution failed"
+        )
         return ToolOutput(success=ok, error=error_msg, extra=extra, images=images, action=action)
 
     def _snapshot_image_files(self) -> dict[str, tuple[int, int]]:

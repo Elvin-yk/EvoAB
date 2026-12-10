@@ -1438,6 +1438,99 @@ class RuntimeAbortAndReplanningRegressions(unittest.TestCase):
             self.assertTrue(hook.stopped_by_episode)
             self.assertIn("episode_ended", str(res))
 
+    def test_run_code_mid_script_failure_propagates_inner_execution_outcome(self):
+        from evoab.runtime.replanning import ReplanningToolExecutor
+        from evoab.runtime.scheduler import ToolExecutionPolicy
+        from evoab.tools.code.bridge import CodePolicyBridge
+        from evoab.tools.code.provider import CodeTools, RUN_CODE, tool_policies as code_policies
+        from evoab.tools.toolkit import ActionOutcome, ToolOutput, ToolProvider, ToolSpec, Toolkit, bind_tools, schema
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {"moves": 0, "obs": 0}
+
+            class _WorldProvider(ToolProvider):
+                provider_id = "fake_world"
+
+                def get_tools(self):
+                    return bind_tools(
+                        [
+                            ToolSpec("ping", "read-only ping", schema({})),
+                            ToolSpec("bump", "mutating action", schema({"uncertain": {"type": "boolean"}})),
+                            ToolSpec("get_image", "observation", schema({})),
+                        ],
+                        provider_id=self.provider_id,
+                        handlers={
+                            "ping": lambda: ToolOutput(success=True, extra={"moves": state["moves"]}),
+                            "bump": self._bump,
+                            "get_image": self._obs,
+                        },
+                    )
+
+                def _bump(self, uncertain: bool = False):
+                    state["moves"] += 1
+                    if uncertain:
+                        return ToolOutput(
+                            success=False,
+                            error="lost ack",
+                            extra={"execution_uncertain": True},
+                            action=ActionOutcome(complete=False, executed="unknown", stopped=None),
+                        )
+                    return ToolOutput(success=True, extra={"moves": state["moves"]})
+
+                def _obs(self):
+                    state["obs"] += 1
+                    return ToolOutput(success=True, extra={"snapshot_id": f"snap-{state['obs']}"})
+
+            code_tools = CodeTools(workspace_dir=Path(tmp) / "scratch", image_dir=Path(tmp) / "images")
+            try:
+                tk = Toolkit()
+                tk.register_tools(_WorldProvider().get_tools())
+                tk.register_tools(code_tools.get_tools())
+                policies = {
+                    **code_policies(),
+                    "ping": ToolExecutionPolicy(resource_key="obs", concurrency="parallel", mutates_world=False),
+                    "bump": ToolExecutionPolicy(resource_key="arm", concurrency="exclusive", mutates_world=True),
+                    "get_image": ToolExecutionPolicy(
+                        resource_key="obs", concurrency="parallel", mutates_world=False, replan_observation=True
+                    ),
+                }
+                executor = ReplanningToolExecutor(tk, policies, tool_return_mode="immediate")
+                code_tools.bind_executor(executor)
+                try:
+                    # 1) Read-only inner call followed by script exception -> executed="none", no replan.
+                    r_ro = executor.call(RUN_CODE, {"code": "robot.call('ping')\nraise ValueError('read-only crash')"})
+                    self.assertFalse(r_ro.output.success)
+                    self.assertEqual(r_ro.output.action.executed, "none")
+                    self.assertNotIn("replan", r_ro.output.extra)
+
+                    # 2) Mutating inner call succeeds, then script crashes -> executed="partial", triggers replan!
+                    r_part = executor.call(RUN_CODE, {"code": "robot.call('bump')\nraise RuntimeError('mid-script crash')"})
+                    self.assertEqual(state["moves"], 1)
+                    self.assertFalse(r_part.output.success)
+                    self.assertEqual(r_part.output.action.executed, "partial")
+                    self.assertTrue(r_part.output.action.stopped)
+                    self.assertEqual(r_part.output.extra["replan"]["phase"], "observation_required")
+
+                    # Next run_code must be refused until a fresh observation clears the replan.
+                    r_blocked = executor.call(RUN_CODE, {"code": "print('should be blocked')"})
+                    self.assertFalse(r_blocked.output.success)
+                    self.assertEqual(r_blocked.output.extra.get("reason"), "replan_required")
+
+                    obs = executor.call("get_image", {})
+                    self.assertTrue(obs.output.success)
+                    self.assertEqual(obs.output.extra["replan"]["phase"], "ready_to_replan")
+
+                    # 3) Uncertain inner call -> executed="unknown", execution_uncertain=True, operator_required.
+                    r_unk = executor.call(RUN_CODE, {"code": "robot.call('bump', uncertain=True)"})
+                    self.assertFalse(r_unk.output.success)
+                    self.assertEqual(r_unk.output.action.executed, "unknown")
+                    self.assertTrue(r_unk.output.extra.get("execution_uncertain"))
+                    self.assertEqual(r_unk.output.extra["replan"]["phase"], "operator_required")
+                finally:
+                    executor.close()
+            finally:
+                code_tools.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

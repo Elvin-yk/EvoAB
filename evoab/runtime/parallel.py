@@ -123,6 +123,9 @@ class ParallelToolExecutor(ToolExecutor):
             self._result_read(job)
         return cancelled
 
+    def tool_mutates_world(self, name: str) -> bool:
+        return self._policies.get(name, ToolExecutionPolicy()).mutates_world
+
     def _call(
         self,
         name: str,

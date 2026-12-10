@@ -23,6 +23,56 @@ from evoab.tools.client import ToolClient
 from evoab.tools.toolkit import ToolOutput
 
 
+@dataclass
+class CodeExecutionReceipt:
+    """Aggregate inner-tool execution facts observed during one ``run_code`` call."""
+
+    any_mutated: bool = False
+    any_uncertain: bool = False
+    operator_required: bool = False
+    stopped: bool | None = True
+
+    def record_uncertain(self, *, mutated: bool = True) -> None:
+        if mutated:
+            self.any_mutated = True
+        self.any_uncertain = True
+        if self.stopped is True:
+            self.stopped = None
+
+    def record(self, output: ToolOutput, *, mutates_world: bool) -> None:
+        exec_extra = output.extra.get("execution")
+        uncertain_extra = bool(
+            output.extra.get("execution_uncertain")
+            or (isinstance(exec_extra, dict) and exec_extra.get("execution_uncertain"))
+        )
+        outcome = output.action
+        if outcome is not None:
+            if outcome.executed != "none":
+                self.any_mutated = True
+            if outcome.executed == "unknown" or uncertain_extra:
+                self.any_uncertain = True
+            if outcome.operator_required:
+                self.operator_required = True
+            if outcome.stopped is False:
+                self.stopped = False
+            elif outcome.stopped is None and self.stopped is not False:
+                self.stopped = None
+            elif uncertain_extra and self.stopped is True:
+                self.stopped = None
+            return
+        if uncertain_extra:
+            self.record_uncertain(mutated=True)
+            return
+        if not mutates_world:
+            return
+        if output.success and not output.error:
+            self.any_mutated = True
+        elif output.extra.get("no_execution") is not True:
+            # Matches replanning.action_outcome: a failed mutating tool without explicit
+            # no_execution or ActionOutcome cannot claim zero execution.
+            self.record_uncertain(mutated=True)
+
+
 @dataclass(frozen=True)
 class _ActiveScope:
     role: str
@@ -30,6 +80,7 @@ class _ActiveScope:
     parent_call_id: str | None = None
     batch_id: str = ""
     held_leases: dict[str, ResourceLease] | None = None
+    receipt: CodeExecutionReceipt = None  # type: ignore[assignment]
 
 
 class _RoleBridgeExecutor(ToolExecutor):
@@ -146,18 +197,20 @@ class CodePolicyBridge(ToolExecutor):
         """Activate tool-bridge admission for ``role`` for the duration of one ``run_code`` call."""
         if role not in self._executors:
             raise PermissionError(f"Role {role!r} is not authorized to invoke robot tools from code")
+        receipt = CodeExecutionReceipt()
         scope = _ActiveScope(
             role=role,
             role_run=role_run,
             parent_call_id=call_id,
             batch_id=batch_id,
             held_leases=dict(held_leases) if held_leases else None,
+            receipt=receipt,
         )
         with self._scope_lock:
             previous = self._active_scopes.get(role)
             self._active_scopes[role] = scope
         try:
-            yield
+            yield receipt
         finally:
             with self._scope_lock:
                 if previous is None:
@@ -199,6 +252,7 @@ class CodePolicyBridge(ToolExecutor):
                     )
                 )
             child_call_id = current_call().get("call_id") or ("mcp_" + uuid4().hex)
+            mutates_world = self._executors[role].tool_mutates_world(name)
             try:
                 with (
                     execution_role(scope.role, scope.role_run),
@@ -208,8 +262,10 @@ class CodePolicyBridge(ToolExecutor):
                     output = client.call(name, arguments)
             except Exception:
                 # An exception after submission does not establish zero execution.
+                scope.receipt.record_uncertain(mutated=True)
                 self.revoke()
                 raise
+            scope.receipt.record(output, mutates_world=mutates_world)
             if (output.extra.get("execution_uncertain")
                     or output.extra.get("execution", {}).get("execution_uncertain")):
                 self.revoke()

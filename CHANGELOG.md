@@ -13,7 +13,10 @@
     exclusive workers so queued actions never execute after shutdown/abort.
   - Fix `ReplanningToolExecutor` deadlocks for `move_chunk` (remove
     contradictory `replan_observation=True`), `run_code`, and `actor_act` by
-    emitting explicit `ActionOutcome` receipts.
+    emitting explicit `ActionOutcome` receipts, and aggregate inner-tool
+    execution outcomes through `CodePolicyBridge` so mid-script exceptions
+    after world-mutating calls report `executed="partial"` (or `"unknown"` on
+    uncertain inner execution) instead of `"none"`.
   - Isolate `tools/code/worker.py` JSON-RPC responses onto a dedicated OS pipe
     (`EVOAB_CODE_RPC_FD`), drain worker `stdout`/`stderr` in background threads,
     terminate full POSIX process groups on cancel/timeout, and strip service
