@@ -51,11 +51,3 @@ class AgentResult:
     trace_format: str | None = None
     traceback: str | None = None
     usage: dict[str, int] | None = None
-
-
-class AgentInterrupted(KeyboardInterrupt):
-    """Preserve a stopped agent's result while propagating interruption to its caller."""
-
-    def __init__(self, result: AgentResult):
-        super().__init__(result.error or "Agent interrupted")
-        self.result = result

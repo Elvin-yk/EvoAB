@@ -268,12 +268,14 @@ def _runs_launch(bench, args) -> None:
         method, saved_agent = preferred_choice(args.integration, settings.get("default_method"),
                                                settings.get("default_agent"))
         agent = agent or saved_agent
+    from evoab.recipe.schema import parse_assignment, parse_value
     params = {}
     for text in args.set or ():
-        name, sep, value = text.partition("=")
-        if not sep:
-            sys.exit(f"--set expects PATH=VALUE, got {text!r}")
-        params[name] = value
+        try:
+            name, raw_value = parse_assignment(text)
+        except ValueError as error:
+            sys.exit(str(error))
+        params[name] = parse_value(raw_value)
     payload = {
         "integration": args.integration,
         "profile": profile,
@@ -448,7 +450,7 @@ def _tasks(bench, args) -> None:
              t.get("max_steps") or "—", _clip(t.get("instruction") or "—", 70)] for t in tasks],
            ["TASK", *(["DIMENSION"] if dimensions else []), *(["ROBOT"] if embodiments else []),
             "MAX_STEPS", "INSTRUCTION"])
-    print(f"\nRun one:  evoab run --benchmark {args.benchmark} --task {tasks[0]['task']} --recipe action --model PRESET")
+    print(f"\nRun one:  evoab run --benchmark {args.benchmark} --task {tasks[0]['task']} --recipe agent --model PRESET")
 
 
 def _previews(benchmark: str) -> None:
@@ -536,7 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", help="Model preset (default: the last one launched)")
     p.add_argument("--effort", help="Reasoning effort (default: settings.default_effort or low)")
     p.add_argument("--method", help="Method id from `evoab methods list` (default: the last one launched)")
-    p.add_argument("--agent", help="Override the method's entry agent runtime (for example native or codex)")
+    p.add_argument("--agent", help="Override the method's entry agent runtime (for example native)")
     p.add_argument("--set", action="append", default=[], metavar="PATH=VALUE",
                    help="Override a recipe value by dotted path, e.g. --set 'roles.main.capabilities.gripper.options.chunk_horizon=[4,12]'")
     p.set_defaults(handler=_runs_launch)

@@ -306,9 +306,17 @@ class ObservationProxyService:
 
         if enhance_mode == "reply_snapshot":
             data = response.json()
-            if isinstance(data, dict) and isinstance(data.get("snapshot"), dict):
-                data["snapshot"] = self.enhance_snapshot(data["snapshot"], headers=headers)
-                return 200, _json_bytes(data), "application/json"
+            if isinstance(data, dict):
+                modified = False
+                if isinstance(data.get("snapshot"), dict):
+                    data["snapshot"] = self.enhance_snapshot(data["snapshot"], headers=headers)
+                    modified = True
+                nested = data.get("result")
+                if isinstance(nested, dict) and isinstance(nested.get("snapshot"), dict):
+                    nested["snapshot"] = self.enhance_snapshot(nested["snapshot"], headers=headers)
+                    modified = True
+                if modified:
+                    return 200, _json_bytes(data), "application/json"
             return response.status_code, response.content, media_type
 
         return response.status_code, response.content, media_type
@@ -366,6 +374,10 @@ def build_proxy_router(service: ObservationProxyService) -> APIRouter:
     async def snapshot(snapshot_id: str, request: Request):
         resolved_id = service.resolve_snapshot_alias(snapshot_id)
         return await _proxy(request, f"/snapshots/{resolved_id}", enhance_mode="snapshot")
+
+    @router.get("/samples")
+    async def samples(request: Request):
+        return await _proxy(request, "/samples")
 
     @router.get("/records")
     async def records(request: Request):
