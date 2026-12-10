@@ -144,21 +144,22 @@ class AsyncSink:
             if self._closed:
                 return
             self._closed = True
-        try:
-            if self._thread.is_alive():
-                while True:
+        if self._thread.is_alive():
+            while True:
+                try:
+                    self._queue.put_nowait(self._STOP)
+                    break
+                except queue.Full:
                     try:
-                        self._queue.put_nowait(self._STOP)
-                        break
-                    except queue.Full:
-                        try:
-                            self._queue.get_nowait()
-                            self._dropped += 1
-                        except queue.Empty:
-                            pass
-                self._thread.join(timeout=timeout_s)
-        finally:
-            self._sink.close()
+                        self._queue.get_nowait()
+                        self._dropped += 1
+                    except queue.Empty:
+                        pass
+            self._thread.join(timeout=timeout_s)
+        if self._thread.is_alive():
+            logger.warning("Telemetry drain thread did not stop within %.1fs; skipping sink close", timeout_s)
+            return
+        self._sink.close()
 
     def _drain(self) -> None:
         while True:

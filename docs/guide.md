@@ -568,11 +568,12 @@ joint trajectory for each accepted pose.
 
 On hardware with the stock R1 Lite link geometry, set
 `capsule_self_collision = true` in `[kinematics]` to enable the same capsule
-profile for `check_move_feasibility`. The calibrated URDF must provide the
-arm base, six moving links, and gripper body frames on each chain. A sampled
-overlap is reported with `self_collision`, the link pair, signed clearance,
-and the fraction of the failed waypoint segment. The hardware execution
-check continues to use its existing kinematic guards.
+profile for both `check_move_feasibility` and live `step_pose` execution. The
+calibrated URDF must provide the arm base, six moving links, and gripper body
+frames on each chain. A sampled overlap is reported with `self_collision`, the
+link pair, signed clearance, and the fraction of the failed waypoint segment;
+live `step_pose` rejects the step (`accepted=false`, `execution_outcome="none"`,
+`reason="self_collision"`) before publishing arm or gripper targets.
 
 
 ```bash

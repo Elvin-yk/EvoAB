@@ -772,6 +772,117 @@ assert "mujoco" not in sys.modules
         self.assertTrue(inner.closed)
         self.assertGreater(async_sink.errors, 0)
 
+        # 4) AsyncSink.close(timeout_s=...) skips inner.close() if drain thread is still blocked.
+        sink_entered = threading.Event()
+        sink_release = threading.Event()
+
+        class _HangingSink:
+            def __init__(self):
+                self.closed = False
+            def emit(self, _record):
+                sink_entered.set()
+                sink_release.wait(timeout=5.0)
+            def close(self):
+                self.closed = True
+
+        hanging = _HangingSink()
+        hanging_async = AsyncSink(hanging, capacity=2)
+        hanging_async.emit(MetricRecord(name="m", wall_ns=1, values={"v": 1}))
+        self.assertTrue(sink_entered.wait(timeout=2.0))
+        hanging_async.close(timeout_s=0.05)
+        self.assertFalse(hanging.closed)
+        sink_release.set()
+
+        # 5) _on_step skips superseded non-terminal live camera captures via shared helper.
+        capture_versions: list[int] = []
+        cap_entered = threading.Event()
+        cap_release = threading.Event()
+
+        def _capture_live(_cams):
+            if not capture_versions:
+                capture_versions.append(1)
+                cap_entered.set()
+                cap_release.wait(timeout=5.0)
+            else:
+                capture_versions.append(2)
+            return 0.0, {}
+
+        svc2 = EnvironmentService(_UnknownBackend(), info, artifacts)
+        self.addCleanup(svc2.close)
+        svc2._image_stride = None
+        svc2._info = svc2._info.model_copy(update={
+            "environment": svc2._info.environment.model_copy(update={"observation_interval_steps": 1})
+        })
+        svc2._capture_cameras = _capture_live
+        st1 = st.model_copy(update={"state_version": 1, "native_steps": 1, "ended": False})
+        st2 = st.model_copy(update={"state_version": 2, "native_steps": 2, "ended": False})
+        st3 = st.model_copy(update={"state_version": 3, "native_steps": 3, "ended": False})
+        svc2._on_step(st1)
+        self.assertTrue(cap_entered.wait(timeout=2.0))
+        svc2._on_step(st2)  # queued while v1 blocks; superseded by v3 before executing
+        svc2._on_step(st3)
+        cap_release.set()
+        svc2._snapshot_publisher.close(timeout_s=2.0)
+        self.assertEqual(len(capture_versions), 2)
+
+        # 6) R1LiteHardware.step_pose respects config.kinematics.capsule_self_collision (True vs False).
+        from types import SimpleNamespace
+        from evoab.embody.r1_lite.adapter import R1LiteHardware
+        from evoab.envs.protocol.contracts import PosePathFailure
+
+        for enabled in (True, False):
+            hw = object.__new__(R1LiteHardware)
+            hw.fault = None
+            hw.outcome = None
+            hw.steps = 0
+            hw.state_version = 0
+            hw.gripper_targets = {"left": 0.0, "right": 0.0}
+            hw._sent_grippers = {"left", "right"}
+            hw.config = SimpleNamespace(
+                allow_motion=True, max_episode_steps=10, max_step_m=0.1, max_step_rad=0.5,
+                workspace={}, frame_id="torso_link3",
+                kinematics=SimpleNamespace(capsule_self_collision=enabled),
+            )
+            p_cur = Pose(position=(0.2, 0.2, 0.3), quaternion=(1.0, 0.0, 0.0, 0.0))
+            hw.feedback = SimpleNamespace(
+                arms={
+                    "left": SimpleNamespace(pose=p_cur, joints=[0.0] * 6, gripper=0.0),
+                    "right": SimpleNamespace(pose=p_cur, joints=[0.0] * 6, gripper=0.0),
+                },
+            )
+            hw.validate_commands = lambda _cmds, _mode: None
+            hw._refresh_feedback = lambda: hw.feedback
+            hw._kinematics_seed = lambda _fb: np.zeros(12)
+            hw._state = lambda: EnvironmentState(
+                arms={"left": ArmState(control_pose=p_cur, joints=[0.0] * 6, gripper=0.0, gripper_command=0.0)},
+                state_version=hw.state_version, native_steps=hw.steps,
+            )
+            seen_flags: list[bool] = []
+
+            def _check_path(_wps, _seed, _poses, *, check_self_collision=True):
+                seen_flags.append(check_self_collision)
+                if check_self_collision:
+                    return PosePathFailure(
+                        arm="left", waypoint_index=0, reason="self_collision",
+                        collision_links=("l1", "l5"), collision_clearance_m=-0.01, segment_fraction=1.0,
+                    )
+                return None
+
+            hw._ik = SimpleNamespace(check_path=_check_path)
+            hw.transport = SimpleNamespace(request=Mock(return_value={"ok": True}))
+            hw._decode = lambda _raw: hw.feedback
+            rec = hw.step_pose(PoseCommand(arms={"left": ArmCommand(pose=p_cur, gripper=0.0)}))
+            self.assertEqual(seen_flags, [enabled])
+            step_calls = [c for c in hw.transport.request.call_args_list if c.args and c.args[0] == "step"]
+            if enabled:
+                self.assertFalse(rec.accepted)
+                self.assertEqual(rec.execution_outcome, "none")
+                self.assertEqual(rec.diagnostics["reason"], "self_collision")
+                self.assertEqual(step_calls, [])
+            else:
+                self.assertTrue(rec.accepted)
+                self.assertEqual(len(step_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
