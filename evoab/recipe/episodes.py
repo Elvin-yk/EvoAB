@@ -85,13 +85,14 @@ def build_sequence_summary(
             add_tool_timing(tools_by_name, tname, int(tinfo.get("calls") or 0),
                             tinfo.get("duration_s"), tinfo.get("queue_wait_s"))
     successes = sum(1 for ep in episode_records if ep.get("task_success") is True)
+    has_verdict = any(ep.get("task_success") is not None for ep in episode_records)
     return {
         "recipe": recipe_id,
         "repeat_budget": repeat_budget,
         "stop_on_success": stop_on_success,
         "episodes_run": len(episode_records),
         "success_count": successes,
-        "task_success": successes > 0,
+        "task_success": (successes > 0) if has_verdict else None,
         "started_at": started_at,
         "finished_at": finished_at,
         "sequence_elapsed_s": round(max(0.0, finished_at - started_at), 3),
@@ -151,15 +152,16 @@ def run_sequence(argv: list[str], args) -> int:
                 except OSError as error:
                     read_error = str(error)
                     print(f"[evoab] Could not read episode {index + 1} accounting: {error}", file=sys.stderr)
-            episode_records.append(summary or {
+            record = summary or {
                 "episode_index": index + 1, "run_id": ep_dir.name if ep_dir else None,
                 "run_dir": str(ep_dir) if ep_dir else None, "exit_code": code,
-                "task_success": True if code == 0 and not read_error else None, "steps": None,
+                "task_success": None, "steps": None,
                 "elapsed_s": round(max(0.0, time.time() - ep_started), 3),
                 "usage": empty_usage(), "usage_recorded": False, "usage_complete": False,
                 "timing": {}, **({"read_error": read_error} if read_error else {}),
-            })
-            if code == 0 and episodes.stop_on_success:
+            }
+            episode_records.append(record)
+            if code == 0 and record.get("task_success") is True and episodes.stop_on_success:
                 break
             if code not in (0, 1, 75):
                 # A crash or interruption is not a learning outcome; stop the sequence.
