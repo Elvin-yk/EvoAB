@@ -11,6 +11,33 @@
   overrides, contain `prompt.files` strictly inside the recipe's method
   directory, and validate benchmark setup profiles before creating setup records.
 
+- Fix pose-only capability gating, CLI `--set` parsing and custom image removal,
+  bounded tool-turn context, observation proxy routes/locking, workbench cache
+  thread-safety, dead code, and documentation drift:
+  - Declared `ArmControlCapabilities(commands=["pose"])` on LIBERO, CALVIN, and
+    custom Gym adapters so `joint_abs` is rejected at session assembly instead
+    of failing mid-episode.
+  - Parsed `evoab runs launch --set PATH=VALUE` with `parse_assignment` /
+    `parse_value` (fixing double JSON encoding of lists/booleans/numbers),
+    corrected the `evoab benchmarks tasks` hint to `--recipe agent`, removed
+    the stale `codex` runtime example, and enabled `evoab images rm` /
+    `benchmarks.uninstall` for custom benchmarks.
+  - Hardened `ToolTurnContext` (`evoab/agent/context/tool_turn.py`): prevent
+    same-version unmeasured snapshots from rolling back a live
+    `get_robot_status` reading, reset `max_measured_at` when `state_version`
+    advances, cap `located_objects` at 24 entries (LRU), and retain `turns` and
+    `steps` in `_compact_delegation_report`.
+  - Fixed `ObservationProxyService` (`evoab/envs/observation/toolpackage/`):
+    added `GET /samples` passthrough, enhanced nested `result.snapshot` on
+    `GET /requests/{request_id}`, detected JPEG/WebP/PNG MIME types for VLM
+    first-frame prompts, and added locks around lazy HTTP client initialization
+    in `Sam3Processor` and `FoundationPoseProcessor`.
+  - Closed gzip handles and added locks for mutable caches in
+    `evoab/apps/workbench/trace.py` and `evoab/apps/workbench/service.py`,
+    removed dead `AgentInterrupted` and `evoab/tools/selection.py`, and
+    reconciled `evoab/recipe/components.py`, `docs/guide.md` (`120 GiB`,
+    `mujoco==3.3.7`), `README.md`, and `docs/benchmarks.md`.
+
 - Harden multi-episode sequences, Docker deployment ownership and GPU mapping,
   experience promotion, and custom benchmark task IDs:
   - `run_sequence` (`evoab/recipe/episodes.py`) only triggers `stop_on_success`

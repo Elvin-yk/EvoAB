@@ -102,6 +102,14 @@ class _VLMPromptParseError(ValueError):
         self.usage_meta = usage_meta
 
 
+def _image_media_type(data: bytes) -> str:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
 def extract_prompts_by_vlm(
     instruction: str,
     config: AutoPromptConfig,
@@ -128,9 +136,10 @@ def extract_prompts_by_vlm(
     }]
     if config.include_first_frame and first_frame_png:
         b64 = base64.b64encode(first_frame_png).decode("ascii")
+        media_type = _image_media_type(first_frame_png)
         user_content.append({
             "type": "image_url",
-            "image_url": {"url": f"data:image/png;base64,{b64}"},
+            "image_url": {"url": f"data:{media_type};base64,{b64}"},
         })
 
     url = config.vlm_base_url.rstrip("/") + "/chat/completions"

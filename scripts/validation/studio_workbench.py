@@ -2522,6 +2522,69 @@ run().then(() => process.exit(0)).catch((err) => {
                 proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_runs_launch_set_parsing_custom_uninstall_and_pose_only_capabilities(self):
+        from evoab.apps.workbench import benchmarks as wb_benchmarks
+        from evoab.apps.workbench.cli import _runs_launch
+        from evoab.apps.workbench.launcher import LaunchRequest, _override_flags
+        from evoab.envs.protocol.contracts import ArmControlCapabilities, ArmDescription, EnvironmentDescription
+        from evoab.tools.gripper.chunks import REPRESENTATIONS
+
+        # 1) evoab runs launch --set parses YAML scalars/lists without double-encoding strings.
+        captured = {}
+        fake_bench = SimpleNamespace(
+            settings=lambda: {"default_model": "m1", "default_effort": "low", "default_method": "agent", "default_agent": "native"},
+            launch=lambda payload: (captured.update(payload) or {"short_id": "abcd1234", "launch_id": "l1"}),
+        )
+        cli_args = SimpleNamespace(
+            benchmark="libero", task="libero_spatial/t1", model=None, effort=None,
+            method=None, agent=None, instruction=None, verifier_model=None, json=True,
+            set=[
+                "roles.main.capabilities.gripper.options.chunk_horizon=[4,12]",
+                "inputs.depth=false",
+                "roles.main.capabilities.gripper.options.chunk_representation=delta_eef",
+            ],
+        )
+        with patch("builtins.print"):
+            _runs_launch(fake_bench, cli_args)
+        self.assertEqual(captured["params"]["roles.main.capabilities.gripper.options.chunk_horizon"], [4, 12])
+        self.assertIs(captured["params"]["inputs.depth"], False)
+        self.assertEqual(captured["params"]["roles.main.capabilities.gripper.options.chunk_representation"], "delta_eef")
+        flags = _override_flags(LaunchRequest("libero", "default", "t1", "m1", params=captured["params"]))
+        self.assertIn("--set=roles.main.capabilities.gripper.options.chunk_horizon=[4, 12]", flags)
+        self.assertIn("--set=inputs.depth=false", flags)
+
+        # 2) benchmarks.uninstall supports custom benchmarks (passing image_owner='custom-<profile>').
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "cache"
+            rt_root = cache / "custom-my_bench" / "v1"
+            rt_root.mkdir(parents=True)
+            fake_rt = wb_benchmarks.PreparedRuntime(
+                integration="custom", profile="my_bench", root=rt_root, prepared_at=1.0,
+                package_version="0.1", tasks={"t1": {}}, validation={}, python="docker://img#py",
+                recipe_digest="dig", native_root=None,
+            )
+            with patch.dict(os.environ, {"EVOAB_CONFIG_DIR": str(root / "cfg")}), \
+                 patch.object(wb_benchmarks, "cache_root", return_value=cache), \
+                 patch.object(wb_benchmarks, "preferred_runtimes", return_value={("custom", "my_bench"): fake_rt}), \
+                 patch("evoab.apps.workbench.runs.load_launches", return_value=[]), \
+                 patch("evoab.envs.docker.container.uninstall_runtime",
+                       return_value={"image": "evoab/custom-my-bench:env-1", "image_action": "removed", "records": ["runtime.json"]}) as mock_uninst:
+                out = wb_benchmarks.uninstall(root / "runs", "custom", "my_bench")
+            mock_uninst.assert_called_once()
+            self.assertEqual(mock_uninst.call_args.args[:2], (rt_root, "custom-my_bench"))
+            self.assertEqual(out["image_action"], "removed")
+
+        # 3) Pose-only ArmControlCapabilities cleanly rejects joint_abs at representation bind time.
+        pose_only_desc = EnvironmentDescription(
+            arms=[ArmDescription(name="arm", control_frame="world", grasp_site_description="tip",
+                                 rotation_radius_m=0.15, joint_names=["j1", "j2"],
+                                 control=ArmControlCapabilities(commands=["pose"]))],
+            cameras=[], control_frequency_hz=20.0, max_episode_steps=100,
+        )
+        with self.assertRaisesRegex(ValueError, "joint"):
+            REPRESENTATIONS["joint_abs"].bind(pose_only_desc)
+
 
 if __name__ == "__main__":
     unittest.main()

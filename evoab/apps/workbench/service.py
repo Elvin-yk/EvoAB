@@ -67,7 +67,18 @@ _admission = threading.RLock()
 class Workbench:
     def __init__(self, runs_root: Path | None = None):
         self.runs_root = Path(runs_root or default_runs_root()).expanduser()
+        self._run_dirs_lock = threading.RLock()
         self._run_dirs: dict[str, Path] = {}
+
+    def _run_dirs_snapshot(self) -> dict[str, Path]:
+        with self._run_dirs_lock:
+            return dict(self._run_dirs)
+
+    def _refresh_run_dirs(self) -> dict[str, Path]:
+        directories = run_directories(self.runs_root)
+        with self._run_dirs_lock:
+            self._run_dirs = directories
+            return dict(directories)
 
     # -- settings -------------------------------------------------------------
 
@@ -418,8 +429,7 @@ class Workbench:
 
     def runs(self, live=None) -> list[dict[str, Any]]:
         """All runs, newest first. ``live(monitor_id)`` may add live progress to running ones."""
-        directories = run_directories(self.runs_root)
-        self._run_dirs = directories
+        directories = self._refresh_run_dirs()
         items = scan_runs(self.runs_root, directories)
         task_cache: dict[tuple[str, str, str], dict[str, Any] | None] = {}
         for run in items:
@@ -498,10 +508,9 @@ class Workbench:
         run_id = run.get("id")
         if not run_id:
             return None, None
-        raw = self._run_dirs.get(run_id)
+        raw = self._run_dirs_snapshot().get(run_id)
         if raw is None:
-            self._run_dirs = run_directories(self.runs_root)
-            raw = self._run_dirs.get(run_id)
+            raw = self._refresh_run_dirs().get(run_id)
         if raw is None:
             return None, None
         root_resolved = self.runs_root.resolve()
@@ -632,7 +641,7 @@ class Workbench:
                     continue
 
         remove_archived_keys(self.runs_root, (run["key"], *(f"launch/{lid}" for lid in launch_ids)))
-        self._run_dirs = run_directories(self.runs_root)
+        self._refresh_run_dirs()
         return {
             "deleted": run["key"],
             "short_id": run["short_id"],
@@ -727,9 +736,9 @@ class Workbench:
     # -- trace ----------------------------------------------------------------
 
     def run_dir(self, run_id: str) -> Path:
-        if run_id not in self._run_dirs:
-            self._run_dirs = run_directories(self.runs_root)
-        path = self._run_dirs.get(run_id)
+        path = self._run_dirs_snapshot().get(run_id)
+        if path is None:
+            path = self._refresh_run_dirs().get(run_id)
         target = path.resolve() if path is not None else None
         if target is None or not target.is_relative_to(self.runs_root.resolve()) or not target.is_dir():
             raise NotFound("unknown run")
@@ -737,7 +746,7 @@ class Workbench:
 
     def trace(self, run_id: str) -> dict[str, Any]:
         run_dir = self.run_dir(run_id)
-        return trace.build_trace(run_dir, live=lambda: is_run_live(self.runs_root, run_dir, self._run_dirs))
+        return trace.build_trace(run_dir, live=lambda: is_run_live(self.runs_root, run_dir, self._run_dirs_snapshot()))
 
     def round(self, run_id: str, index: int) -> dict[str, Any]:
         """One model round, 0-based."""
@@ -746,7 +755,7 @@ class Workbench:
             return trace.round_detail(
                 run_dir,
                 index,
-                live=lambda: is_run_live(self.runs_root, run_dir, self._run_dirs),
+                live=lambda: is_run_live(self.runs_root, run_dir, self._run_dirs_snapshot()),
             )
         except IndexError as error:
             raise NotFound("unknown round") from error
