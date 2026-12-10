@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- R1 Lite hardware planned joint execution (`#112`):
+  - `PosePathIK.solve_path` returns the verified joint trajectory alongside any
+    failure so backends can retain checked plans without re-solving IK.
+  - Add capability-gated `planned_joint_execution` (`PlanCommand` and optional
+    `PosePathCheckReply.plan_id` / `PosePathCheckRequest.reaches_goal`).
+    Environments advertising `planned_joint_execution` expose `plan_id` on
+    `move`, return `plan_id` from feasible whole-path `check_move_feasibility`
+    calls, and preserve `plan_id` in `ToolTurnContext` working memory.
+  - Switch R1 Lite hardware (`evoab/embody/r1_lite/{adapter,ros2_worker,server}.py`)
+    to Galaxea joint position control (`/motion_target/target_joint_state_arm_{left,right}`
+    capped at `max_joint_vel_rad_s`, verifying `/moca_adapter/get_parameters`
+    has `end_effector_control` disabled): `check_move_feasibility` stores
+    verified joint trajectories per episode, `move(plan_id=...)` validates
+    kinematics, joint mode, episode ownership and start-joint tolerance before
+    dispatching with zero IK calls, and halts immediately on encoder tracking
+    divergence with `plan_id`, progress, reason, expected/measured joints and
+    `stop_confirmed`. Standalone `move` remains available in V1 over the same
+    joint control channel. Migration: run `moca_adapter` in default joint
+    control mode (`end_effector_control` disabled) and configure `[kinematics]`
+    in the R1 Lite hardware TOML before enabling motion.
+
 - Harden multi-episode sequences, Docker deployment ownership and GPU mapping,
   experience promotion, and custom benchmark task IDs:
   - `run_sequence` (`evoab/recipe/episodes.py`) only triggers `stop_on_success`

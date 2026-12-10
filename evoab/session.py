@@ -870,8 +870,18 @@ class Session:
     def _abort_active_work(self, reason: str = "interrupted") -> None:
         """Revoke code bridge admission and stop in-flight motion/code work without replaying receipts."""
         self._cancel_event.set()
-        if self._assembly is not None and self._assembly.code_tools is not None:
+        if self._assembly is None:
+            return
+        if self._assembly.code_tools is not None:
             self._assembly.code_tools.cancel(reason)
+        episode = getattr(self._assembly.integration_session, "episode", None)
+        env = getattr(episode, "env", None)
+        abort_motion = getattr(env, "abort_motion", None)
+        if abort_motion is not None:
+            try:
+                abort_motion(reason)
+            except Exception as error:  # noqa: BLE001 - best-effort out-of-band motion stop on cancel/timeout.
+                logger.warning("Could not signal environment motion abort (%s): %s", reason, error)
 
     def cancel(self) -> None:
         if self._closed:

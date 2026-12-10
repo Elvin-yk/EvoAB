@@ -17,6 +17,7 @@ LIVE_ROBOT_STATE = "live_robot_state"
 HOLD_CURRENT_POSE = "hold_current_pose"
 POSE_PATH_IK = "pose_path_ik"
 GRIPPER_PATH_CHECK = "gripper_path_check"
+PLANNED_JOINT_EXECUTION = "planned_joint_execution"
 BASE_MOTION = "base_motion"
 TORSO_MOTION = "torso_motion"
 INSTRUCTION_AWARE_FINISH = "instruction_aware_finish"
@@ -255,8 +256,17 @@ class PathCommand(Contract):
     min_duration_s: FiniteFloat = Field(default=0., ge=0)
 
 
-ActionCommand = Annotated[PoseCommand | JointCommand | NativeCommand | PathCommand | BaseCommand | TorsoCommand,
-                          Field(discriminator="kind")]
+class PlanCommand(Contract):
+    """Execute a verified joint trajectory stored by a prior path check."""
+
+    kind: Literal["plan"] = "plan"
+    plan_id: str = Field(min_length=1, max_length=128)
+
+
+ActionCommand = Annotated[
+    PoseCommand | JointCommand | NativeCommand | PathCommand | PlanCommand | BaseCommand | TorsoCommand,
+    Field(discriminator="kind"),
+]
 
 
 class StepReceipt(Contract):
@@ -301,17 +311,22 @@ class PosePathCheckRequest(Contract):
 
     waypoints: list[dict[str, Pose]] = Field(min_length=1, max_length=MAX_PATH_SEGMENTS)
     start: StateMeasurement
+    # False when nominal waypoint generation exhausted the step budget before reaching the goal.
+    reaches_goal: bool = True
 
 
 class GripperPathCheckRequest(PosePathCheckRequest):
     """Include explicit jaw targets in the robot's pose-path clearance check."""
 
     grippers: dict[str, Annotated[FiniteFloat, Field(ge=0, le=1)]] = Field(min_length=1)
+    closing_arms: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def named_arms(self):
         if any(not self.grippers.keys() <= waypoint.keys() for waypoint in self.waypoints):
             raise ValueError("Grippers must name arms in each waypoint")
+        if not set(self.closing_arms) <= self.grippers.keys():
+            raise ValueError("closing_arms must name arms in grippers")
         return self
 
 
@@ -351,6 +366,13 @@ class PosePathCheckReply(Contract):
     state_version: int = Field(ge=0, strict=True)
     solved_waypoints: int = Field(ge=0, strict=True)
     failure: PosePathFailure | BodyPathFailure | None = None
+    plan_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def plan_only_without_failure(self):
+        if self.failure is not None and self.plan_id is not None:
+            raise ValueError("A failed path check must not return an executable plan_id")
+        return self
 
 
 class GoalRegionRequest(Contract):
@@ -384,6 +406,11 @@ class FinishRequest(Contract):
     reason: str = Field(min_length=1)
     status: Literal["success", "failure", "give_up"] | None = None
     instruction: str | None = None
+
+
+class AbortRequest(Contract):
+    episode_id: str = Field(min_length=1)
+    reason: str = Field(default="cancelled", min_length=1)
 
 
 class RequestIdentity(Contract):

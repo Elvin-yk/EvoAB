@@ -28,6 +28,7 @@ class RosProcess:
             str(python), str(Path(__file__).with_name("ros2_worker.py")),
             "--camera-topics", json.dumps(topics), "--period", str(config.control_period_s),
             "--timeout", str(config.feedback_timeout_s), "--max-age", str(config.feedback_max_age_s),
+            "--max-joint-vel", str(config.max_joint_vel_rad_s),
         ]
         if motion:
             command.append("--motion")
@@ -123,8 +124,15 @@ def main():
         adapter = factory()
         try:
             snapshot = adapter.capture()
-            print(json.dumps({"state": snapshot.state, "camera_shapes": {
-                name: [*frame.dimensions, 3] for name, frame in snapshot.cameras.items()}}))
+            report = {
+                "state": snapshot.state,
+                "camera_shapes": {name: [*frame.dimensions, 3] for name, frame in snapshot.cameras.items()},
+            }
+            try:
+                report["control_mode"] = adapter.transport.request("control_mode")
+            except (RuntimeError, ValueError, OSError) as error:
+                report["control_mode_error"] = str(error)
+            print(json.dumps(report))
         finally:
             adapter.close()
         return

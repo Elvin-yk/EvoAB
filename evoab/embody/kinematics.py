@@ -207,32 +207,48 @@ class PosePathIK:
         seed = self.seed_from_joints(joints)
         return self.check_path(waypoints, seed, self.poses(seed))
 
-    def check_path(self, waypoints: list[dict[str, Pose]], seed: np.ndarray,
-                   start_poses: dict[str, Pose], *, check_self_collision: bool = True) -> PosePathFailure | None:
+    def solve_path(
+        self,
+        waypoints: list[dict[str, Pose]],
+        seed: np.ndarray,
+        start_poses: dict[str, Pose],
+        *,
+        check_self_collision: bool = True,
+    ) -> tuple[list[dict[str, list[float]]], PosePathFailure | None]:
+        """Solve every waypoint along a pose path and return the verified joint trajectory."""
         previous = start_poses
+        trajectory: list[dict[str, list[float]]] = []
         for index, waypoint in enumerate(waypoints):
             if waypoint.keys() != self.arms.keys():
                 raise RequestRejected("Each pose waypoint must include all configured arms")
             next_seed = seed.copy()
+            solved_waypoint: dict[str, list[float]] = {}
             for side, arm in self.arms.items():
                 target = None if same_pose(waypoint[side], previous[side]) else waypoint[side]
                 joints = self.solve(side, target, seed=seed, waypoint_index=index)
                 if isinstance(joints, PosePathFailure):
-                    return joints
+                    return trajectory, joints
                 next_seed[arm.qpos] = joints
+                solved_waypoint[side] = joints.tolist()
             if check_self_collision:
                 for side, guard in self.capsule_guards.items():
                     indices = self.arms[side].qpos
                     contact = guard.check_segment(seed[indices], next_seed[indices])
                     if contact is not None:
-                        return PosePathFailure(
+                        return trajectory, PosePathFailure(
                             arm=side, waypoint_index=index, reason="self_collision",
                             collision_links=contact.links, collision_clearance_m=contact.clearance_m,
                             segment_fraction=contact.segment_fraction,
                         )
+            trajectory.append(solved_waypoint)
             seed = next_seed
             previous = waypoint
-        return None
+        return trajectory, None
+
+    def check_path(self, waypoints: list[dict[str, Pose]], seed: np.ndarray,
+                   start_poses: dict[str, Pose], *, check_self_collision: bool = True) -> PosePathFailure | None:
+        _, failure = self.solve_path(waypoints, seed, start_poses, check_self_collision=check_self_collision)
+        return failure
 
 
 def _urdf_vector(element: ET.Element | None, attribute: str, default: str) -> np.ndarray:
