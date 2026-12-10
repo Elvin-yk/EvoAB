@@ -835,13 +835,26 @@ class UniformRobotRuntimeTests(unittest.TestCase):
                 follower.stop()
 
     def test_uniform_runtime_forwards_measured_held_joints_to_kinematics(self):
+        import math
         from evoab.embody.openarm.kinematics import OpenArmDualKinematics
+        from evoab.embody.openarm.self_collision import openarm_finger_joint_state
         from evoab.envs.protocol.contracts import PosePathCheckRequest, RequestRejected
+
+        # OpenArm URDF finger signs: left in [0, +pi/4], right in [-pi/4, 0].
+        open_urdf = openarm_finger_joint_state({"left": 1.0, "right": 1.0})
+        self.assertAlmostEqual(open_urdf["openarm_left_finger_joint1"], math.pi / 4.0, places=6)
+        self.assertAlmostEqual(open_urdf["openarm_right_finger_joint1"], -math.pi / 4.0, places=6)
+        closed_urdf = openarm_finger_joint_state({"left": 0.0, "right": 0.0})
+        self.assertEqual(closed_urdf, {"openarm_left_finger_joint1": 0.0, "openarm_right_finger_joint1": 0.0})
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             stage = root / "stage"
             follower = MockDoraFollower(stage, bus_healthy=True)
+            # Both motors report gripper_open_rad (-pi/4) -> normalized opening 1.0 -> URDF left=+pi/4, right=-pi/4.
+            follower.positions["left"][7] = follower.targets["left"][7] = -math.pi / 4.0
+            follower.positions["right"][7] = follower.targets["right"][7] = -math.pi / 4.0
+            follower._write_status()
             follower.start()
             try:
                 driver = OpenArmDoraDriver(OpenArmDoraConfig(stage_dir=stage))
@@ -861,8 +874,8 @@ class UniformRobotRuntimeTests(unittest.TestCase):
                         adapter.check_pose_path(PosePathCheckRequest(start=meas, waypoints=[waypoint]))
                     )
                     self.assertIsInstance(kin.last_held_joints, dict)
-                    self.assertIn("openarm_left_finger_joint1", kin.last_held_joints)
-                    self.assertIn("openarm_right_finger_joint1", kin.last_held_joints)
+                    self.assertAlmostEqual(kin.last_held_joints["openarm_left_finger_joint1"], math.pi / 4.0, places=5)
+                    self.assertAlmostEqual(kin.last_held_joints["openarm_right_finger_joint1"], -math.pi / 4.0, places=5)
                 finally:
                     adapter.close()
             finally:

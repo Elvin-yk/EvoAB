@@ -11,10 +11,29 @@ from evoab.embody.convex_hull import CheckConvexHullCollision
 
 OPENARM_SIDES: tuple[str, str] = ("left", "right")
 OPENARM_ARM_JOINTS = 7
+OPENARM_FINGER_OPEN_RAD = math.pi / 4.0
 OPENARM_FINGER_JOINTS: tuple[str, str] = (
     "openarm_left_finger_joint1",
     "openarm_right_finger_joint1",
 )
+
+
+def openarm_finger_joint_state(openings: Mapping[str, float]) -> dict[str, float]:
+    """Convert normalized ``[0, 1]`` gripper openings to URDF finger joint angles.
+
+    ``openarm.npz`` defines ``openarm_left_finger_joint1`` over ``[0, +pi/4]`` and
+    ``openarm_right_finger_joint1`` over ``[-pi/4, 0]`` (0 = closed, magnitude pi/4 = open).
+    """
+    state: dict[str, float] = {}
+    for side, raw in openings.items():
+        if side not in OPENARM_SIDES:
+            raise ValueError(f"OpenArm side must be 'left' or 'right', got {side!r}")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            raise ValueError(f"OpenArm {side} gripper opening must be finite, got {raw!r}")
+        opening = max(0.0, min(1.0, float(raw)))
+        sign = 1.0 if side == "left" else -1.0
+        state[f"openarm_{side}_finger_joint1"] = sign * opening * OPENARM_FINGER_OPEN_RAD
+    return state
 
 
 def openarm_arm_joint_names(side: str) -> tuple[str, ...]:
