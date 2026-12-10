@@ -285,7 +285,13 @@ class PreparedEpisodeSession:
                 self.result = EpisodeOutcome(success=None, accepted=False, retryable=True,
                     failure_category="execution_uncertain", metadata={"execution_uncertain": True})
             else:
-                reason = "agent_error" if error else getattr(agent_result, "stop_reason", None) or ("session_finished" if agent_result is None else "agent_stopped_early")
+                stop_reason = getattr(agent_result, "stop_reason", None)
+                if stop_reason and stop_reason != "error":
+                    reason = stop_reason
+                elif error:
+                    reason = "agent_error"
+                else:
+                    reason = "session_finished" if agent_result is None else "agent_stopped_early"
                 outcome = episode.finalize(reason=reason)
                 metadata = dict(outcome)
                 if episode.storage_errors:

@@ -1531,6 +1531,97 @@ class RuntimeAbortAndReplanningRegressions(unittest.TestCase):
             finally:
                 code_tools.close()
 
+    def test_pr149_review_timeout_category_worker_crash_fd_cleanup_and_hybrid_uncertain(self):
+        import os
+        import time
+        from evoab.agent.contracts import AgentResult
+        from evoab.envs.prepared_episode import PreparedEpisodeSession
+        from evoab.tools.code.provider import CodeTools, RUN_CODE
+        from evoab.tools.hybrid.provider import HybridTools
+
+        # 1) PreparedEpisodeSession.finalize preserves stop_reason='timeout' over 'agent_error'.
+        prep = object.__new__(PreparedEpisodeSession)
+        prep.result = None
+        prep.episode = SimpleNamespace(
+            env=SimpleNamespace(uncertain=False),
+            task_success=False,
+            storage_errors={},
+            finalize=lambda *, reason: {"reason": reason, "task_success": False},
+        )
+        outcome = prep.finalize(
+            agent_result=AgentResult(success=False, error="Episode timeout budget exhausted", stop_reason="timeout"),
+            error=None,
+        )
+        self.assertEqual(outcome.failure_category, "timeout")
+        self.assertEqual(outcome.metadata["reason"], "timeout")
+
+        # 2) Worker crash (os._exit(1)) marks execution_uncertain=True and ActionOutcome(executed="unknown", stopped=None).
+        # 3) Non-inheritable EVOAB_CODE_RPC_FD + post-exit killpg: background child spawned via os.system
+        #    neither hangs execute() nor survives after worker exit/crash.
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            ct = CodeTools(workspace_dir=Path(tmp) / "scratch", image_dir=Path(tmp) / "images")
+            try:
+                t0 = time.monotonic()
+                res = ct.run_code(
+                    code=(
+                        "import os, subprocess, sys\n"
+                        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+                        "os._exit(1)\n"
+                    ),
+                    timeout_s=5.0,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 3.0, f"execute() hung waiting on inherited RPC FD ({elapsed:.2f}s)")
+                self.assertFalse(res.success)
+                self.assertTrue(res.extra.get("execution_uncertain"))
+                self.assertEqual(res.action.executed, "unknown")
+                self.assertIsNone(res.action.stopped)
+                if pid_file.is_file():
+                    child_pid = int(pid_file.read_text().strip())
+                    # Give kernel a brief moment to reap the SIGKILLed process group member.
+                    alive = True
+                    for _ in range(20):
+                        try:
+                            os.kill(child_pid, 0)
+                            time.sleep(0.05)
+                        except ProcessLookupError:
+                            alive = False
+                            break
+                    self.assertFalse(alive, f"orphaned child process {child_pid} survived worker exit")
+            finally:
+                ct.close()
+
+        # 4) HybridTools.actor_act with execution_uncertain=True and error=None reports success=False.
+        fake_episode = SimpleNamespace(
+            latest_snapshot=None,
+            description=SimpleNamespace(environment=SimpleNamespace(cameras=[])),
+            state=SimpleNamespace(model_dump=lambda mode="json": {"step": 0, "arms": {}, "metadata": {}}),
+            artifact_mirror=None,
+            env=None,
+        )
+        ht = HybridTools(fake_episode, actor=object(), binding=object(), reviewer=None)
+        ht.runner = SimpleNamespace(
+            run=lambda **_: {
+                "chunks": [],
+                "acknowledged_commands": 1,
+                "execution_uncertain": True,
+                "execution_started": True,
+                "executed_actions": 1,
+                "chunks_executed": 1,
+                "duration_s": 0.01,
+                "stop_reason": "uncertain",
+                "error": None,
+                "error_stage": None,
+                "artifact_error": None,
+            }
+        )
+        out = ht.actor_act(instruction="x", active_groups=["arm"])
+        self.assertFalse(out.success)
+        self.assertEqual(out.action.executed, "unknown")
+        self.assertIsNone(out.action.stopped)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 from evoab.agent.context.prompt import PromptContribution
@@ -316,22 +317,41 @@ class _PersistentWorker:
                 proc.wait(timeout=min(0.4, timeout_s))
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
-        if proc.poll() is None:
+        if os.name == "posix":
             try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGTERM)
-                else:
-                    proc.terminate()
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                try:
+                    os.killpg(proc.pid, 0)
+                    time.sleep(min(0.05, timeout_s))
+                except OSError:
+                    pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        elif proc.poll() is None:
+            try:
+                proc.terminate()
             except OSError:
                 pass
             try:
                 proc.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 try:
-                    if os.name == "posix":
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        proc.kill()
+                    proc.kill()
                     proc.wait(timeout=1.0)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
@@ -420,6 +440,7 @@ class _PersistentWorker:
                     ),
                     "traceback": "",
                     "defined_names": [],
+                    "execution_uncertain": True,
                     **({"cancelled": True} if was_cancelled else {}),
                 }
             try:

@@ -72,7 +72,12 @@ def main() -> int:
 
     rpc_in = sys.stdin
     rpc_fd_raw = os.environ.pop("EVOAB_CODE_RPC_FD", None)
-    rpc_out = os.fdopen(int(rpc_fd_raw), "w", encoding="utf-8") if rpc_fd_raw else sys.stdout
+    if rpc_fd_raw:
+        rpc_fd = int(rpc_fd_raw)
+        os.set_inheritable(rpc_fd, False)
+        rpc_out = os.fdopen(rpc_fd, "w", encoding="utf-8")
+    else:
+        rpc_out = sys.stdout
     try:
         for raw in rpc_in:
             raw = raw.strip()

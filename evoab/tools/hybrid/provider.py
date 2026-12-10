@@ -121,7 +121,7 @@ class HybridTools(ToolProvider):
         if no_execution:
             extra["no_execution"] = True
         return ToolOutput(
-            success=summary["error"] is None,
+            success=succeeded,
             error=summary["error"],
             extra=extra,
             images=images,
