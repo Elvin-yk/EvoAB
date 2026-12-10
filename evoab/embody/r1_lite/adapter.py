@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import hashlib
 import math
 import re
+import threading
 from typing import Literal, Protocol
 from uuid import uuid4
 
@@ -135,6 +136,7 @@ class StoredJointPlan:
     start_joints: dict[str, tuple[float, ...]]
     waypoints: tuple[dict[str, tuple[float, ...]], ...]
     grippers: dict[str, float]
+    closing_arms: tuple[str, ...]
     held_arms: tuple[str, ...]
     moving_arms: tuple[str, ...]
 
@@ -190,6 +192,8 @@ class R1LiteHardware:
         self._plan_seq = 0
         self._plans: OrderedDict[str, StoredJointPlan] = OrderedDict()
         self._consumed_plans: set[str] = set()
+        self._abort_event = threading.Event()
+        self._abort_reason: str | None = None
         self._ik: PosePathIK | None = None
         self.description = robot_description(
             frame=config.frame_id, period_s=config.control_period_s, max_steps=config.max_episode_steps,
@@ -227,8 +231,21 @@ class R1LiteHardware:
             raise ValueError("SDK feedback is missing an arm or uses an unexpected frame")
         return feedback
 
-    def _read(self, *, cameras: list[str] | None = None, fresh: bool = False) -> Feedback:
-        return self._decode(self.transport.request("read", cameras=cameras or [], fresh=fresh))
+    def abort_motion(self, reason: str = "cancelled") -> None:
+        self._abort_reason = reason
+        self._abort_event.set()
+
+    def _read(
+        self,
+        *,
+        cameras: list[str] | None = None,
+        fresh: bool = False,
+        min_wait_s: float = 0.0,
+    ) -> Feedback:
+        payload: dict[str, object] = {"cameras": cameras or [], "fresh": fresh}
+        if min_wait_s > 0.0:
+            payload["min_wait_s"] = float(min_wait_s)
+        return self._decode(self.transport.request("read", **payload))
 
     def _state(self, feedback: Feedback | None = None) -> EnvironmentState:
         return EnvironmentState(
@@ -328,21 +345,42 @@ class R1LiteHardware:
             previous = target
         return ticks
 
-    def _confirm_stopped(self, reference: Feedback) -> tuple[bool, Feedback | None]:
+    def _hold_at_measured(self, reference: Feedback) -> Feedback | None:
+        """Publish a joint hold target at measured angles so moca_adapter drops any divergent target."""
+        hold_payload = {
+            side: {
+                "joints": list(reference.arms[side].joints),
+                "gripper": self.gripper_targets[side],
+                "send_gripper": False,
+            }
+            for side in ARMS
+        }
         try:
-            confirmed = self._read(fresh=True)
+            return self._decode(self.transport.request(
+                "step", targets=hold_payload, max_joint_vel_rad_s=self.config.max_joint_vel_rad_s,
+            ))
+        except (DispatchRefused, RuntimeError, ValueError, OSError):
+            return None
+
+    def _confirm_stopped(self, reference: Feedback, *, hold: bool = False) -> tuple[bool, Feedback | None]:
+        baseline = reference
+        if hold:
+            held = self._hold_at_measured(reference)
+            if held is not None:
+                baseline = held
+        try:
+            confirmed = self._read(fresh=True, min_wait_s=self.config.control_period_s)
         except (RuntimeError, ValueError, OSError):
-            return False, None
+            return False, baseline if hold and baseline is not reference else None
         position_settled = all(
             abs(a - b) <= self.config.stop_position_tolerance_rad
             for side in ARMS
-            for a, b in zip(reference.arms[side].joints, confirmed.arms[side].joints, strict=True)
+            for a, b in zip(baseline.arms[side].joints, confirmed.arms[side].joints, strict=True)
         )
         velocity_settled = all(
-            abs(v) <= self.config.stop_velocity_tolerance_rad_s
+            confirmed.arms[side].joint_velocities is not None
+            and all(abs(v) <= self.config.stop_velocity_tolerance_rad_s for v in confirmed.arms[side].joint_velocities)
             for side in ARMS
-            if confirmed.arms[side].joint_velocities is not None
-            for v in confirmed.arms[side].joint_velocities
         )
         return position_settled and velocity_settled, confirmed
 
@@ -379,6 +417,7 @@ class R1LiteHardware:
         )
         moving_arms = tuple(side for side in ARMS if side not in held_arms)
         grippers = dict(request.grippers) if isinstance(request, GripperPathCheckRequest) else {}
+        closing_arms = tuple(request.closing_arms) if isinstance(request, GripperPathCheckRequest) else ()
         plan_id = self._new_plan_id()
         self._store_plan(StoredJointPlan(
             plan_id=plan_id,
@@ -387,6 +426,7 @@ class R1LiteHardware:
             start_joints={side: tuple(feedback.arms[side].joints) for side in ARMS},
             waypoints=tuple({side: tuple(step[side]) for side in ARMS} for step in trajectory),
             grippers=grippers,
+            closing_arms=closing_arms,
             held_arms=held_arms,
             moving_arms=moving_arms,
         ))
@@ -475,6 +515,49 @@ class R1LiteHardware:
         waypoints_completed = 0
 
         for tick in ticks:
+            if self._abort_event.is_set():
+                abort_reason = self._abort_reason or "cancelled"
+                if steps_executed == 0:
+                    return self._refused_plan(
+                        plan.plan_id, "motion_aborted",
+                        f"Planned trajectory aborted before dispatch ({abort_reason})",
+                        total_waypoints=total_waypoints, total_steps=total_steps,
+                    )
+                stop_confirmed, confirmed = self._confirm_stopped(self.feedback, hold=True)
+                post_stop_joints = None
+                if confirmed is not None:
+                    self.feedback = confirmed
+                    post_stop_joints = {side: list(confirmed.arms[side].joints) for side in ARMS}
+                diagnostics = {
+                    "plan_id": plan.plan_id,
+                    "reason": "motion_aborted",
+                    "message": (
+                        f"Aborted plan {plan.plan_id} before waypoint {tick.waypoint_index} ({abort_reason})"
+                    ),
+                    "waypoints_completed": waypoints_completed,
+                    "total_waypoints": total_waypoints,
+                    "stopped_waypoint_index": tick.waypoint_index,
+                    "steps_executed": steps_executed,
+                    "total_steps": total_steps,
+                    "expected_joints": {side: list(tick.joints[side]) for side in ARMS},
+                    "measured_joints": {side: list(self.feedback.arms[side].joints) for side in ARMS},
+                    "stop_confirmed": stop_confirmed,
+                    "held_arms": list(plan.held_arms),
+                    "moving_arms": list(plan.moving_arms),
+                    "grippers": dict(plan.grippers),
+                    "closing_arms": list(plan.closing_arms),
+                    "control_channel": "joint_position",
+                    "max_joint_vel_rad_s": self.config.max_joint_vel_rad_s,
+                }
+                if post_stop_joints is not None:
+                    diagnostics["post_stop_joints"] = post_stop_joints
+                return StepReceipt(
+                    accepted=False,
+                    state=self._state(),
+                    execution_outcome="partial",
+                    stop_confirmed=stop_confirmed,
+                    diagnostics=diagnostics,
+                )
             payload = {}
             for side in ARMS:
                 if side in plan.grippers:
@@ -524,6 +607,7 @@ class R1LiteHardware:
                         "held_arms": list(plan.held_arms),
                         "moving_arms": list(plan.moving_arms),
                         "grippers": dict(plan.grippers),
+                        "closing_arms": list(plan.closing_arms),
                     },
                 )
             except (RuntimeError, ValueError, OSError) as error:
@@ -549,6 +633,7 @@ class R1LiteHardware:
                         "held_arms": list(plan.held_arms),
                         "moving_arms": list(plan.moving_arms),
                         "grippers": dict(plan.grippers),
+                        "closing_arms": list(plan.closing_arms),
                     },
                 )
 
@@ -564,7 +649,7 @@ class R1LiteHardware:
             divergence = _joint_deviation(measured_joints, expected_joints, self.config.joint_tracking_tolerance_rad)
             if divergence is not None:
                 arm, indices, max_error = divergence
-                stop_confirmed, confirmed = self._confirm_stopped(feedback)
+                stop_confirmed, confirmed = self._confirm_stopped(feedback, hold=True)
                 post_stop_joints = None
                 if confirmed is not None:
                     self.feedback = confirmed
@@ -592,6 +677,7 @@ class R1LiteHardware:
                     "held_arms": list(plan.held_arms),
                     "moving_arms": list(plan.moving_arms),
                     "grippers": dict(plan.grippers),
+                    "closing_arms": list(plan.closing_arms),
                     "control_channel": "joint_position",
                     "max_joint_vel_rad_s": self.config.max_joint_vel_rad_s,
                 }
@@ -613,6 +699,50 @@ class R1LiteHardware:
             self.feedback = confirmed
         final_expected = {side: list(plan.waypoints[-1][side]) for side in ARMS}
         final_measured = {side: list(self.feedback.arms[side].joints) for side in ARMS}
+        final_drift = _joint_deviation(final_measured, final_expected, self.config.joint_tracking_tolerance_rad)
+        if final_drift is not None or not stop_confirmed:
+            diagnostics = {
+                "plan_id": plan.plan_id,
+                "sdk_feedback": "post_dispatch",
+                "control_channel": "joint_position",
+                "max_joint_vel_rad_s": self.config.max_joint_vel_rad_s,
+                "waypoints_completed": waypoints_completed,
+                "total_waypoints": total_waypoints,
+                "steps_executed": steps_executed,
+                "total_steps": total_steps,
+                "expected_joints": final_expected,
+                "measured_joints": final_measured,
+                "stop_confirmed": stop_confirmed,
+                "held_arms": list(plan.held_arms),
+                "moving_arms": list(plan.moving_arms),
+                "grippers": dict(plan.grippers),
+                "closing_arms": list(plan.closing_arms),
+                "joint_tracking_tolerance_rad": self.config.joint_tracking_tolerance_rad,
+            }
+            if final_drift is not None:
+                arm, indices, max_error = final_drift
+                diagnostics.update(
+                    reason="joint_tracking_diverged",
+                    message=(
+                        f"Final joints after plan {plan.plan_id} deviated on {arm} arm by {max_error:.4f} rad "
+                        f"(limit {self.config.joint_tracking_tolerance_rad:.4f} rad)"
+                    ),
+                    diverged_arm=arm,
+                    exceeded_joint_indices=indices,
+                    max_joint_error_rad=max_error,
+                )
+            else:
+                diagnostics.update(
+                    reason="stop_unconfirmed",
+                    message=f"Could not confirm arm stop after completing plan {plan.plan_id}",
+                )
+            return StepReceipt(
+                accepted=False,
+                state=self._state(),
+                execution_outcome="partial",
+                stop_confirmed=stop_confirmed,
+                diagnostics=diagnostics,
+            )
         return StepReceipt(
             accepted=True,
             state=self._state(),
@@ -632,6 +762,7 @@ class R1LiteHardware:
                 "held_arms": list(plan.held_arms),
                 "moving_arms": list(plan.moving_arms),
                 "grippers": dict(plan.grippers),
+                "closing_arms": list(plan.closing_arms),
             },
         )
 
@@ -799,6 +930,7 @@ class R1LiteHardware:
         return dict(self.outcome)
 
     def close(self) -> None:
+        self.abort_motion("close")
         try:
             if self.camera_transport is not None:
                 self.camera_transport.close()

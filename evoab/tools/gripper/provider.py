@@ -478,6 +478,7 @@ class GripperTools(ToolProvider):
             stop_reason = "tracking_interrupted"
         metadata = self.episode.description.environment.metadata
         grippers = diag.get("grippers") or {}
+        closing_arms = set(diag.get("closing_arms") or ())
         arms_feedback = {}
         opening_results = []
         unmeasured = False
@@ -488,14 +489,20 @@ class GripperTools(ToolProvider):
             tracker = opening_tracker(target_opening, name, metadata)
             if tracker is None:
                 unmeasured = True
-                arms_feedback[name] = {"opening_reached": None, "opening_status": "unavailable"}
+                item = {"opening_reached": None, "opening_status": "unavailable"}
+                if name in closing_arms:
+                    item["closing_command"] = True
+                arms_feedback[name] = item
             else:
                 tracker.update(reply.state_before.arms[name])
                 tracker.update(arm_state, advanced=not refused)
                 item = tracker.feedback()
                 if item["opening_status"] == "pending":
                     item["opening_status"] = "not_reached"
-                opening_results.append(item["opening_reached"])
+                if name in closing_arms:
+                    item["closing_command"] = True
+                else:
+                    opening_results.append(item["opening_reached"])
                 arms_feedback[name] = item
         targets_reached = (
             False if not accepted or False in opening_results else
@@ -607,9 +614,10 @@ class GripperTools(ToolProvider):
             waypoints, reaches_goal = nominal_pose_path(self.episode.description.environment, start.state, request)
             grippers = (request.grippers if isinstance(request, StationaryRequest) else
                         {target.arm: target.gripper for target in request.targets if target.gripper is not None})
+            closing_arms = sorted(arm for arm in getattr(request, "closing_arms", ()) if arm in grippers)
             if grippers and GRIPPER_PATH_CHECK in self.episode.description.capabilities:
                 path = GripperPathCheckRequest(waypoints=waypoints, start=start, grippers=grippers,
-                                               reaches_goal=reaches_goal)
+                                               closing_arms=closing_arms, reaches_goal=reaches_goal)
             else:
                 path = PosePathCheckRequest(waypoints=waypoints, start=start, reaches_goal=reaches_goal)
         result = self.episode.env.check_pose_path(path)

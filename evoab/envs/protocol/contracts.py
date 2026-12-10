@@ -319,11 +319,14 @@ class GripperPathCheckRequest(PosePathCheckRequest):
     """Include explicit jaw targets in the robot's pose-path clearance check."""
 
     grippers: dict[str, Annotated[FiniteFloat, Field(ge=0, le=1)]] = Field(min_length=1)
+    closing_arms: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def named_arms(self):
         if any(not self.grippers.keys() <= waypoint.keys() for waypoint in self.waypoints):
             raise ValueError("Grippers must name arms in each waypoint")
+        if not set(self.closing_arms) <= self.grippers.keys():
+            raise ValueError("closing_arms must name arms in grippers")
         return self
 
 

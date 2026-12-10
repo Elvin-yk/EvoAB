@@ -203,7 +203,11 @@ class SDK:
         try:
             op = request["operation"]
             if op == "read":
-                after = self.node.get_clock().now().nanoseconds if request.get("fresh") else 0
+                min_wait_s = max(0.0, float(request.get("min_wait_s") or 0.0))
+                if request.get("fresh") or min_wait_s > 0.0:
+                    after = self.node.get_clock().now().nanoseconds + int(min_wait_s * 1e9)
+                else:
+                    after = 0
                 data = self.read(request["cameras"], after=after)
             elif op == "read_cameras":
                 data = self.read_cameras(request["cameras"])

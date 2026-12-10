@@ -657,11 +657,12 @@ class _MockGalaxeaTransport:
         self.seed = seed.copy()
         self.frame_id = frame_id
         self.gripper_mm = {"left": 80.0, "right": 80.0}
-        self.joint_velocities = {"left": [0.0] * 6, "right": [0.0] * 6}
+        self.joint_velocities: dict[str, list[float] | None] = {"left": [0.0] * 6, "right": [0.0] * 6}
         self.pose_offsets: dict[str, np.ndarray] = {}
         self.joint_control_ready = True
         self.submissions: list[dict] = []
         self.reads: list[bool] = []
+        self.read_payloads: list[dict] = []
         self.step_hook = None
         self.read_hook = None
         self._now = 100.0
@@ -687,6 +688,7 @@ class _MockGalaxeaTransport:
                 self.step_hook(len(self.submissions), payload, self)
         elif operation == "read":
             self.reads.append(bool(payload.get("fresh", False)))
+            self.read_payloads.append(dict(payload))
             if self.read_hook is not None:
                 self.read_hook(len(self.reads), bool(payload.get("fresh", False)), self)
         else:
@@ -698,12 +700,13 @@ class _MockGalaxeaTransport:
             if side in self.pose_offsets:
                 pose = Pose(position=tuple(np.asarray(pose.position) + self.pose_offsets[side]),
                             quaternion=pose.quaternion)
+            vel = self.joint_velocities[side]
             arms[side] = {
                 "pose": pose.model_dump(),
                 "frame_id": self.frame_id,
                 "joints": self.seed[self.kin.arms[side].qpos].tolist(),
                 "gripper_mm": self.gripper_mm[side],
-                "joint_velocities": list(self.joint_velocities[side]),
+                "joint_velocities": list(vel) if vel is not None else None,
             }
         return {"captured_at": self._now, "arms": arms}
 
@@ -1035,8 +1038,14 @@ class R1LitePlannedJointExecutionChecks(unittest.TestCase):
 
                 out = tools.move(plan_id=plan_id)
                 fb = out.extra["feedback"]
-                # Controller stopped immediately on step 2 and withheld all subsequent waypoints.
-                self.assertEqual(len(sdk.submissions), 2)
+                # Controller stopped immediately on step 2, published a hold target at measured joints,
+                # waited >= control_period_s for settle confirmation, and withheld remaining waypoints.
+                self.assertEqual(len(sdk.submissions), 3)
+                hold_cmd = sdk.submissions[2]["targets"]
+                for side in ("left", "right"):
+                    np.testing.assert_allclose(hold_cmd[side]["joints"], fb["measured_joints"][side], atol=1e-4)
+                    self.assertFalse(hold_cmd[side]["send_gripper"])
+                self.assertGreaterEqual(sdk.read_payloads[-1].get("min_wait_s", 0.0), hw.config.control_period_s)
                 self.assertEqual(fb["plan_id"], plan_id)
                 self.assertEqual(fb["reason"], "joint_tracking_diverged")
                 self.assertEqual(fb["stop_reason"], "tracking_interrupted")
@@ -1259,6 +1268,95 @@ assert published == [
                 failure=PosePathFailure(arm="left", waypoint_index=1, reason="joint_limits"),
                 plan_id="plan-deadbeef-0001-abcdef",
             )
+
+    def test_pr145_review_fixes_hold_abort_post_final_and_object_grasp(self):
+        # 1) Missing joint_velocities must not mark stop_confirmed=True vacuously,
+        #    and post-final unconfirmed stop or drift must return accepted=False, partial.
+        with tempfile.TemporaryDirectory() as directory:
+            kin, sdk, hw, _, _, tools = self._build_stack(Path(directory), max_joint_vel_rad_s=1.0)
+            cur = hw.read_state().arms["left"].control_pose
+            goal = Pose(position=tuple(np.asarray(cur.position) + [0.02, 0.0, 0.0]), quaternion=cur.quaternion)
+            plan_id = tools.check_move_feasibility(
+                targets=[{"arm": "left", "pose": self._pose6(goal)}], profile="precision",
+            ).extra["plan_id"]
+            sdk.joint_velocities["left"] = None
+            out = tools.move(plan_id=plan_id)
+            fb = out.extra["feedback"]
+            self.assertFalse(out.action.complete)
+            self.assertIs(fb["stop_confirmed"], False)
+            self.assertEqual(fb["reason"], "stop_unconfirmed")
+            self.assertEqual(fb["stop_reason"], "tracking_interrupted")
+
+        # 2) Post-final-tick drift past joint_tracking_tolerance_rad returns accepted=False, partial.
+        with tempfile.TemporaryDirectory() as directory:
+            kin, sdk, hw, _, _, tools = self._build_stack(
+                Path(directory), max_joint_vel_rad_s=1.0, joint_tracking_tolerance_rad=0.08,
+            )
+            cur = hw.read_state().arms["left"].control_pose
+            goal = Pose(position=tuple(np.asarray(cur.position) + [0.02, 0.0, 0.0]), quaternion=cur.quaternion)
+            plan_id = tools.check_move_feasibility(
+                targets=[{"arm": "left", "pose": self._pose6(goal)}], profile="precision",
+            ).extra["plan_id"]
+
+            def drift_on_final_settle(_read_num, fresh, transport):
+                if fresh and len(transport.submissions) > 0:
+                    transport.seed[kin.arms["left"].qpos[1]] += 0.15
+
+            sdk.read_hook = drift_on_final_settle
+            out = tools.move(plan_id=plan_id)
+            fb = out.extra["feedback"]
+            self.assertFalse(out.action.complete)
+            self.assertEqual(fb["reason"], "joint_tracking_diverged")
+            self.assertEqual(fb["stop_reason"], "tracking_interrupted")
+
+        # 3) Mid-plan abort via abort_motion() (invoked by EnvironmentService.close()) stops dispatching,
+        #    sends a measured-joint hold command, and returns partial.
+        with tempfile.TemporaryDirectory() as directory:
+            kin, sdk, hw, service, _, tools = self._build_stack(Path(directory), max_joint_vel_rad_s=0.3)
+            cur = hw.read_state().arms["left"].control_pose
+            goal = Pose(position=tuple(np.asarray(cur.position) + [0.05, 0.0, 0.0]), quaternion=cur.quaternion)
+            plan_id = tools.check_move_feasibility(
+                targets=[{"arm": "left", "pose": self._pose6(goal)}], profile="precision",
+            ).extra["plan_id"]
+
+            def abort_after_first_tick(step_num, _payload, _transport):
+                if step_num == 1:
+                    hw.abort_motion("server_shutdown")
+
+            sdk.step_hook = abort_after_first_tick
+            out = tools.move(plan_id=plan_id)
+            fb = out.extra["feedback"]
+            self.assertEqual(fb["reason"], "motion_aborted")
+            self.assertEqual(fb["progress"]["steps_executed"], 1)
+            self.assertGreater(fb["progress"]["total_steps"], 1)
+            # 1 trajectory tick + 1 hold command at measured joints.
+            self.assertEqual(len(sdk.submissions), 2)
+            self.assertFalse(sdk.submissions[1]["targets"]["left"]["send_gripper"])
+            self.assertTrue(fb["stop_confirmed"])
+            self.assertFalse(out.action.complete)
+            self.assertEqual(out.action.executed, "some")
+
+        # 4) Physical object grasp via check_move_feasibility(gripper="close") + move(plan_id=...)
+        #    completes cleanly even when the fingers stop on an object at opening > 0.05.
+        with tempfile.TemporaryDirectory() as directory:
+            kin, sdk, hw, _, _, tools = self._build_stack(Path(directory), max_joint_vel_rad_s=1.0)
+            checked = tools.check_move_feasibility(
+                targets=[{"arm": "left", "gripper": "close"}],
+                profile="precision",
+            )
+            plan_id = checked.extra["plan_id"]
+
+            def stop_fingers_on_object(_step_num, _payload, transport):
+                # Simulate grasping a 35 mm object instead of reaching 0 mm.
+                transport.gripper_mm["left"] = 35.0
+
+            sdk.step_hook = stop_fingers_on_object
+            out = tools.move(plan_id=plan_id)
+            fb = out.extra["feedback"]
+            self.assertTrue(out.success)
+            self.assertTrue(fb["targets_reached"])
+            self.assertTrue(out.action.complete)
+            self.assertTrue(fb["arms"]["left"]["closing_command"])
 
 
 if __name__ == "__main__":

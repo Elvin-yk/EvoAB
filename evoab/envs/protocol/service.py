@@ -371,7 +371,10 @@ class EnvironmentService:
             return result
 
     def close(self, reason: str = "server_shutdown") -> None:
-        """Host shutdown waits for the episode's current action before releasing it."""
+        """Signal any multi-tick backend motion to stop, then wait for it before releasing."""
+        abort = getattr(self.backend, "abort_motion", None)
+        if abort is not None:
+            abort(reason)
         with self._motion_lock:
             self._snapshot_publisher.close()
             if not self._closed:
