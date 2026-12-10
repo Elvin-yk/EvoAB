@@ -408,6 +408,11 @@ class FinishRequest(Contract):
     instruction: str | None = None
 
 
+class AbortRequest(Contract):
+    episode_id: str = Field(min_length=1)
+    reason: str = Field(default="cancelled", min_length=1)
+
+
 class RequestIdentity(Contract):
     episode_id: str = Field(min_length=1)
     request_id: str = Field(min_length=1)

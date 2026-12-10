@@ -1358,6 +1358,122 @@ assert published == [
             self.assertTrue(out.action.complete)
             self.assertTrue(fb["arms"]["left"]["closing_command"])
 
+        # 5) Divergence where the controller refuses the hold target must report stop_confirmed=False
+        #    even when subsequent reads show zero joint delta and zero velocity.
+        from evoab.embody.r1_lite.adapter import DispatchRefused
+        with tempfile.TemporaryDirectory() as directory:
+            kin, sdk, hw, _, _, tools = self._build_stack(
+                Path(directory), max_joint_vel_rad_s=0.5, joint_tracking_tolerance_rad=0.08,
+            )
+            cur = hw.read_state().arms["left"].control_pose
+            goal = Pose(position=tuple(np.asarray(cur.position) + [0.05, 0.0, 0.0]), quaternion=cur.quaternion)
+            plan_id = tools.check_move_feasibility(
+                targets=[{"arm": "left", "pose": self._pose6(goal)}], profile="precision",
+            ).extra["plan_id"]
+
+            def diverge_then_refuse_hold(step_num, _payload, transport):
+                if step_num == 2:
+                    transport.seed[kin.arms["left"].qpos[2]] += 0.18
+                elif step_num == 3:
+                    raise DispatchRefused("controller rejected hold command")
+
+            sdk.step_hook = diverge_then_refuse_hold
+            out = tools.move(plan_id=plan_id)
+            fb = out.extra["feedback"]
+            self.assertEqual(fb["reason"], "joint_tracking_diverged")
+            self.assertIs(fb["stop_confirmed"], False)
+            self.assertIs(out.action.stopped, False)
+            self.assertFalse(out.action.complete)
+
+        # 6) Normal session cancellation sends out-of-band POST /abort over HTTP without blocking
+        #    on EnvironmentClient._write_lock, EnvironmentService._motion_lock, or OwnedAdapter's pool.
+        import threading
+        from types import SimpleNamespace
+        from evoab.envs.protocol.client import EnvironmentClient
+        from evoab.envs.protocol.contracts import EpisodeInfo
+        from evoab.envs.protocol.owner import OwnedAdapter
+        from evoab.envs.protocol.routes import build_router
+        from evoab.envs.protocol.service import EnvironmentService
+        from evoab.envs.protocol.snapshots import CapturedObservation
+        from evoab.records.artifacts.store import ArtifactStore
+        from evoab.servers.hosting import HttpServer, create_app
+        from evoab.session import Session
+        from evoab.tools.gripper.provider import CHECK_MOVE_FEASIBILITY, GripperTools
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for sub in ("base", "srv", "client"):
+                (root / sub).mkdir()
+            kin, sdk, hw, _, _, _ = self._build_stack(root / "base", max_joint_vel_rad_s=0.3)
+            hw.capture = lambda cameras=None, high_resolution=False: CapturedObservation(
+                "ep-http-abort", hw.state_version, 1.0, hw.read_state().model_dump(mode="json"), {},
+            )
+            owned = OwnedAdapter(lambda: hw)
+            artifacts = ArtifactStore(root / "srv")
+            info = EpisodeInfo(
+                episode_id="ep-http-abort",
+                task="cancel-test",
+                integration="r1_lite",
+                environment=owned.description.model_copy(update={"cameras": []}),
+                capabilities=["pose", "published_observations"],
+            )
+            service = EnvironmentService(owned, info, artifacts)
+            service.initialize()
+            server = HttpServer(create_app(build_router(service)), "127.0.0.1", 0)
+            server.start_background()
+            client = EnvironmentClient(server.url)
+            try:
+                client.connect()
+                episode = Episode(client, client.info, root / "client", artifacts=artifacts)
+                tools = GripperTools(episode, names=("move", CHECK_MOVE_FEASIBILITY))
+                cur = owned.read_state().arms["left"].control_pose
+                goal = Pose(position=tuple(np.asarray(cur.position) + [0.05, 0.0, 0.0]), quaternion=cur.quaternion)
+                plan_id = tools.check_move_feasibility(
+                    targets=[{"arm": "left", "pose": self._pose6(goal)}], profile="precision",
+                ).extra["plan_id"]
+
+                first_tick_entered = threading.Event()
+                allow_first_tick_finish = threading.Event()
+
+                def pause_on_first_tick(step_num, _payload, _transport):
+                    if step_num == 1:
+                        first_tick_entered.set()
+                        allow_first_tick_finish.wait(timeout=5.0)
+
+                sdk.step_hook = pause_on_first_tick
+                result_box = []
+
+                def run_move():
+                    result_box.append(tools.move(plan_id=plan_id))
+
+                worker = threading.Thread(target=run_move)
+                worker.start()
+                self.assertTrue(first_tick_entered.wait(timeout=5.0))
+
+                # Invoke Session._abort_active_work while client.step() holds _write_lock and
+                # OwnedAdapter's single owner thread is inside step_plan().
+                fake_session = object.__new__(Session)
+                fake_session._cancel_event = threading.Event()
+                fake_session._assembly = SimpleNamespace(
+                    code_tools=None,
+                    integration_session=SimpleNamespace(episode=SimpleNamespace(env=client)),
+                )
+                fake_session._abort_active_work("interrupted")
+                allow_first_tick_finish.set()
+                worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive())
+                out = result_box[0]
+                fb = out.extra["feedback"]
+                self.assertEqual(fb["reason"], "motion_aborted")
+                self.assertEqual(fb["progress"]["steps_executed"], 1)
+                self.assertGreater(fb["progress"]["total_steps"], 1)
+                self.assertTrue(fb["stop_confirmed"])
+                self.assertFalse(out.action.complete)
+            finally:
+                client.close()
+                server.stop()
+                service.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -364,9 +364,12 @@ class R1LiteHardware:
 
     def _confirm_stopped(self, reference: Feedback, *, hold: bool = False) -> tuple[bool, Feedback | None]:
         baseline = reference
+        hold_accepted = True
         if hold:
             held = self._hold_at_measured(reference)
-            if held is not None:
+            if held is None:
+                hold_accepted = False
+            else:
                 baseline = held
         try:
             confirmed = self._read(fresh=True, min_wait_s=self.config.control_period_s)
@@ -382,7 +385,7 @@ class R1LiteHardware:
             and all(abs(v) <= self.config.stop_velocity_tolerance_rad_s for v in confirmed.arms[side].joint_velocities)
             for side in ARMS
         )
-        return position_settled and velocity_settled, confirmed
+        return hold_accepted and position_settled and velocity_settled, confirmed
 
     def _check_pose_path(self, request: PosePathCheckRequest) -> PosePathCheckReply:
         assert self._ik is not None

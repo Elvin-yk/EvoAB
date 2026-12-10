@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from evoab.records.artifacts.mirror import RemoteArtifactMirror
 from evoab.envs.protocol.contracts import (
+    AbortRequest,
     GoalRegionRequest,
     GoalRegionReply,
     ActionReply,
@@ -153,6 +154,13 @@ class EnvironmentClient:
 
     def finish(self, request: FinishRequest) -> dict:
         return self._post("finish", request, exclude_none=True)
+
+    def abort_motion(self, reason: str = "cancelled") -> dict | None:
+        """Out-of-band motion abort signal that does not block on an in-flight write."""
+        if self._closed or self.info is None:
+            return None
+        body = AbortRequest(episode_id=self.info.episode_id, reason=reason).model_dump_json().encode()
+        return json.loads(self._request("POST", "abort", body, read_only=True))
 
     def outcome(self) -> dict:
         return self._get("outcome")

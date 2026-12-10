@@ -370,11 +370,19 @@ class EnvironmentService:
             self._complete(identity, result)
             return result
 
-    def close(self, reason: str = "server_shutdown") -> None:
-        """Signal any multi-tick backend motion to stop, then wait for it before releasing."""
+    def abort_motion(self, reason: str = "cancelled", *, episode_id: str | None = None) -> dict:
+        """Signal any multi-tick backend motion to stop without waiting on ``_motion_lock``."""
+        if episode_id is not None and episode_id != self._info.episode_id:
+            raise ServiceError("episode_mismatch", "The URL belongs to another episode")
         abort = getattr(self.backend, "abort_motion", None)
         if abort is not None:
             abort(reason)
+            return {"aborted": True, "reason": reason}
+        return {"aborted": False, "reason": reason}
+
+    def close(self, reason: str = "server_shutdown") -> None:
+        """Signal any multi-tick backend motion to stop, then wait for it before releasing."""
+        self.abort_motion(reason)
         with self._motion_lock:
             self._snapshot_publisher.close()
             if not self._closed:

@@ -9,6 +9,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict
 
 from .contracts import (
+    AbortRequest,
     GoalRegionRequest,
     CaptureRequest,
     FinishRequest,
@@ -157,5 +158,9 @@ def build_router(service: EnvironmentService | None = None, *,
     @router.post("/finish")
     def finish(body: Envelope[FinishRequest], current: Current):
         return current.finish(body.identity, body.payload)
+
+    @router.post("/abort")
+    def abort_motion(body: AbortRequest, current: Current):
+        return current.abort_motion(body.reason, episode_id=body.episode_id)
 
     return router
