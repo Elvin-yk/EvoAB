@@ -9,5 +9,6 @@ prune archive
 prune tests
 
 
+recursive-include evoab/embody *.npz
 recursive-include evoab/envs *.toml
 recursive-include evoab/servers *.toml

@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from evoab.embody.openarm.self_collision import openarm_finger_joint_state
 from evoab.embody.runtime.contracts import (
     ArmSample,
     ArmTopology,
@@ -253,6 +254,7 @@ class OpenArmDoraDriver:
         return RobotSample(
             arms=arms,
             measured_at=min(timestamps),
+            held_joints=openarm_finger_joint_state({side: arms[side].gripper for side in self.config.sides}),
             health=health,
             metadata={"control_epoch": self._epoch},
         )

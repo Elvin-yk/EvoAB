@@ -95,8 +95,9 @@ class LinearKinematics:
         return solved
 
     def check_joint_pose_path(
-        self, joints: dict[str, list[float]], waypoints: list[dict[str, Pose]],
+        self, joints: dict[str, list[float]], waypoints: list[dict[str, Pose]], *, held_joints=None,
     ) -> PosePathFailure | None:
+        self.last_held_joints = held_joints
         for index, point in enumerate(waypoints):
             for side in self.sides:
                 pose = point[side]
@@ -832,6 +833,79 @@ class UniformRobotRuntimeTests(unittest.TestCase):
                 self.assertEqual(output["camera_shapes"], {})
             finally:
                 follower.stop()
+
+    def test_uniform_runtime_forwards_measured_held_joints_to_kinematics(self):
+        import math
+        from evoab.embody.openarm.kinematics import OpenArmDualKinematics
+        from evoab.embody.openarm.self_collision import openarm_finger_joint_state
+        from evoab.envs.protocol.contracts import PosePathCheckRequest, RequestRejected
+
+        # OpenArm URDF finger signs: left in [0, +pi/4], right in [-pi/4, 0].
+        open_urdf = openarm_finger_joint_state({"left": 1.0, "right": 1.0})
+        self.assertAlmostEqual(open_urdf["openarm_left_finger_joint1"], math.pi / 4.0, places=6)
+        self.assertAlmostEqual(open_urdf["openarm_right_finger_joint1"], -math.pi / 4.0, places=6)
+        closed_urdf = openarm_finger_joint_state({"left": 0.0, "right": 0.0})
+        self.assertEqual(closed_urdf, {"openarm_left_finger_joint1": 0.0, "openarm_right_finger_joint1": 0.0})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            follower = MockDoraFollower(stage, bus_healthy=True)
+            # Both motors report gripper_open_rad (-pi/4) -> normalized opening 1.0 -> URDF left=+pi/4, right=-pi/4.
+            follower.positions["left"][7] = follower.targets["left"][7] = -math.pi / 4.0
+            follower.positions["right"][7] = follower.targets["right"][7] = -math.pi / 4.0
+            follower._write_status()
+            follower.start()
+            try:
+                driver = OpenArmDoraDriver(OpenArmDoraConfig(stage_dir=stage))
+                kin = LinearKinematics()
+                adapter = RobotEpisodeAdapter(
+                    driver,
+                    episode_id="ep-held",
+                    task="test",
+                    instruction="test",
+                    kinematics=kin,
+                    allow_motion=True,
+                )
+                try:
+                    meas = adapter.measure_state()
+                    waypoint = {side: arm.control_pose for side, arm in meas.state.arms.items()}
+                    self.assertIsNone(
+                        adapter.check_pose_path(PosePathCheckRequest(start=meas, waypoints=[waypoint]))
+                    )
+                    self.assertIsInstance(kin.last_held_joints, dict)
+                    self.assertAlmostEqual(kin.last_held_joints["openarm_left_finger_joint1"], math.pi / 4.0, places=5)
+                    self.assertAlmostEqual(kin.last_held_joints["openarm_right_finger_joint1"], -math.pi / 4.0, places=5)
+                finally:
+                    adapter.close()
+            finally:
+                follower.stop()
+
+            # Single-arm OpenArmDualKinematics fails closed with RequestRejected when held arm joints are missing.
+            stage2 = root / "stage2"
+            follower2 = MockDoraFollower(stage2, bus_healthy=True)
+            follower2.start()
+            try:
+                driver2 = OpenArmDoraDriver(OpenArmDoraConfig(stage_dir=stage2, sides=("left",)))
+                kin2 = OpenArmDualKinematics(sides=("left",))
+                with patch.object(kin2, "fk", return_value={"left": Pose(position=(0.3, 0.2, 0.4), quaternion=(1, 0, 0, 0))}):
+                    adapter2 = RobotEpisodeAdapter(
+                        driver2,
+                        episode_id="ep-single-fail",
+                        task="test",
+                        instruction="test",
+                        kinematics=kin2,
+                        allow_motion=False,
+                    )
+                    try:
+                        meas2 = adapter2.measure_state()
+                        wp2 = {"left": meas2.state.arms["left"].control_pose}
+                        with self.assertRaises(RequestRejected):
+                            adapter2.check_pose_path(PosePathCheckRequest(start=meas2, waypoints=[wp2]))
+                    finally:
+                        adapter2.close()
+            finally:
+                follower2.stop()
 
 
 if __name__ == "__main__":

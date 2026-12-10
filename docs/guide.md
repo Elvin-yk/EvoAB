@@ -295,11 +295,11 @@ the RGB observations and reports native `task_success: true`.
 
 ### Read-only R1 Lite kinematics
 
-The MuJoCo pose-path check includes sampled same-arm capsule clearance. The
-profile covers the arm base, six rigid arm links, and gripper body. Each
-arm is checked separately. Neighbouring links and the link4–link6 wrist
-pair with overlapping home-pose envelopes are excluded. Inter-arm and world collisions, gripper fingers,
-wrist cameras, and carried objects are outside this profile.
+The MuJoCo pose-path check uses `CheckConvexHullCollision` with the precomputed
+3D convex-hull bundle (`evoab/embody/convex_hulls/r1_lite.npz`). It covers both
+arms (arm base, six arm links, and gripper body), inter-arm pairs, gripper
+fingers at measured openings, torso/chassis links, and wrist/head cameras;
+world obstacles and carried objects are outside this self-collision check.
 
 Use the MuJoCo backend’s `kinematics_check` task to test reachability from an all-zero joint state.
 It loads the R1 Lite model with grasp sites between the fingertips, with the base and torso fixed
@@ -416,13 +416,20 @@ step. Earlier accepted steps may already have moved the robot. The actor can
 request a whole-path preview separately. Galaxea still chooses the executed
 joint trajectory for each accepted pose.
 
-On hardware with the stock R1 Lite link geometry, set
-`capsule_self_collision = true` in `[kinematics]` to enable the same capsule
-profile for `check_move_feasibility`. The calibrated URDF must provide the
-arm base, six moving links, and gripper body frames on each chain. A sampled
-overlap is reported with `self_collision`, the link pair, signed clearance,
-and the fraction of the failed waypoint segment. The hardware execution
-check continues to use its existing kinematic guards.
+`check_move_feasibility` enables offline-precomputed 3D convex-hull
+self-collision checking by default (`self_collision = true` in `[kinematics]`),
+covering both arms (including held arms), torso, cameras and measured gripper
+fingers. When using the stock R1 Lite link geometry, the calibrated URDF must
+define the stock arm link frames and every `<collision>` link under `base_link`
+must exist in the hull bundle; missing links or unreadable bundles fail
+explicitly at startup. For custom collision meshes or link names, generate a
+`.npz` bundle with `python -m evoab.embody.convex_hull_builder` and point
+`collision_bundle` (relative to the TOML file unless absolute) at it, or set
+`self_collision = false` to disable convex-hull checking. A detected overlap
+returns `kinematically_feasible = false` with `reason = "self_collision"`,
+the link pair, signed clearance in metres, and the fraction of the failed
+waypoint segment. The hardware single-step execution check continues to use
+its kinematic guards.
 
 
 ```bash

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Protocol
 
 from evoab.envs.protocol.contracts import CameraDescription, Pose, PosePathFailure
@@ -25,7 +26,11 @@ class KinematicsModel(Protocol):
 
     def fk(self, joints: dict[str, list[float]]) -> dict[str, Pose]: ...
     def check_joint_pose_path(
-        self, joints: dict[str, list[float]], waypoints: list[dict[str, Pose]],
+        self,
+        joints: dict[str, list[float]],
+        waypoints: list[dict[str, Pose]],
+        *,
+        held_joints: Mapping[str, float] | None = None,
     ) -> PosePathFailure | None: ...
 
 

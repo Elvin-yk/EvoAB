@@ -210,7 +210,12 @@ class RobotEpisodeAdapter:
             raise RequestRejected(f"Fresh robot state is unavailable: {error}") from error
         self._validate_path_start(request.start.state, self._build_state(sample, poses))
         joints = {side: list(arm.joints) for side, arm in sample.arms.items()}
-        return self.kinematics.check_joint_pose_path(joints, request.waypoints)
+        try:
+            return self.kinematics.check_joint_pose_path(
+                joints, request.waypoints, held_joints=sample.held_joints or None,
+            )
+        except ValueError as error:
+            raise RequestRejected(str(error)) from error
 
     def _supported_modes(self) -> set[str]:
         modes: set[str] | None = None
@@ -406,7 +411,12 @@ class RobotEpisodeAdapter:
             if callable(check_step):
                 failure = check_step(current_joints, waypoint, poses)
             else:
-                failure = self.kinematics.check_joint_pose_path(current_joints, [waypoint])
+                try:
+                    failure = self.kinematics.check_joint_pose_path(
+                        current_joints, [waypoint], held_joints=sample.held_joints or None,
+                    )
+                except ValueError as error:
+                    raise RequestRejected(str(error)) from error
             if failure is not None:
                 return None, rejected_ik_step(failure, self.read_state()), grippers, sent_grippers, held_poses
 

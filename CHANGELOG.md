@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Replace the sampled same-arm capsule approximation (`capsule_path`,
+  `capsule_geometry`, and `scripts/validation/{openarm,r1_lite}_capsules`) with
+  `evoab.embody.CheckConvexHullCollision` and offline-precomputed 3D convex
+  hull bundles (`evoab/embody/convex_hulls/openarm.npz` and `r1_lite.npz`),
+  built with `python -m evoab.embody.convex_hull_builder`. Pure-NumPy runtime
+  checks combine sphere/AABB broadphase culling with exact 3D GJK/EPA signed
+  clearance across same-arm links, inter-arm pairs (including held arms),
+  torso/body links, wrist/head cameras, and gripper fingers, rejecting missing
+  or corrupt bundles explicitly. OpenArm Gazebo feedback and the uniform
+  embodiment runtime (`RobotEpisodeAdapter`, `OpenArmDoraDriver`,
+  `R1LiteMotionDriver`) pass measured bimanual/finger joints into
+  `check_joint_pose_path` and fail closed (`RequestRejected`) when required
+  held-arm or pinch-finger joints are missing or invalid.
+  Migration: replace `[kinematics].capsule_self_collision` in R1 Lite hardware
+  TOMLs with `[kinematics].self_collision` (now `true` by default) and optional
+  `[kinematics].collision_bundle`.
+
 - Make `locate` pixel coordinates explicit: replace every `[row, col]` input
   with `{"x_px": col, "y_px": row}` in `points`, segment `point`, and
   triangulation `observations[].pixel` (including batched `correspondences`).

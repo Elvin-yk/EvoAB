@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import base64
 from typing import Literal, Protocol
 
@@ -29,6 +30,7 @@ from evoab.envs.protocol.snapshots import CameraFrame, image_recording_stride, s
 
 from .interface import ARMS, CONTROL_PERIOD_S, MAX_STEP_M, MAX_STEP_RAD, RGB_CAMERAS, arm_joints
 from .kinematics import KinematicsConfig, PosePathIK, load_hardware_kinematics
+from .self_collision import r1_finger_joint_state
 
 
 class HardwareConfig(BaseModel):
@@ -172,6 +174,7 @@ class R1LiteMotionDriver:
                 )
                 for side, arm in feedback.arms.items()
             },
+            held_joints=r1_finger_joint_state({side: arm.gripper_mm / 100.0 for side, arm in feedback.arms.items()}),
             measured_at=feedback.captured_at,
         )
 
@@ -249,11 +252,26 @@ class R1LiteKinematicsModel:
         return self._ik.poses(seed)
 
     def check_joint_pose_path(
-        self, joints: dict[str, list[float]], waypoints: list[dict[str, Pose]],
+        self,
+        joints: dict[str, list[float]],
+        waypoints: list[dict[str, Pose]],
+        *,
+        held_joints: Mapping[str, float] | None = None,
     ) -> PosePathFailure | None:
         seed = self._ik.seed_from_joints(joints)
         start_poses = self._ik.poses(seed)
-        return self._ik.check_path(waypoints, seed, start_poses, check_self_collision=True)
+        filtered_held = None
+        if held_joints and self._ik.collision is not None:
+            bundle = self._ik.collision.bundle
+            actuated = set(bundle.actuated_indices)
+            filtered_held = {
+                name: float(val)
+                for name, val in held_joints.items()
+                if (idx := bundle.joint_index.get(name)) is not None and idx in actuated
+            }
+        return self._ik.check_path(
+            waypoints, seed, start_poses, check_self_collision=True, held_joints=filtered_held,
+        )
 
     def check_step(
         self, joints: dict[str, list[float]], targets: dict[str, Pose], start_poses: dict[str, Pose],
@@ -292,7 +310,8 @@ class R1LiteHardware(RobotEpisodeAdapter):
                 model.tip_links,
                 {side: arm_joints(side) for side in ARMS},
                 model.guards,
-                capsule_self_collision=model.capsule_self_collision,
+                self_collision=model.self_collision,
+                collision_bundle=model.collision_bundle,
             )
             kinematics = R1LiteKinematicsModel(ik)
         super().__init__(

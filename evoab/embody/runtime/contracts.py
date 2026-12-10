@@ -143,6 +143,7 @@ class RobotSample(BaseModel):
 
     arms: dict[str, ArmSample]
     measured_at: FiniteFloat = Field(gt=0)
+    held_joints: dict[str, FiniteFloat] = Field(default_factory=dict)
     health: ControllerHealth = Field(default_factory=ControllerHealth)
     metadata: dict[str, Any] = Field(default_factory=dict)
 

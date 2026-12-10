@@ -189,46 +189,60 @@ reviewer.
 Each benchmark package's `SOURCE.md` pins the sources, assets and weights it was
 validated with.
 
-## OpenArm capsule clearance probe
+## Precomputed convex-hull self-collision (OpenArm and R1 Lite)
 
-The standalone probe in `scripts/validation/openarm_capsules/` reads the
-existing OpenArm Gazebo instance's `/robot_description` and `/joint_states`.
-It fits capsules to the URDF collision geometry and reports the closest pair
-of links across the arms, their surface clearance, and the requested margin.
-Run the probe from an EvoAB checkout. It publishes no commands.
+`check_move_feasibility` uses `evoab.embody.CheckConvexHullCollision` with
+offline-precomputed 3D convex hull bundles packaged in
+`evoab/embody/convex_hulls/`:
 
-Run it on the Gazebo host or inside its ROS 2 container with the same ROS
-domain and sourced ROS and workspace setup. The interpreter needs
-`rclpy`, the ROS message packages, NumPy, SciPy, and trimesh, and must be
-able to resolve the URDF mesh paths.
+- `openarm.npz` — precomputed from `enactic/openarm_description` at
+  `e36b9fda795ecaad8c0ef8c71a34f2fd4dd9f532` (`v2.urdf`), covering the torso
+  pedestal (`openarm_body_link0`, Z-sliced into four enclosing convex hulls at
+  `0.065`, `0.25`, and `0.612` m), both 7-DoF arms, wrist gripper bases, and
+  pinch fingers (`ee_link1`, `ee_link2`).
+- `r1_lite.npz` — precomputed from `OpenGalaxea/GalaxeaManipSim` at
+  `abe7f5161eeaa150e6eaffdf443af5df7f23f356` (`robot.urdf`), covering chassis,
+  wheels, torso links, head camera, both 6-DoF arms, grippers, D405 wrist
+  cameras, and prismatic fingers.
+
+Only fixed-assembly pairs, single-joint adjacent pairs, and opposing sibling
+gripper jaws on the same hand are excluded. Joint-space segments are sampled at
+at most `0.05` rad per revolute joint and `0.01` m per prismatic joint,
+including both endpoints. A `self_collision` failure returns
+`kinematically_feasible == false` together with the link pair, signed surface
+clearance in metres (negative for penetration), waypoint index, and segment
+fraction. Online OpenArm Gazebo checks include both arms' measured joint states
+and finger angles read from `/joint_states`. External scene obstacles and
+carried objects are outside self-collision scope.
+
+To rebuild a bundle offline (requires `scipy`):
 
 ```bash
-python3 -m scripts.validation.openarm_capsules.gazebo_probe --margin-mm 10
+python -m evoab.embody.convex_hull_builder \
+  --embodiment openarm \
+  --urdf /path/to/openarm_description/assets/robot/openarm_v2.0/urdf/example/v2.urdf \
+  --package openarm_description=/path/to/openarm_description \
+  --source-name enactic/openarm_description \
+  --source-revision e36b9fda795ecaad8c0ef8c71a34f2fd4dd9f532 \
+  --output evoab/embody/convex_hulls/openarm.npz
+
+python -m evoab.embody.convex_hull_builder \
+  --embodiment r1_lite \
+  --urdf /path/to/GalaxeaManipSim/galaxea_sim/assets/r1_lite/robot.urdf \
+  --source-name OpenGalaxea/GalaxeaManipSim \
+  --source-revision abe7f5161eeaa150e6eaffdf443af5df7f23f356 \
+  --output evoab/embody/convex_hulls/r1_lite.npz
 ```
 
-To check a sampled path from the measured posture, pass `--goal goals.json`
-with a JSON object mapping arm joint names to targets in radians or metres.
-The margin is chosen by the caller. Capsules conservatively enclose the
-modeled meshes, so they may overlap before the meshes touch. The check
-covers inter-arm link pairs at the sampled poses, with links in the same
-fixed assembly excluded. Obstacles, carried objects, same-arm collisions,
-and the volume swept between samples are outside its scope.
+Run the self-collision regression suite with:
 
-OpenArm's `check_move_feasibility` checks sampled same-arm clearance after
-each IK solution. It uses fixed capsules fitted to the pinned OpenArm 2.0
-collision meshes and checks the active arm's mounting link, moving links,
-and gripper body. Adjacent links and three close-neighbour pairs with
-overlapping home-pose envelopes are excluded (base–link2, link1–link3,
-link5–gripper body). The guard samples a joint-space segment at intervals of
-at most 0.05 rad in any joint. A `self_collision` failure identifies the
-link pair, signed clearance in metres, and fraction of the waypoint segment.
-The guard omits scenery, the other arm, finger links, and carried objects.
-It uses the nominal joint path and commands no motion.
+```bash
+python scripts/validation/convex_hull_collision.py
+```
 
-Run the geometry and pose-path regressions with
-`python3 -m unittest discover -s scripts/validation/openarm_capsules` from
-an EvoAB checkout with the pinned RuboClaw OpenArm IK package on
-`PYTHONPATH`. The tests do not require Gazebo.
+Add the pinned RuboClaw checkout to `PYTHONPATH` to include the OpenArm IK
+path checks, and pass `--r1-native-root /path/to/GalaxeaManipSim` (in a MuJoCo
+environment) to include live R1 Lite MuJoCo verification.
 
 ## Custom benchmarks
 
