@@ -337,5 +337,94 @@ class ArtifactLayoutTests(unittest.TestCase):
             self.assertEqual(resolved.parent, env_dir / "images")
 
 
+class DockerDeploymentSafetyTests(unittest.TestCase):
+    def test_wrap_plan_maps_cuda_visible_devices_and_allows_cpu_only_containers(self):
+        import os
+        from types import SimpleNamespace
+        from evoab.envs.docker.config import LaunchPlan, Runtime
+        from evoab.envs.docker.container import runtime_python, wrap_plan
+        from evoab.envs.docker.process import selected_gpu_device
+
+        python_gpu = runtime_python("evoab/libero:env-test", "/opt/venv/bin/python", code=False)
+        plan = LaunchPlan((python_gpu, "-m", "evoab.envs.libero.server"), "http://127.0.0.1:18790", {})
+        gpu_runtime = Runtime("libero", python_gpu, "dig", "0.1", Path("/tmp/r"),
+                              data={"container": {"image": "evoab/libero:env-test", "gpu": True}})
+        cpu_runtime = Runtime("custom-cpu", python_gpu, "dig", "0.1", Path("/tmp/r"),
+                              data={"container": {"image": "evoab/custom-cpu:env-test", "gpu": False}})
+
+        with patch("evoab.envs.docker.container.docker", return_value="/usr/bin/docker"):
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,3"}, clear=False):
+                self.assertEqual(selected_gpu_device(0), "2")
+                self.assertEqual(selected_gpu_device(1), "3")
+                wrapped0 = wrap_plan(plan, gpu_runtime, gpu_index=0, name="evoab-test-0", cidfile="/tmp/c0.cid")
+                wrapped1 = wrap_plan(plan, gpu_runtime, gpu_index=1, name="evoab-test-1", cidfile="/tmp/c1.cid")
+                self.assertIn("device=2", wrapped0.command)
+                self.assertIn("device=3", wrapped1.command)
+                self.assertIn("--cidfile", wrapped0.command)
+
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-aaa,GPU-bbb"}, clear=False):
+                wrapped_uuid = wrap_plan(plan, gpu_runtime, gpu_index=1, name="evoab-test-uuid")
+                self.assertIn("device=GPU-bbb", wrapped_uuid.command)
+
+            # CPU-only container (gpu=False) must succeed even when no GPUs are visible.
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False):
+                wrapped_cpu = wrap_plan(plan, cpu_runtime, gpu_index=0, name="evoab-cpu")
+                self.assertNotIn("--gpus", wrapped_cpu.command)
+                self.assertNotIn("--runtime=nvidia", wrapped_cpu.command)
+
+    def test_deployment_cleanup_never_removes_uncreated_container_and_uses_cidfile(self):
+        import os
+        from types import SimpleNamespace
+        from evoab.envs.docker.config import LaunchPlan, Runtime
+        from evoab.envs.docker.container import runtime_python
+        from evoab.envs.docker.manager import Deployment, _container_name
+
+        # Arbitrary protocol text produces valid unique Docker container names.
+        name_a = _container_name("weird/id with spaces!@#")
+        name_b = _container_name("weird/id with spaces!@#")
+        self.assertNotEqual(name_a, name_b)
+        self.assertRegex(name_a, r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory) / "run_port_conflict"
+            python_cpu = runtime_python("evoab/custom:env-test", "/usr/bin/python3", code=False)
+            runtime = Runtime("custom-cpu", python_cpu, "dig", "0.1", Path(directory) / "rt",
+                              data={"container": {"image": "evoab/custom:env-test", "gpu": False}})
+            adapter = SimpleNamespace(
+                recipe=lambda _args: SimpleNamespace(name="custom-cpu"),
+                verify=lambda _rt: {"ok": True},
+                plan=lambda _args, rt, _out, _rid: LaunchPlan((rt.python, "-V"), "http://127.0.0.1:18799", {}),
+            )
+            args = SimpleNamespace(startup_timeout_s=10.0, shutdown_timeout_s=5.0, deploy_gpu=0)
+            dep = Deployment(args, adapter, out, "shared-run-id")
+            with patch("evoab.envs.docker.manager.runtime_for", return_value=runtime), \
+                 patch("evoab.envs.docker.container.docker", return_value="/usr/bin/docker"), \
+                 patch("evoab.envs.docker.manager.require_free_port", side_effect=RuntimeError("port busy")), \
+                 patch("evoab.envs.docker.container.remove") as mock_remove, \
+                 patch("evoab.envs.docker.container.hand_back") as mock_hand_back, \
+                 patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False):
+                with self.assertRaisesRegex(RuntimeError, "port busy"):
+                    dep.start()
+            mock_remove.assert_not_called()
+            mock_hand_back.assert_not_called()
+
+            # When Docker DOES write a cidfile, close() removes only that exact container ID.
+            out2 = Path(directory) / "run_with_cid"
+            dep2 = Deployment(args, adapter, out2, "shared-run-id")
+            out2.mkdir(parents=True, exist_ok=True)
+            cid_path = out2 / "container.cid"
+            cid_path.write_text("deadbeef1234567890\n", encoding="utf-8")
+            dep2.container = "evoab-shared-run-id-12345678"
+            dep2.container_python = python_cpu
+            dep2.container_cidfile = cid_path
+            dep2._started = True
+            with patch("evoab.envs.docker.container.remove") as mock_remove2, \
+                 patch("evoab.envs.docker.container.hand_back") as mock_hand_back2:
+                dep2.close()
+            mock_remove2.assert_called_once_with("deadbeef1234567890")
+            mock_hand_back2.assert_called_once_with(python_cpu, out2)
+            self.assertEqual(dep2.record["container_id"], "deadbeef1234567890")
+
+
 if __name__ == "__main__":
     unittest.main()
