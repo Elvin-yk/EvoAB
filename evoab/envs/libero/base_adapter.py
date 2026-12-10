@@ -5,7 +5,7 @@ import numpy as np
 
 from .osc import LiberoOSC
 from evoab.envs.protocol.contracts import (
-    ArmCommand, ArmDescription, CameraDescription, EnvironmentDescription,
+    ArmCommand, ArmControlCapabilities, ArmDescription, CameraDescription, EnvironmentDescription,
     EnvironmentState, PoseCommand, RequestRejected, StateMeasurement, StepReceipt,
 )
 from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation, image_recording_stride
@@ -59,6 +59,7 @@ class LiberoAdapter:
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                                  joint_names=self.binding.joint_names,
+                                 control=ArmControlCapabilities(commands=["pose"]),
                                  grasp_site_description=(
                                      "Midpoint of the Panda finger pads; opening is normalized 0 closed, 1 open."
                                      f"{axis_note} Check neighboring obstacle clearance for the outer hand housing in scene view when descending."

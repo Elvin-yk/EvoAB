@@ -50,8 +50,9 @@ for _component in (
     Component("joint_abs", "action", "Absolute joints",
               "Absolute joint positions per arm plus gripper opening for move_chunk; bypasses IK.",
               requires=("joint control",)),
-    Component("identity", "context", "Full history",
-              "Keep the complete transcript, text and images across turns."),
+    Component("identity", "context", "Bounded tool-turn context",
+              "Keep the fixed initial prompt, maintained robot_state/located_objects/working_memory "
+              "slots, and only the latest tool-call batch."),
     Component("code", "capability", "Continuous Code",
               "Continuously edit Python files in one episode workspace (write_code) and execute them "
               "in a persistent Python session connected to the robot API (run_code).",

@@ -384,6 +384,46 @@ class ToolContextTests(unittest.TestCase):
         self.assertEqual(merged_legacy["source"], "get_robot_status")
         self.assertEqual(merged_legacy["measured_at"], 300.0)
 
+        # Case 4: Same-version unmeasured snapshot must NOT overwrite live get_robot_status,
+        # and advancing state_version resets max_measured_at cleanly.
+        same_v_view = {
+            "role": "tool", "tool_call_id": "v9", "name": "view_env_state",
+            "content": json.dumps({
+                "call_ok": True,
+                "state": {
+                    "arms": {"arm": {"control_pose": {"position": [0.1, 0.1, 0.1], "quaternion": [1, 0, 0, 0]}, "joints": [0.0]}},
+                    "native_steps": 9, "state_version": 9,
+                },
+            }),
+        }
+        merged_keep_live = latest_robot_state([status_msg, same_v_view])
+        self.assertEqual(merged_keep_live["source"], "get_robot_status")
+        self.assertEqual(merged_keep_live["measured_at"], 200.5)
+
+        next_move = {
+            "role": "tool", "tool_call_id": "m10", "name": "move",
+            "content": json.dumps({
+                "call_ok": True,
+                "state": {
+                    "arms": {"arm": {"control_pose": {"position": [0.2, 0.2, 0.2], "quaternion": [1, 0, 0, 0]}, "joints": [0.0]}},
+                    "native_steps": 10, "state_version": 10,
+                },
+            }),
+        }
+        next_view = {
+            "role": "tool", "tool_call_id": "v10", "name": "view_env_state",
+            "content": json.dumps({
+                "call_ok": True,
+                "state": {
+                    "arms": {"arm": {"control_pose": {"position": [0.25, 0.25, 0.25], "quaternion": [1, 0, 0, 0]}, "joints": [0.0]}},
+                    "native_steps": 10, "state_version": 10,
+                },
+            }),
+        }
+        merged_next = latest_robot_state([status_msg, next_move, next_view])
+        self.assertEqual(merged_next["state_version"], 10)
+        self.assertEqual(merged_next["source"], "view_env_state")
+
     def test_located_objects_add_update_anti_rollback_and_unversioned_guard(self):
         pixels_only = next(s for s in tool_specs(["head"], segmentation_enabled=False) if s.name == "locate")
         self.assertIn("target", pixels_only.input_schema["properties"])
@@ -446,6 +486,23 @@ class ToolContextTests(unittest.TestCase):
         self.assertEqual(objs["mint green scissors"]["state_version"], 12)
         self.assertEqual(objs["mint green scissors"]["position_m"], [0.394, -0.021, 0.875])
         self.assertEqual(objs["baseball"]["position_m"], [0.15, 0.02, 0.80])
+
+        # located_objects is LRU-bounded to 24 entries.
+        many = [
+            {
+                "role": "tool", "tool_call_id": f"m{i}", "name": "locate",
+                "content": json.dumps({
+                    "call_ok": True, "method": "pixels", "camera": "head",
+                    "target": f"item {i}", "snapshot_id": f"snap-{i}", "state_version": i,
+                    "geometry": {"valid_count": 1, "points_xyz": [[float(i), 0.0, 0.5]], "median_xyz": [float(i), 0.0, 0.5]},
+                }),
+            }
+            for i in range(30)
+        ]
+        bounded = latest_located_objects(many)
+        self.assertEqual(len(bounded), 24)
+        self.assertNotIn("item 0", bounded)
+        self.assertIn("item 29", bounded)
 
     def test_locate_enforces_target_for_pixels_and_triangulate_even_with_segmentation(self):
         store = ArtifactStore(root=None)
@@ -536,7 +593,7 @@ class ToolContextTests(unittest.TestCase):
                 "role": "tool", "tool_call_id": "dg1", "name": "delegate_actor",
                 "content": json.dumps({
                     "call_ok": True, "role": "actor",
-                    "report": {"success": True, "turns_used": 3, "message": "Grasped scissors handle cleanly."},
+                    "report": {"success": True, "turns": 3, "steps": 7, "message": "Grasped scissors handle cleanly."},
                 }),
             },
             {
@@ -569,6 +626,8 @@ class ToolContextTests(unittest.TestCase):
         self.assertEqual(wm1["code_workspace"]["last_run"]["images"], ["plot.png"])
         self.assertEqual(len(wm1["delegations"]), 1)
         self.assertEqual(wm1["delegations"][0]["instruction"], "Pick up the scissors")
+        self.assertEqual(wm1["delegations"][0]["report"]["turns"], 3)
+        self.assertEqual(wm1["delegations"][0]["report"]["steps"], 7)
         self.assertEqual(wm1["delegations"][0]["report"]["message"], "Grasped scissors handle cleanly.")
         self.assertEqual([n["tool"] for n in wm1["recent_notes"]], ["check_move_feasibility", "estimate_grasp"])
         self.assertFalse(wm1["recent_notes"][0]["kinematically_feasible"])
