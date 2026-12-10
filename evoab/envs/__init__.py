@@ -123,10 +123,8 @@ def apply_target(args) -> None:
         args.benchmark, getattr(args, "robot", None), getattr(args, "backend", None),
         robot_sim=getattr(args, "robot_sim", None))
     task = getattr(args, "task", None)
-    if args.benchmark and task and "/" in task:
+    if args.benchmark and args.integration != "custom" and task and "/" in task:
         suite, _, name = task.rpartition("/")
-        if args.runtime_profile is not None:
-            raise ValueError(f"Custom benchmark {args.benchmark} task IDs have no suite: {task!r}")
         args.runtime_profile, args.task = suite, name
 
 

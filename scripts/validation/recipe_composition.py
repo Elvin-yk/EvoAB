@@ -1116,6 +1116,48 @@ class Experience(unittest.TestCase):
             log = [json.loads(line) for line in (root / "exp" / "episodes.jsonl").read_text().splitlines()]
             self.assertEqual([entry["kept"] for entry in log], [[], ["programs"], []])
 
+    def test_replace_preserves_previous_programs_on_swap_failure_and_recovers_backup(self):
+        from evoab.agent.memory import experience
+        method = read_recipe_file(EXAMPLES / "code_iterate.yaml")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exp_root = root / "exp"
+            target = exp_root / "programs"
+            target.mkdir(parents=True)
+            (target / "good.py").write_text("v1 = True\n", encoding="utf-8")
+
+            incoming_src = root / "new_programs"
+            incoming_src.mkdir()
+            (incoming_src / "good.py").write_text("v2 = True\n", encoding="utf-8")
+
+            # Simulate rename failure when moving .incoming into target -> original programs/ must be restored.
+            orig_rename = Path.rename
+            def failing_rename(self_path: Path, dst: Path):
+                if self_path.name == "programs.incoming":
+                    raise OSError("simulated rename failure")
+                return orig_rename(self_path, dst)
+
+            with patch.object(Path, "rename", failing_rename):
+                with self.assertRaisesRegex(OSError, "simulated rename failure"):
+                    experience._replace(incoming_src, target)
+            self.assertTrue(target.is_dir())
+            self.assertEqual((target / "good.py").read_text(encoding="utf-8"), "v1 = True\n")
+            self.assertFalse((exp_root / "programs.previous").exists())
+            self.assertFalse((exp_root / "programs.incoming").exists())
+
+            # Simulate crash right after target -> programs.previous before incoming rename -> prepare recovers it.
+            target.rename(exp_root / "programs.previous")
+            (exp_root / "programs.incoming").mkdir()
+            run_dir = root / "run_recover"
+            (run_dir / "scratch").mkdir(parents=True)
+            args = SimpleNamespace(experience_dir=str(exp_root), recipe=method)
+            experience.prepare(args, run_dir)
+            self.assertTrue(target.is_dir())
+            self.assertEqual((target / "good.py").read_text(encoding="utf-8"), "v1 = True\n")
+            self.assertEqual((Path(args.programs_dir) / "good.py").read_text(encoding="utf-8"), "v1 = True\n")
+            self.assertFalse((exp_root / "programs.previous").exists())
+            self.assertFalse((exp_root / "programs.incoming").exists())
+
 class HarnessEfficiencyTests(unittest.TestCase):
     def test_default_agent_uses_immediate_return_mode(self):
         from evoab.apps.workbench.launcher import tool_groups

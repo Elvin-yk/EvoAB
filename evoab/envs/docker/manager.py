@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -15,17 +16,29 @@ from .process import OwnedProcess, cancellation_signals, gpu_environment, requir
 from .runtime import runtime_for
 
 
+def _container_name(run_id: str) -> str:
+    """Build a valid, per-launch unique Docker container name from arbitrary run_id text."""
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(run_id)).strip("-.")
+    suffix = uuid4().hex[:8]
+    if slug:
+        return f"evoab-{slug[:48]}-{suffix}"
+    return f"evoab-{suffix}"
+
+
 class Deployment:
     """An owned service handle. External URLs never create this handle."""
 
     def __init__(self, args, adapter, output, run_id):
         self.args, self.adapter, self.output, self.run_id = args, adapter, Path(output), run_id
         self._closed = False
+        self._started = False
         self.process = None
         self.info = None
         self.url = None
         self.record = dict(run_id=run_id, state='preparing', owned=True, started_at=time.time())
         self.container = None
+        self.container_python = None
+        self.container_cidfile = None
 
     def save(self):
         write_json_atomic(self.output / 'deployment.json', self.record)
@@ -44,9 +57,19 @@ class Deployment:
             self.adapter.verify(runtime)
             plan = self.adapter.plan(self.args, runtime, self.output, self.run_id)
             from .container import wrap_plan
-            self.container = f"evoab-{self.run_id}"[:63]
+            needs_gpu = bool(runtime.data.get("container", {}).get("gpu", True))
+            gpu_env = gpu_environment(self.args.deploy_gpu) if needs_gpu else {}
+            self.container = _container_name(self.run_id)
             self.container_python = runtime.python
-            plan = wrap_plan(plan, runtime, gpu_index=self.args.deploy_gpu, name=self.container)
+            self.container_cidfile = self.output / "container.cid"
+            self.container_cidfile.unlink(missing_ok=True)
+            plan = wrap_plan(
+                plan,
+                runtime,
+                gpu_index=gpu_env["CUDA_VISIBLE_DEVICES"] if needs_gpu else self.args.deploy_gpu,
+                name=self.container,
+                cidfile=self.container_cidfile,
+            )
             self.record.update(container=self.container, image=runtime.data["container"]["image"])
             self.url = plan.url
             require_free_port(plan.url)
@@ -54,7 +77,7 @@ class Deployment:
                                runtime_manifest=str(runtime.root / 'runtime.json'), url=plan.url,
                                expected=plan.expected, state='starting', container_started_at=time.time())
             self.save()
-            environment = {**plan.environment, **gpu_environment(self.args.deploy_gpu),
+            environment = {**plan.environment, **gpu_env,
                            'PYTHONPATH': '', 'PYTHONNOUSERSITE': '1'}
             self.process = OwnedProcess(plan.command, environment=environment, cwd=plan.cwd,
                 log_path=self.output / 'service.log', shutdown_timeout=self.args.shutdown_timeout_s)
@@ -62,6 +85,7 @@ class Deployment:
             if remaining <= 0:
                 raise TimeoutError('Runtime validation exhausted the startup budget')
             self.process.start()
+            self._started = True
             self.info = self.process.wait_ready(plan.url, plan.expected, remaining)
             self.record.update(state='ready', ready_at=time.time(), pid=self.process.process.pid, identity=self.info)
             self.save()
@@ -81,9 +105,18 @@ class Deployment:
             self.process.close()
             self.record.update(closed=True, forced_cleanup=self.process.forced,
                                service_exit_code=self.process.process.returncode)
-        if self.container is not None:
-            from .container import hand_back, remove
-            remove(self.container)
+        cid = ""
+        if self.container_cidfile is not None and self.container_cidfile.is_file():
+            try:
+                cid = self.container_cidfile.read_text(encoding="utf-8").strip()
+            except OSError:
+                cid = ""
+        if cid:
+            from .container import remove
+            self.record["container_id"] = cid
+            remove(cid)
+        if (self._started or cid) and self.container_python is not None:
+            from .container import hand_back
             hand_back(self.container_python, self.output)
         self.save()
         self._closed = True
