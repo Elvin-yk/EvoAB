@@ -1469,6 +1469,19 @@ assert published == [
                 self.assertGreater(fb["progress"]["total_steps"], 1)
                 self.assertTrue(fb["stop_confirmed"])
                 self.assertFalse(out.action.complete)
+
+                # Verify abort_motion uses a short bounded timeout even when EnvironmentClient has a 450s timeout.
+                from unittest.mock import patch
+                seen_timeouts: list[float] = []
+                orig_req = client._transport.request
+
+                def spy_request(method, path, **kwargs):
+                    seen_timeouts.append(kwargs.get("timeout_s"))
+                    return orig_req(method, path, **kwargs)
+
+                with patch.object(client._transport, "request", side_effect=spy_request):
+                    client.abort_motion("timeout")
+                self.assertEqual(seen_timeouts, [2.0])
             finally:
                 client.close()
                 server.stop()

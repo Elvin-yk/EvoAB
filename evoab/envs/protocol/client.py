@@ -155,12 +155,13 @@ class EnvironmentClient:
     def finish(self, request: FinishRequest) -> dict:
         return self._post("finish", request, exclude_none=True)
 
-    def abort_motion(self, reason: str = "cancelled") -> dict | None:
+    def abort_motion(self, reason: str = "cancelled", *, timeout_s: float | None = None) -> dict | None:
         """Out-of-band motion abort signal that does not block on an in-flight write."""
         if self._closed or self.info is None:
             return None
         body = AbortRequest(episode_id=self.info.episode_id, reason=reason).model_dump_json().encode()
-        return json.loads(self._request("POST", "abort", body, read_only=True))
+        abort_timeout = min(2.0, self.timeout_s) if timeout_s is None else min(float(timeout_s), self.timeout_s)
+        return json.loads(self._request("POST", "abort", body, read_only=True, timeout_s=abort_timeout))
 
     def outcome(self) -> dict:
         return self._get("outcome")
@@ -253,7 +254,8 @@ class EnvironmentClient:
         # reads never wait on the client's mutation lock.
         return json.loads(self._request("GET", path))
 
-    def _request(self, method: str, path: str, body: bytes | None = None, *, read_only: bool = False) -> bytes:
+    def _request(self, method: str, path: str, body: bytes | None = None, *, read_only: bool = False,
+                 timeout_s: float | None = None) -> bytes:
         if self._closed:
             raise RuntimeError("Environment client is closed")
         headers = {"Content-Type": "application/json"}
@@ -263,7 +265,7 @@ class EnvironmentClient:
                 headers["X-Episode-Instance-ID"] = self.info.episode_instance_id
         try:
             return self._transport.request(method, path, content=body, headers=headers,
-                                           timeout_s=self.timeout_s).content
+                                           timeout_s=self.timeout_s if timeout_s is None else timeout_s).content
         except HttpCallError as error:
             try:
                 payload = json.loads(error.content)
