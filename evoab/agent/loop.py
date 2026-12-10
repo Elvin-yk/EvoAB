@@ -164,7 +164,7 @@ class NativeAgent:
         runtime = LLMRuntime.capture(
             client._provider,
             client.model,
-            context_window_tokens=200_000,
+            context_window_tokens=getattr(client, "context_window_tokens", None) or 200_000,
             model_preset=self.preset,
         ).with_generation_overrides(
             reasoning_effort=client.reasoning_effort,
@@ -305,6 +305,7 @@ class NativeAgent:
                 steps_used=hook.completed_rounds + hook.completed_tool_calls,
                 elapsed_s=time.time() - started,
                 trace_format="native",
+                usage=sum_usages(hook.round_usages, requests_per_item=1),
             )
         if cancelled or self._cancel_event.is_set():
             return AgentResult(
@@ -317,6 +318,7 @@ class NativeAgent:
                 steps_used=hook.completed_rounds + hook.completed_tool_calls,
                 elapsed_s=time.time() - started,
                 trace_format="native",
+                usage=sum_usages(hook.round_usages, requests_per_item=1),
             )
         round_usages = getattr(outcome, "round_usages", None) or ()
         usage = sum_usages(round_usages, requests_per_item=1)
@@ -325,11 +327,21 @@ class NativeAgent:
             if hook.stopped_by_episode
             else (None if outcome.stop_reason == "completed" else outcome.stop_reason)
         )
+        provider_error = (
+            outcome.error
+            if outcome.error is not None
+            and (
+                outcome.stop_reason == "error"
+                or getattr(outcome, "failure_error_kind", None) is not None
+            )
+            else None
+        )
         return AgentResult(
             success=outcome.error is None,
             message="" if hook.stopped_by_episode else (outcome.final_content or ""),
             error=outcome.error,
             stop_reason=stop_reason,
+            provider_error=provider_error,
             turns_used=len(outcome.round_usages),
             tool_calls=len(outcome.tools_used),
             steps_used=len(outcome.round_usages) + len(outcome.tools_used),

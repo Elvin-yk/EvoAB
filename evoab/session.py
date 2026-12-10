@@ -581,6 +581,7 @@ class Session:
         self._role_runs = 0
         self._role_lock = threading.Lock()
         self._cancel_event = threading.Event()
+        self._user_cancelled = threading.Event()
         self.result: RunResult | None = None
         self.events = EventBus()
         self._subscriptions = EventSubscriptions(self.events)
@@ -876,6 +877,7 @@ class Session:
     def cancel(self) -> None:
         if self._closed:
             return
+        self._user_cancelled.set()
         self._abort_active_work("interrupted")
         with self._role_lock:
             agents = [self._agent, *self._role_agents]
@@ -902,7 +904,7 @@ class Session:
                 self._started,
                 ready_at=self._ready_at,
                 agent_started_at=self._agent_started_at,
-                cancelled=self._cancel_event.is_set(),
+                cancelled=self._user_cancelled.is_set(),
                 bus=self.events,
             )
         finally:

@@ -159,6 +159,19 @@ class RobotTool(Tool):
         return self._spec.get("input_schema") or self._spec.get("parameters") or {"type": "object", "properties": {}}
 
     async def execute(self, **kwargs: Any) -> Any:
+        if self._hook is not None and self._hook.episode_should_stop():
+            self._hook.stopped_by_episode = True
+            return ToolResult.error(
+                json.dumps(
+                    {
+                        "success": False,
+                        "error": "Episode already ended.",
+                        "no_execution": True,
+                        "stop_reason": "episode_ended",
+                    },
+                    ensure_ascii=False,
+                )
+            )
         started_at = time.time()
         clock = time.perf_counter()
         result = None
@@ -232,6 +245,7 @@ class RecordingHook(AgentHook):
         self.stopped_by_episode = False
         self.completed_rounds = 0
         self.completed_tool_calls = 0
+        self.round_usages: list[Any] = []
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "rounds.jsonl"
         self.live_path = root / "live_state.json"
@@ -264,6 +278,9 @@ class RecordingHook(AgentHook):
 
     def bind_spec(self, spec: Any) -> None:
         self._spec = spec
+
+    def episode_should_stop(self) -> bool:
+        return bool(self._should_stop is not None and self._should_stop())
 
     def wants_streaming(self) -> bool:
         return True
@@ -662,6 +679,9 @@ class RecordingHook(AgentHook):
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
         self.completed_rounds += 1
+        response_usage = getattr(response, "usage", None)
+        if response_usage is not None:
+            self.round_usages.append(response_usage)
         if self._should_stop is not None and self._spec is not None and self._should_stop():
             self.stopped_by_episode = True
             self._spec.max_iterations = context.iteration + 1

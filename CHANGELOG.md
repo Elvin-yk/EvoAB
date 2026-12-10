@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Fix runtime abort, scheduling, replanning, and code-worker reliability, and
+  expand CI validation:
+  - Separate episode timeout from user cancellation in `Session` so timeouts
+    preserve `failure_category="timeout"` and still run post-seal VLM
+    verification; preserve completed-round token `usage` on abort, propagate
+    `provider_error`, use `ModelClient.context_window_tokens`, and refuse
+    remaining tool calls in a batch once the episode ends.
+  - Cancel and clear queued jobs in `ResourceScheduler.close()` before joining
+    exclusive workers so queued actions never execute after shutdown/abort.
+  - Fix `ReplanningToolExecutor` deadlocks for `move_chunk` (remove
+    contradictory `replan_observation=True`), `run_code`, and `actor_act` by
+    emitting explicit `ActionOutcome` receipts.
+  - Isolate `tools/code/worker.py` JSON-RPC responses onto a dedicated OS pipe
+    (`EVOAB_CODE_RPC_FD`), drain worker `stdout`/`stderr` in background threads,
+    terminate full POSIX process groups on cancel/timeout, and strip service
+    URLs (`EVOAB_ENV_URL`, `EVOAB_SAM3_URL`, `EVOAB_ACTION_MODEL_URL`) from
+    worker environments.
+  - Run all 15 pure-CPU offline validation suites in GitHub Actions CI.
+
 - Studio robot debugging and `evoab run --robot-sim PROFILE --task TASK` can
   launch a host-configured MuJoCo scene and release it after the run. To use
   automatic startup, install a robot profile on the simulation host. Existing

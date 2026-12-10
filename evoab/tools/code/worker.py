@@ -71,83 +71,89 @@ def main() -> int:
     namespace = _new_namespace(workspace, robot_instance)
 
     rpc_in = sys.stdin
-    rpc_out = sys.stdout
+    rpc_fd_raw = os.environ.pop("EVOAB_CODE_RPC_FD", None)
+    rpc_out = os.fdopen(int(rpc_fd_raw), "w", encoding="utf-8") if rpc_fd_raw else sys.stdout
+    try:
+        for raw in rpc_in:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                req = json.loads(raw)
+            except ValueError as error:
+                rpc_out.write(json.dumps({"ok": False, "error": f"Invalid RPC payload: {error}"}) + "\n")
+                rpc_out.flush()
+                continue
 
-    for raw in rpc_in:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            req = json.loads(raw)
-        except ValueError as error:
-            rpc_out.write(json.dumps({"ok": False, "error": f"Invalid RPC payload: {error}"}) + "\n")
-            rpc_out.flush()
-            continue
+            if req.get("cmd") == "shutdown":
+                break
 
-        if req.get("cmd") == "shutdown":
-            break
+            if req.get("reset"):
+                namespace = _new_namespace(workspace, robot_instance)
+            elif robot_instance is not None and "robot" not in namespace:
+                namespace["robot"] = robot_instance
 
-        if req.get("reset"):
-            namespace = _new_namespace(workspace, robot_instance)
-        elif robot_instance is not None and "robot" not in namespace:
-            namespace["robot"] = robot_instance
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            ok = True
+            tb_text = ""
+            exit_code = 0
 
-        stdout_buf = io.StringIO()
-        stderr_buf = io.StringIO()
-        ok = True
-        tb_text = ""
-        exit_code = 0
+            importlib.invalidate_caches()
+            rel_path = req.get("path")
+            entry = req.get("entry")
+            code = req.get("code")
 
-        importlib.invalidate_caches()
-        rel_path = req.get("path")
-        entry = req.get("entry")
-        code = req.get("code")
-
-        try:
-            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-                if rel_path:
-                    target = (workspace / rel_path).resolve()
-                    if not target.is_relative_to(workspace) or not target.is_file():
-                        raise FileNotFoundError(f"Code file not found in workspace: {rel_path}")
-                    source = target.read_text(encoding="utf-8")
-                    namespace["__file__"] = str(target)
-                    exec(compile(source, str(rel_path), "exec"), namespace)
-                if entry:
-                    fn = namespace.get(entry)
-                    if not callable(fn):
-                        raise NameError(f"Entry point {entry!r} is not a callable in the current workspace")
-                    returned = fn()
-                    if returned is not None:
-                        print(returned)
-                if code:
-                    exec(compile(str(code), "<run_code>", "exec"), namespace)
-        except SystemExit as exc:
-            code_val = exc.code
-            if code_val not in (None, 0):
+            try:
+                with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                    if rel_path:
+                        target = (workspace / rel_path).resolve()
+                        if not target.is_relative_to(workspace) or not target.is_file():
+                            raise FileNotFoundError(f"Code file not found in workspace: {rel_path}")
+                        source = target.read_text(encoding="utf-8")
+                        namespace["__file__"] = str(target)
+                        exec(compile(source, str(rel_path), "exec"), namespace)
+                    if entry:
+                        fn = namespace.get(entry)
+                        if not callable(fn):
+                            raise NameError(f"Entry point {entry!r} is not a callable in the current workspace")
+                        returned = fn()
+                        if returned is not None:
+                            print(returned)
+                    if code:
+                        exec(compile(str(code), "<run_code>", "exec"), namespace)
+            except SystemExit as exc:
+                code_val = exc.code
+                if code_val not in (None, 0):
+                    ok = False
+                    exit_code = code_val if isinstance(code_val, int) else 1
+                    tb_text = f"SystemExit: {code_val}"
+            except BaseException:  # noqa: BLE001 - capture any runtime error inside user code
                 ok = False
-                exit_code = code_val if isinstance(code_val, int) else 1
-                tb_text = f"SystemExit: {code_val}"
-        except BaseException:  # noqa: BLE001 - capture any runtime error inside user code
-            ok = False
-            exit_code = 1
-            tb_text = traceback.format_exc()
+                exit_code = 1
+                tb_text = traceback.format_exc()
 
-        reply = {
-            "ok": ok,
-            "exit_code": exit_code,
-            "stdout": stdout_buf.getvalue(),
-            "stderr": stderr_buf.getvalue(),
-            "traceback": tb_text,
-            "defined_names": _summarize_namespace(namespace),
-        }
-        rpc_out.write(json.dumps(reply, ensure_ascii=False) + "\n")
-        rpc_out.flush()
-
-    if robot_instance is not None:
-        try:
-            robot_instance.close()
-        except Exception:  # noqa: BLE001
-            pass
+            reply = {
+                "ok": ok,
+                "exit_code": exit_code,
+                "stdout": stdout_buf.getvalue(),
+                "stderr": stderr_buf.getvalue(),
+                "traceback": tb_text,
+                "defined_names": _summarize_namespace(namespace),
+            }
+            rpc_out.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            rpc_out.flush()
+    finally:
+        if rpc_out is not sys.stdout:
+            try:
+                rpc_out.close()
+            except OSError:
+                pass
+        if robot_instance is not None:
+            try:
+                robot_instance.close()
+            except Exception:  # noqa: BLE001
+                pass
     return 0
 
 

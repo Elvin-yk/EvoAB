@@ -227,7 +227,7 @@ class ResourceScheduler:
                 queue = self._queues[resource_key]
                 while not queue and not self._closed:
                     condition.wait()
-                if self._closed and not queue:
+                if self._closed:
                     return
                 job_id, fn = queue.popleft()
                 self._refresh_positions(resource_key)
@@ -330,8 +330,14 @@ class ResourceScheduler:
             if self._closed:
                 return []
             self._closed = True
+            for resource_key, queue in self._queues.items():
+                for job_id, _ in list(queue):
+                    self._registry.cancel_if_queued(job_id, reason="scheduler_closed")
+                queue.clear()
+                self._refresh_positions(resource_key)
             for condition in self._wakeups.values():
                 condition.notify_all()
+        self._notify()
 
         deadline = time.monotonic() + max(0.0, drain_timeout)
         for worker in self._workers.values():

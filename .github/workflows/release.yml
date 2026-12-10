@@ -36,6 +36,17 @@ jobs:
           python scripts/validation/tool_context.py
           python scripts/validation/recipe_composition.py
           python scripts/validation/robot_kinematics.py
+          python scripts/validation/body_motion.py
+          python scripts/validation/build_network_and_artifacts.py
+          python scripts/validation/calvin_actor.py
+          python scripts/validation/libero_actor.py
+          python scripts/validation/observation_toolpackage.py
+          python scripts/validation/rmbench_actor.py
+          python scripts/validation/studio_archives.py
+          python scripts/validation/studio_workbench.py
+          python scripts/validation/token_usage.py
+          python scripts/validation/openarm_capsules/test_capsules.py
+          python scripts/validation/r1_lite_capsules/test_path.py
 
   build:
     runs-on: ubuntu-latest

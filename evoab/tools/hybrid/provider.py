@@ -3,6 +3,7 @@ from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.tools.presentation import state_for_model
 from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
 from evoab.tools.toolkit import (
+    ActionOutcome,
     ToolOutput,
     ToolProvider,
     ToolSpec,
@@ -91,15 +92,38 @@ class HybridTools(ToolProvider):
         except Exception as error:  # noqa: BLE001 - surface optional image persistence failures
             image_error = f"{type(error).__name__}: {error}"
         uncertain = summary["execution_uncertain"]
-        return ToolOutput(success=summary["error"] is None, error=summary["error"], extra={
+        no_execution = not summary["execution_started"] and not uncertain
+        succeeded = summary["error"] is None and not uncertain
+        if uncertain:
+            action = ActionOutcome(complete=False, executed="unknown", stopped=None)
+        elif succeeded:
+            action = ActionOutcome(
+                complete=True,
+                executed="full" if summary["executed_actions"] else "none",
+                stopped=True,
+            )
+        elif no_execution:
+            action = ActionOutcome(complete=False, executed="none", stopped=True)
+        else:
+            action = ActionOutcome(complete=False, executed="partial", stopped=True)
+        extra = {
             "state": state_for_model(self.episode.state.model_dump(mode="json")),
             "execution": {**{key: summary[key] for key in ("executed_actions", "chunks_executed", "acknowledged_commands",
                 "execution_started", "duration_s", "stop_reason", "execution_uncertain")},
-                "no_execution": not summary["execution_started"] and not uncertain},
+                "no_execution": no_execution},
             "assessment": {"observed_state_version": chunk["observed_state_version"] if assessment else None,
                 "execution_status": assessment.get("execution_status"), "execution_evidence": assessment.get("execution_evidence"),
                 "stop_evidence": summary["error"] or (chunk.get("yield", {}).get("reason") if chunk else None)
                     or (decision.get("reason") if decision.get("mode") == "stop" else None)},
             **metadata, "image_cameras": [image.name for image in images],
             "error_stage": summary.get("error_stage"),
-            "artifact_error": "; ".join(filter(None, (summary["artifact_error"], image_error))) or None}, images=images)
+            "artifact_error": "; ".join(filter(None, (summary["artifact_error"], image_error))) or None}
+        if no_execution:
+            extra["no_execution"] = True
+        return ToolOutput(
+            success=summary["error"] is None,
+            error=summary["error"],
+            extra=extra,
+            images=images,
+            action=action,
+        )
