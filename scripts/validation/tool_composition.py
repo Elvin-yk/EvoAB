@@ -454,6 +454,10 @@ class CompositionChecks(unittest.TestCase):
             args = SimpleNamespace(benchmark="my_bench", task="reach")
             apply_target(args)
             self.assertEqual((args.integration, args.runtime_profile, args.task), ("custom", "my_bench", "reach"))
+            args = SimpleNamespace(benchmark="my_bench", task="kitchen/open_drawer")
+            apply_target(args)
+            self.assertEqual((args.integration, args.runtime_profile, args.task),
+                             ("custom", "my_bench", "kitchen/open_drawer"))
         from evoab.cli import build_parser
         parser = build_parser()
         with self.assertRaises(SystemExit), patch("sys.stderr"):
