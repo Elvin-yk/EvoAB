@@ -389,18 +389,31 @@ def uninstall(runs_root: Path, integration: str, profile: str = "default", *, ti
     from evoab.envs.docker import container as runtime_images
 
     info = _BY_INTEGRATION.get(integration)
-    if info is None or info.integration == "custom":
+    if info is None:
         raise ValueError(f"unknown benchmark {integration!r}")
-    if container_info(integration) is None:
-        raise ValueError(f"{integration} has no Docker recipe to uninstall")
-    if profile not in (info.profiles or ("default",)):
-        raise ValueError(f"unknown profile {profile!r} for {integration}")
-    for record_path in _setup_dir(runs_root).glob(f"{integration}-*.json"):
+    if info.integration == "custom":
+        from evoab.envs.custom import manifest as manifests
+        try:
+            manifests.path_for(profile)
+        except ValueError as error:
+            raise ValueError(f"unknown custom benchmark {profile!r}") from error
+        image_owner = f"custom-{profile}"
+        setup_records = [_setup_record(runs_root, "custom", profile)]
+        launch_matches = lambda item: item.get("integration") == "custom" and item.get("profile") == profile
+    else:
+        if container_info(integration) is None:
+            raise ValueError(f"{integration} has no Docker recipe to uninstall")
+        if profile not in (info.profiles or ("default",)):
+            raise ValueError(f"unknown profile {profile!r} for {integration}")
+        image_owner = integration
+        setup_records = list(_setup_dir(runs_root).glob(f"{integration}-*.json"))
+        launch_matches = lambda item: item.get("integration") == integration
+    for record_path in setup_records:
         job = jobs.read_record(record_path)
         if job is not None and jobs.is_running(job):
             raise ValueError(f"{integration} is being prepared; wait for deployment to finish")
     from evoab.apps.workbench.runs import load_launches
-    if any(item.get("integration") == integration and item.get("alive") for item in load_launches(runs_root)):
+    if any(launch_matches(item) and item.get("alive") for item in load_launches(runs_root)):
         raise ValueError(f"{integration} has a running evaluation; stop it first")
     runtime = _shown_runtime(integration, profile, preferred_runtimes())
     if runtime is None:
@@ -408,7 +421,7 @@ def uninstall(runs_root: Path, integration: str, profile: str = "default", *, ti
     if not runtime.root.resolve().is_relative_to(cache_root().resolve()):
         raise ValueError("The recorded runtime is outside the EvoAB cache; not uninstalling it")
     try:
-        result = runtime_images.uninstall_runtime(runtime.root, integration,
+        result = runtime_images.uninstall_runtime(runtime.root, image_owner,
                                                   others=_recorded_images(runtime.root), timeout=timeout)
     except TimeoutError as error:
         raise ValueError(f"{integration} is being prepared; wait for deployment to finish") from error

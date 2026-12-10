@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from evoab.envs.protocol.contracts import (
-    ArmDescription, ArmState, CameraDescription, EnvironmentDescription, EnvironmentState, Pose, PoseCommand,
+    ArmControlCapabilities, ArmDescription, ArmState, CameraDescription, EnvironmentDescription, EnvironmentState, Pose, PoseCommand,
     RequestRejected, StepReceipt,
 )
 from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation, image_recording_stride
@@ -82,6 +82,7 @@ class GymAdapter:
         cameras = list(self.obs_map["cameras"])
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=0.1,
+                                 control=ArmControlCapabilities(commands=["pose"]),
                                  grasp_site_description=self.obs_map.get("pose_description") or "end effector")],
             cameras=[CameraDescription(name=name, has_depth=False, has_calibration=False) for name in cameras],
             control_frequency_hz=float(manifest["control_hz"]), max_episode_steps=self.max_steps,
