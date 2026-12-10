@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Require local loopback operator authorization (with strict same-origin and
+  `Sec-Fetch-Site` CSRF checks) on all mutating Studio routes, host-log/import
+  inspection endpoints, and `/model-ui/*` settings/action routes. Reject
+  `user_tools` and `prompt.files` injection through workbench launch overrides,
+  contain `prompt.files` strictly inside the recipe's method directory, and
+  validate benchmark setup profiles before creating setup records.
+
 - Studio robot debugging and `evoab run --robot-sim PROFILE --task TASK` can
   launch a host-configured MuJoCo scene and release it after the run. To use
   automatic startup, install a robot profile on the simulation host. Existing

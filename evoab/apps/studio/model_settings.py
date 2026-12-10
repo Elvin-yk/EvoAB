@@ -28,8 +28,19 @@ _OPERATIONS = {
 }
 
 
-def model_settings_router():
+def model_settings_router(*, authorize_operator=None):
     router = APIRouter(prefix="/model-ui")
+
+    def _require_operator(request: Request) -> None:
+        if authorize_operator is not None:
+            authorize_operator(request)
+            return
+        peer = request.client.host if request.client else ""
+        if peer not in {"127.0.0.1", "::1"}:
+            raise HTTPException(403, "Use loopback Studio or an authenticated loopback tunnel")
+        origin = request.headers.get("origin")
+        if origin is not None and urlsplit(origin).netloc != request.headers.get("host"):
+            raise HTTPException(403, "Use loopback Studio or an authenticated loopback tunnel")
 
     @lru_cache(maxsize=1)
     def oauth_flows():
@@ -94,18 +105,21 @@ def model_settings_router():
         return FileResponse(path, media_type=media_type, headers={**IMMUTABLE, "Content-Encoding": "gzip"})
 
     @router.get("/settings")
-    def settings():
+    def settings(request: Request):
+        _require_operator(request)
         from nanobot.webui import settings_api
         catalog._activate()
         return settings_api.settings_payload(config_path=catalog.config_path())
 
     @router.get("/settings/nanobot-features")
-    def features():
+    def features(request: Request):
+        _require_operator(request)
         from nanobot.webui.nanobot_features_api import nanobot_features_payload
         return nanobot_features_payload(config_path=catalog.config_path())
 
     @router.get("/settings/{kind}")
     def model_catalog(kind: str, request: Request):
+        _require_operator(request)
         from nanobot.webui import settings_api
         readers = {"provider-models": settings_api.provider_models_payload,
                    "model-api": settings_api.model_api_resolution_payload}
@@ -118,15 +132,13 @@ def model_settings_router():
 
     @router.post("/actions/{action}")
     def mutate(action: str, request: Request, payload: dict = Body(...)):
+        _require_operator(request)
         from nanobot.optional_features import OptionalFeatureError
         from nanobot.webui import settings_api
         from nanobot.webui.nanobot_features_api import nanobot_features_action
         from nanobot.webui.settings_contracts import WebUISettingsError
         from nanobot.webui.settings_services import WebUISettingsConfig
 
-        origin = request.headers.get("origin")
-        if origin and urlsplit(origin).netloc != request.headers.get("host"):
-            raise HTTPException(403)
         catalog._activate()
         config_path = catalog.config_path()
         if action == "settings.runtime_config.update":

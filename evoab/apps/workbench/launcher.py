@@ -310,6 +310,28 @@ def validate(request: LaunchRequest) -> dict:
     return task
 
 
+def _role_host_refs(recipe: Recipe) -> tuple[set[tuple[str, Any]], set[tuple[str, str]]]:
+    user_tool_files: set[tuple[str, Any]] = set()
+    prompt_files: set[tuple[str, str]] = set()
+    for role_name, role in recipe.roles.items():
+        for capability in role.capabilities:
+            if capability.id == "user_tools":
+                user_tool_files.add((role_name, capability.options.get("file")))
+        for file_path in role.prompt.files:
+            prompt_files.add((role_name, file_path))
+    return user_tool_files, prompt_files
+
+
+def _check_safe_recipe_overrides(base: Recipe, overridden: Recipe) -> None:
+    """Prevent launch parameters from injecting host Python modules or prompt files."""
+    base_tools, base_prompts = _role_host_refs(base)
+    next_tools, next_prompts = _role_host_refs(overridden)
+    if next_tools - base_tools:
+        raise ValueError("user_tools cannot be added or retargeted via launch parameters")
+    if next_prompts - base_prompts:
+        raise ValueError("prompt.files cannot be added or retargeted via launch parameters")
+
+
 def resolve_run_recipe(request: LaunchRequest, method: dict) -> Recipe:
     """Compile the method with the requested parameters before starting a process."""
     from evoab.recipe.compiler import compile_recipe
@@ -327,6 +349,7 @@ def resolve_run_recipe(request: LaunchRequest, method: dict) -> Recipe:
             raise ValueError("Agent cards require a single-role recipe")
         roles = team_roles(request.integration, request.team)
         recipe = with_overrides(recipe, {"roles": roles})
+    _check_safe_recipe_overrides(entry.recipe, recipe)
     spec = load_integration(request.integration).get_integration_spec()
     if request.visible_tools is not None:
         recipe = _narrow_entry_tools(recipe, compile_recipe(recipe, spec, base_dir=entry.root),

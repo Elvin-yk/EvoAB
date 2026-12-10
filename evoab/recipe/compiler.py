@@ -116,16 +116,16 @@ def _compile_role(name: str, role: Role, catalog: dict, spec: Any, base_dir: Pat
 
 
 def _resolve(path: str, base_dir: Path | None) -> Path:
+    if base_dir is None:
+        raise ValueError(f"prompt file {path!r} needs a method directory")
     candidate = Path(path).expanduser()
-    if not candidate.is_absolute():
-        if base_dir is None:
-            raise ValueError(f"relative prompt file {path!r} needs a method directory")
-        candidate = (base_dir / candidate).resolve()
-        if not candidate.is_relative_to(base_dir.resolve()):
-            raise ValueError(f"prompt file {path!r} must stay inside its method directory")
-    if not candidate.is_file():
+    resolved_base = base_dir.resolve()
+    resolved = candidate.resolve() if candidate.is_absolute() else (resolved_base / candidate).resolve()
+    if not resolved.is_relative_to(resolved_base):
+        raise ValueError(f"prompt file {path!r} must stay inside its method directory")
+    if not resolved.is_file():
         raise ValueError(f"prompt file {path!r} does not exist")
-    return candidate
+    return resolved
 
 
 def _prompt_text(role: Role, base_dir: Path | None) -> str:

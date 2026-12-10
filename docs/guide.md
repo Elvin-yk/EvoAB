@@ -130,10 +130,13 @@ MP4. The generated movies share a 1 GiB limit under
 there to make room. Studio discovers runs and aliases inside the configured runs
 root. To open a separate archive, select it explicitly with `evoab replay PATH`.
 An archive with only an MP4 or WebM is playable and has an unverified outcome.
-Studio requires the local operator connection for original camera images and raw
-run files, including originals in its replay monitor. Viewers with access to
-Studio can read run summaries, structured traces and resized replay previews
-from the selected runs root and its discovered subdirectories.
+Studio requires a loopback connection or an authenticated loopback SSH tunnel
+(same-origin requests only) for all mutating operations (launching or stopping
+runs, editing settings, deploying or uninstalling benchmarks, managing model
+providers/presets and `/model-ui/*` settings), as well as detailed traces, run
+logs, original camera images, videos and raw run files. Without operator
+access, only high-level run lists, benchmark catalogs and resized `/replay`
+monitor previews are readable.
 Runs without recorded footage show an empty state.
 The sidebar footer links to **模型** (provider and preset management), **评测集**
 (Docker deployment, offline image import and uninstall) and **用量** (30-day
