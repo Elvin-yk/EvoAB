@@ -23,6 +23,7 @@ from PIL import Image
 from tool_composition import Environment, config
 from evoab import AgentConfig, Session
 from evoab.agent.context.tool_turn import (
+    format_robot_state_snapshot,
     latest_located_objects,
     latest_robot_state,
     latest_tool_turn,
@@ -232,19 +233,47 @@ class ToolContextTests(unittest.TestCase):
         window = latest_tool_turn(initial, transcript, arm_control_frames=frames)
         self.assertEqual(len(window), 5)
         maintained = json.loads(window[1]["content"])
-        slot = maintained["robot_state"]
-        # Top-level robot_state must NOT hardcode frame="world"; each arm carries its own control_frame.
-        self.assertNotIn("frame", slot)
-        self.assertEqual((slot["step"], slot["state_version"], slot["source"]), (12, 12, "move"))
-        self.assertNotIn("base", slot)
-        self.assertNotIn("torso", slot)
-        self.assertEqual(slot["arms"]["left"]["control_frame"], "base_link")
-        self.assertEqual(slot["arms"]["right"]["control_frame"], "arm_origin")
-        self.assertEqual(slot["arms"]["right"]["gripper"]["opening_m"], 0.04624)
-        self.assertNotIn("T_world_from_root", slot["arms"]["left"])
+        rs = maintained["robot_state"]
+        self.assertEqual(set(rs), {"initial_pose", "now_pose"})
+        init_pose, now_pose = rs["initial_pose"], rs["now_pose"]
+        # Step-0 view_env_state populates initial_pose while never rolling back now_pose (step 12).
+        self.assertEqual((init_pose["step"], init_pose["state_version"], init_pose["source"]), (0, 0, "view_env_state"))
+        self.assertNotIn("frame", init_pose)
+        self.assertNotIn("frame", now_pose)
+        self.assertEqual((now_pose["step"], now_pose["state_version"], now_pose["source"]), (12, 12, "move"))
+        self.assertNotIn("base", now_pose)
+        self.assertNotIn("torso", now_pose)
+        self.assertEqual(now_pose["arms"]["left"]["control_frame"], "base_link")
+        self.assertEqual(now_pose["arms"]["right"]["control_frame"], "arm_origin")
+        self.assertEqual(now_pose["arms"]["right"]["gripper"]["opening_m"], 0.04624)
+        self.assertNotIn("T_world_from_root", now_pose["arms"]["left"])
         # Failed view_env_state is captured in working_memory.recent_notes without rolling back robot_state.
         self.assertEqual(maintained["working_memory"]["recent_notes"][0]["tool"], "view_env_state")
         self.assertFalse(maintained["working_memory"]["recent_notes"][0]["ok"])
+
+        # Delegated mid-episode role starts with Episode Step-0 initial_pose and live Step-12 now_pose.
+        step0 = format_robot_state_snapshot(
+            {
+                "arms": {"right": {"control_pose": {"position": [0.3, -0.2, 0.92], "quaternion": [1, 0, 0, 0]}, "joints": [0.0] * 6, "gripper": 1.0}},
+                "native_steps": 0, "state_version": 0,
+            },
+            arm_control_frames={"right": "x5_grasp_site"},
+            source="initial",
+        )
+        step12 = format_robot_state_snapshot(
+            {
+                "arms": {"right": {"control_pose": {"position": [0.39, -0.02, 0.81], "quaternion": [1, 0, 0, 0]}, "joints": [0.1] * 6, "gripper": 0.5}},
+                "native_steps": 12, "state_version": 12,
+            },
+            arm_control_frames={"right": "x5_grasp_site"},
+            source="delegation_start",
+        )
+        deleg_window = latest_tool_turn(initial, initial, initial_robot_state=step0, current_robot_state=step12)
+        deleg_rs = json.loads(deleg_window[1]["content"])["robot_state"]
+        self.assertEqual(deleg_rs["initial_pose"]["step"], 0)
+        self.assertEqual(deleg_rs["initial_pose"]["source"], "initial")
+        self.assertEqual(deleg_rs["now_pose"]["step"], 12)
+        self.assertEqual(deleg_rs["now_pose"]["source"], "delegation_start")
 
         # Mobile humanoid embodiment with base, torso, and live get_robot_status.
         humanoid = [{
@@ -260,7 +289,7 @@ class ToolContextTests(unittest.TestCase):
                 "torso": {"lift_m": 0.15, "pitch_rad": 0.05, "yaw_rad": 0.0},
             }),
         }]
-        humanoid_state = latest_robot_state(humanoid)
+        humanoid_state = latest_robot_state(humanoid)["now_pose"]
         self.assertNotIn("frame", humanoid_state)
         self.assertEqual(humanoid_state["state_version"], 8)
         self.assertEqual(humanoid_state["step"], 8)
@@ -324,7 +353,9 @@ class ToolContextTests(unittest.TestCase):
             {"role": "tool", "tool_call_id": "m5", "name": "move", "content": json.dumps(compact_v5)},
             {"role": "tool", "tool_call_id": "v0", "name": "view_env_state", "content": json.dumps(compact_v0)},
         ]
-        state = latest_robot_state(msgs, arm_control_frames={"right": "x5_grasp_site"})
+        rs = latest_robot_state(msgs, arm_control_frames={"right": "x5_grasp_site"})
+        state = rs["now_pose"]
+        self.assertEqual(rs["initial_pose"]["state_version"], 0)
         self.assertEqual(state["state_version"], 5)
         self.assertEqual(state["step"], 5)
         self.assertEqual(state["source"], "move")
@@ -360,7 +391,7 @@ class ToolContextTests(unittest.TestCase):
             }),
         }
         status_msg = {"role": "tool", "tool_call_id": "s9", "name": "get_robot_status", "content": status_out.model_json()}
-        merged = latest_robot_state([status_msg, old_view])
+        merged = latest_robot_state([status_msg, old_view])["now_pose"]
         self.assertEqual(merged["state_version"], 9)
         self.assertEqual(merged["source"], "get_robot_status")
 
@@ -369,7 +400,7 @@ class ToolContextTests(unittest.TestCase):
             "role": "tool", "tool_call_id": "s9_old", "name": "get_robot_status",
             "content": json.dumps({**status_out.extra, "call_ok": True, "measured_at": 150.0}),
         }
-        merged_same_v = latest_robot_state([status_msg, older_status])
+        merged_same_v = latest_robot_state([status_msg, older_status])["now_pose"]
         self.assertEqual(merged_same_v["measured_at"], 200.5)
 
         # Case 3: Legacy unversioned get_robot_status followed by view_env_state(step=0) must NOT roll back.
@@ -380,7 +411,7 @@ class ToolContextTests(unittest.TestCase):
                 "arms": {"arm": {"control_pose": {"position": [0.4, 0.1, 0.9], "quaternion": [1, 0, 0, 0]}}},
             }),
         }
-        merged_legacy = latest_robot_state([legacy_status, old_view])
+        merged_legacy = latest_robot_state([legacy_status, old_view])["now_pose"]
         self.assertEqual(merged_legacy["source"], "get_robot_status")
         self.assertEqual(merged_legacy["measured_at"], 300.0)
 
@@ -650,7 +681,7 @@ class ToolContextTests(unittest.TestCase):
             for m in window2
         ))
         slot2 = json.loads(window2[1]["content"])
-        self.assertEqual(slot2["robot_state"]["state_version"], 5)
+        self.assertEqual(slot2["robot_state"]["now_pose"]["state_version"], 5)
         wm2 = slot2["working_memory"]
         # Idempotent across compaction: counts did NOT double even though window1 contained both slot1 and t1_tools!
         self.assertEqual(wm2["skills"]["grasp_thin"], "Approach vertically at z+0.06m.")
@@ -671,7 +702,8 @@ class ToolContextTests(unittest.TestCase):
         }
         window3 = latest_tool_turn(initial, [*window2, t3_asst, t3_tool])
         slot3 = json.loads(window3[1]["content"])
-        self.assertEqual(slot3["robot_state"]["state_version"], 6)
+        self.assertEqual(slot3["robot_state"]["initial_pose"]["state_version"], 5)
+        self.assertEqual(slot3["robot_state"]["now_pose"]["state_version"], 6)
         self.assertEqual(slot3["working_memory"], wm2)
 
     def test_wire_retry_multi_tool_images_and_compacted_persistence(self):
@@ -721,29 +753,40 @@ class ToolContextTests(unittest.TestCase):
             self.assertEqual(len(sent), 8)
             # Timeout retry must send byte-for-byte identical request.
             self.assertEqual(sent[3], sent[4])
-            # Turn 1 has no maintained slot yet.
-            self.assertEqual(_maintained_slots(sent[0]), [])
-            # Turn 2 after capture_scene has robot_state only (no working_memory overhead on clean visual turns).
+            # Turn 1 ALREADY carries required robot_state with Step-0 initial_pose and now_pose.
+            turn1_slots = _maintained_slots(sent[0])
+            self.assertEqual(len(turn1_slots), 1)
+            self.assertEqual(set(turn1_slots[0]["robot_state"]), {"initial_pose", "now_pose"})
+            self.assertEqual(turn1_slots[0]["robot_state"]["initial_pose"]["step"], 0)
+            self.assertEqual(turn1_slots[0]["robot_state"]["initial_pose"]["source"], "initial")
+            self.assertEqual(turn1_slots[0]["robot_state"]["now_pose"]["step"], 0)
+            self.assertNotIn("located_objects", turn1_slots[0])
+            self.assertNotIn("working_memory", turn1_slots[0])
+            # Turn 2 after capture_scene keeps Step-0 initial_pose and updates now_pose.
             self.assertEqual(len(_maintained_slots(sent[1])), 1)
-            self.assertIn("robot_state", _maintained_slots(sent[1])[0])
+            self.assertEqual(_maintained_slots(sent[1])[0]["robot_state"]["initial_pose"]["source"], "initial")
+            self.assertEqual(_maintained_slots(sent[1])[0]["robot_state"]["now_pose"]["source"], "capture_scene")
             self.assertNotIn("located_objects", _maintained_slots(sent[1])[0])
             self.assertNotIn("working_memory", _maintained_slots(sent[1])[0])
             # Clean turns 3..6 omit working_memory while retaining robot_state + located_objects.
             for idx in range(2, 6):
                 slots = _maintained_slots(sent[idx])
                 self.assertEqual(len(slots), 1)
-                self.assertIn("robot_state", slots[0])
+                self.assertEqual(set(slots[0]["robot_state"]), {"initial_pose", "now_pose"})
+                self.assertEqual(slots[0]["robot_state"]["initial_pose"]["step"], 0)
                 self.assertIn("object a", slots[0].get("located_objects", {}))
                 self.assertNotIn("working_memory", slots[0])
             # Failed move turns record failure diagnostics in working_memory while preserving robot_state + located_objects.
             for idx in range(6, 8):
                 slots = _maintained_slots(sent[idx])
                 self.assertEqual(len(slots), 1)
-                self.assertIn("robot_state", slots[0])
+                self.assertEqual(set(slots[0]["robot_state"]), {"initial_pose", "now_pose"})
                 self.assertIn("object a", slots[0].get("located_objects", {}))
                 self.assertIn("recent_notes", slots[0].get("working_memory", {}))
             final_slot = _maintained_slots(sent[7])[0]
-            self.assertEqual(final_slot["robot_state"]["state_version"], 2)
+            self.assertEqual(final_slot["robot_state"]["initial_pose"]["state_version"], 0)
+            self.assertEqual(final_slot["robot_state"]["initial_pose"]["source"], "initial")
+            self.assertEqual(final_slot["robot_state"]["now_pose"]["state_version"], 2)
             self.assertEqual(final_slot["located_objects"]["object a"]["position_m"], [-0.01, -0.01, 0.5])
 
             def images(body):

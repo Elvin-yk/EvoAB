@@ -126,17 +126,22 @@ checked against:
   `abs_eef`, `delta_eef` (through the environment's IK), `joint_abs`.
 - **Context**: each tool-calling request sends the fixed initial prompt
   (instructions, task, and any initial observation), a maintained state block
-  containing in-place updated `robot_state` (embodiment-adaptive `arms`,
-  optional `base` and `torso`), per-object `located_objects` (keyed by
-  `locate`'s `target`), and bounded text-only `working_memory` (for loaded
-  skills, continuous `write_code`/`run_code` workspace state, `delegate_<role>`
-  reports, `check_move_feasibility`/failure diagnostics, and custom `@tool`
-  receipts), plus only the latest assistant tool-call batch, its receipts, and
-  its images. All slots start absent (pure visual closed-loop runs omit
-  `working_memory`), persist across compacted turns, and `robot_state` /
-  `located_objects` update monotonically by `(state_version, measured_at)` so
-  historical lookups, unversioned updates, or failed calls never roll them back.
-  Full round history is still recorded on disk for replay.
+  containing a required `robot_state` slot with two embodiment-adaptive
+  snapshots—immutable Step-0 `initial_pose` and monotonically updated
+  `now_pose` (`arms`, optional `base` and `torso`)—plus optional per-object
+  `located_objects` (keyed by `locate`'s `target`) and bounded text-only
+  `working_memory` (for loaded skills, continuous `write_code`/`run_code`
+  workspace state, `delegate_<role>` reports, `check_move_feasibility`/failure
+  diagnostics, and custom `@tool` receipts), followed by only the latest
+  assistant tool-call batch, its receipts, and its images. `robot_state` is
+  populated from Turn 1 using the episode's Step-0 state (`initial_pose` stays
+  pinned across turns and delegated roles so arm-reset tasks never re-query
+  `view_env_state(step=0)`), while `located_objects` and `working_memory` start
+  absent (pure visual closed-loop runs omit `working_memory`). All slots persist
+  across compacted turns, and `now_pose` / `located_objects` update
+  monotonically by `(state_version, measured_at)` so historical lookups,
+  unversioned updates, or failed calls never roll them back. Full round history
+  is still recorded on disk for replay.
 - **Loops**: single episode, or an episode sequence that carries programs.
 
 Perception: `locate` uses SAM3 when the recipe enables `segmentation` (the run

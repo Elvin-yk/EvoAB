@@ -95,6 +95,8 @@ class NativeAgent:
         deadline: float | None = None,
         on_abort: Callable[[str], None] | None = None,
         environment=None,
+        initial_robot_state: dict[str, Any] | None = None,
+        current_robot_state: dict[str, Any] | None = None,
     ) -> AgentResult:
         """Run the unified tool-calling loop with only this role's enabled tools registered."""
         from nanobot.agent.runner import AgentRunner, AgentRunSpec
@@ -185,7 +187,12 @@ class NativeAgent:
             + [{"role": "user", "content": user_blocks}]
         )
         runner = AgentRunner()
-        runner.context_governor = ToolTurnContext(messages, arm_control_frames=arm_control_frames(environment))
+        runner.context_governor = ToolTurnContext(
+            messages,
+            arm_control_frames=arm_control_frames(environment),
+            initial_robot_state=initial_robot_state,
+            current_robot_state=current_robot_state,
+        )
         session_key = f"evoab:{root.parent.name}"
         spec = AgentRunSpec(
             initial_messages=messages,
