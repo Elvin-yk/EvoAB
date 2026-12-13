@@ -5,6 +5,7 @@ registered grasp site; native controller conversion belongs to the integration.
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Annotated, Any, Literal
 
@@ -14,6 +15,7 @@ FiniteFloat = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 Vector3 = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
 Quaternion = tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
 LIVE_ROBOT_STATE = "live_robot_state"
+BASE_VELOCITY = "base_velocity"
 HOLD_CURRENT_POSE = "hold_current_pose"
 POSE_PATH_IK = "pose_path_ik"
 GRIPPER_PATH_CHECK = "gripper_path_check"
@@ -157,6 +159,38 @@ class EnvironmentState(Contract):
         return state
 
 
+class BaseMotionLimits(Contract):
+    """Limits published under base_velocity for one-period body velocity commands."""
+
+    max_linear_mps: FiniteFloat = Field(gt=0)
+    max_angular_radps: FiniteFloat = Field(gt=0)
+    braking_steps: int = Field(ge=1)
+    stall_timeout_s: FiniteFloat = Field(default=0.8, ge=0.2, le=10.0)
+
+
+class BaseOdometry(Contract):
+    """Episode-local planar odometry and measured forward, left and yaw velocities."""
+
+    pose: Vector3
+    body_velocity: Vector3
+
+    @property
+    def stationary(self) -> bool:
+        vx, vy, wz = self.body_velocity
+        return math.hypot(vx, vy) <= 0.015 and abs(wz) <= 0.03
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "x_m": round(self.pose[0], 5),
+            "y_m": round(self.pose[1], 5),
+            "yaw_rad": round(self.pose[2], 5),
+            "vx_mps": round(self.body_velocity[0], 4),
+            "vy_mps": round(self.body_velocity[1], 4),
+            "wz_radps": round(self.body_velocity[2], 4),
+            "stationary": self.stationary,
+        }
+
+
 class StateMeasurement(Contract):
     """Robot state sampled by the adapter without capturing images."""
 
@@ -249,8 +283,19 @@ class PathCommand(Contract):
     min_duration_s: FiniteFloat = Field(default=0., ge=0)
 
 
-ActionCommand = Annotated[PoseCommand | JointCommand | NativeCommand | PathCommand | BaseCommand | TorsoCommand,
-                          Field(discriminator="kind")]
+class BaseVelocityCommand(Contract):
+    """Body-frame velocity for exactly one native control period."""
+
+    kind: Literal["base_velocity"] = "base_velocity"
+    vx_mps: FiniteFloat = 0
+    vy_mps: FiniteFloat = 0
+    wz_radps: FiniteFloat = 0
+
+
+ActionCommand = Annotated[
+    PoseCommand | JointCommand | NativeCommand | PathCommand | BaseCommand | TorsoCommand | BaseVelocityCommand,
+    Field(discriminator="kind"),
+]
 
 
 class StepReceipt(Contract):
@@ -401,6 +446,10 @@ class ActionReply(Contract):
     trace: dict[str, Any] | None = None
     artifact_error: str | None = None
     execution_status: Literal["completed", "partial", "rejected", "unknown"] = "completed"
+
+    @property
+    def partially_executed(self) -> bool:
+        return self.execution_status == "partial" or self.feedback.get("execution_outcome") == "partial"
 
 
 class ProtocolError(Contract):

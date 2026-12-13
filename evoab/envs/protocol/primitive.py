@@ -11,6 +11,7 @@ from evoab.envs.protocol.contracts import (
     ActionCommand,
     ArmCommand,
     BaseCommand,
+    BaseVelocityCommand,
     EnvironmentState,
     HoldTarget,
     JointCommand,
@@ -52,6 +53,11 @@ class PrimitiveExecutor:
             if step_body is None:
                 raise RequestRejected(f"This environment cannot move its {command.kind}")
             receipt = step_body(command)
+        elif isinstance(command, BaseVelocityCommand):
+            step_base = getattr(self.backend, "step_base_velocity", None)
+            if step_base is None:
+                raise RequestRejected("This environment has no mobile base")
+            receipt = step_base(command)
         elif isinstance(command, PathCommand):
             step_path = getattr(self.backend, "step_path", None)
             if step_path is None:

@@ -19,25 +19,7 @@ import threading
 import time
 from typing import Protocol
 
-@dataclass(frozen=True)
-class BaseOdometry:
-    pose: tuple[float, float, float]
-    body_velocity: tuple[float, float, float]
-
-    @property
-    def stationary(self) -> bool:
-        return math.hypot(self.body_velocity[0], self.body_velocity[1]) <= 0.015 and abs(self.body_velocity[2]) <= 0.03
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "x_m": round(self.pose[0], 5),
-            "y_m": round(self.pose[1], 5),
-            "yaw_rad": round(self.pose[2], 5),
-            "vx_mps": round(self.body_velocity[0], 4),
-            "vy_mps": round(self.body_velocity[1], 4),
-            "wz_radps": round(self.body_velocity[2], 4),
-            "stationary": self.stationary,
-        }
+from evoab.envs.protocol.contracts import BaseOdometry
 
 GEAR_DISABLE = 0
 GEAR_PARK = 1

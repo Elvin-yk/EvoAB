@@ -59,6 +59,7 @@ class OpenArmDoraConfig(BaseModel):
     left_gripper_open_rad: FiniteFloat | None = None
     right_gripper_open_rad: FiniteFloat | None = None
     gravity_feedforward_max_rad: FiniteFloat = Field(default=0.10, ge=0.0, le=0.25)
+    tcp_z_m: FiniteFloat = Field(default=-0.13, ge=-0.30, le=0.30)
     max_episode_steps: int = Field(default=200, gt=0, le=5000)
     workspace: dict[Literal["left", "right"], Workspace] = Field(default_factory=dict)
 

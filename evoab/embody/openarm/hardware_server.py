@@ -15,7 +15,7 @@ from evoab.embody.openarm.dora_driver import OpenArmDoraConfig, OpenArmDoraDrive
 from evoab.embody.openarm.fw_mini_can import FWMiniCanBus
 from evoab.embody.openarm.kinematics import OpenArmDualKinematics
 from evoab.embody.runtime import RobotEpisodeAdapter, run_episode_server
-from evoab.envs.protocol.contracts import BASE_MOTION
+from evoab.envs.protocol.contracts import BASE_MOTION, BASE_VELOCITY
 
 DEFAULT_PORT = 18792
 
@@ -53,7 +53,9 @@ def build_openarm_hardware_adapter(
     camera_driver = cameras if cameras is not None else (
         OpenArmCameraDriver(config.cameras) if config.cameras else None
     )
-    kinematics_model = kinematics if kinematics is not None else OpenArmDualKinematics(config.arms.sides)
+    kinematics_model = (
+        kinematics if kinematics is not None else OpenArmDualKinematics(config.arms.sides, tcp_z=config.arms.tcp_z_m)
+    )
     chassis_bus: FWMiniCanBus | None = None
     try:
         adapter_kwargs = dict(
@@ -114,7 +116,7 @@ def main(argv: list[str] | None = None) -> None:
     def _capabilities(args: argparse.Namespace) -> tuple[str, ...]:
         config = load_hardware_config(args.hardware_config)
         if config.chassis is not None:
-            return ("pose", "published_observations", BASE_MOTION)
+            return ("pose", "published_observations", BASE_MOTION, BASE_VELOCITY)
         return ("pose", "published_observations")
 
     run_episode_server(

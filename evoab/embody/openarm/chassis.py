@@ -8,10 +8,15 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from evoab.embody.openarm.fw_mini_can import BaseOdometry, FWMiniCanBus
+from evoab.embody.openarm.fw_mini_can import FWMiniCanBus
 from evoab.embody.runtime.adapter import RobotEpisodeAdapter
 from evoab.envs.protocol.contracts import (
+    BASE_VELOCITY,
     BaseCommand,
+    BaseMotionLimits,
+    BaseOdometry,
+    BaseState,
+    BaseVelocityCommand,
     BodyPathCheckRequest,
     BodyPathFailure,
     EnvironmentState,
@@ -44,6 +49,7 @@ class OpenArmChassisConfig(BaseModel):
     max_episode_travel_m: FiniteFloat = Field(default=0.40, gt=0.05, le=5.0)
     position_tolerance_m: FiniteFloat = Field(default=0.012, gt=0.002, le=0.10)
     yaw_tolerance_rad: FiniteFloat = Field(default=0.025, gt=0.005, le=0.20)
+    braking_steps: int = Field(default=6, ge=1, le=20)
     stall_timeout_s: FiniteFloat = Field(default=8.0, ge=1.0, le=30.0)
 
 
@@ -60,19 +66,60 @@ class OpenArmMobileEpisodeAdapter(RobotEpisodeAdapter):
         self.chassis_bus = chassis_bus
         self.chassis_config = chassis_config
         super().__init__(*args, **kwargs)
+        self._publish_chassis_capabilities()
 
-    def _chassis_metadata(self) -> dict[str, Any]:
+    def _publish_chassis_capabilities(self) -> None:
+        cfg = self.chassis_config
+        limits = BaseMotionLimits(
+            max_linear_mps=cfg.max_linear_mps,
+            max_angular_radps=cfg.max_angular_radps,
+            braking_steps=cfg.braking_steps,
+            stall_timeout_s=min(10.0, max(0.8, cfg.stall_timeout_s)),
+        )
+        metadata = dict(self.description.metadata)
+        metadata["chassis"] = "fw-mini"
+        metadata[BASE_VELOCITY] = limits.model_dump()
+        for camera in self.description.cameras:
+            if camera.role == "scene" and camera.has_depth and camera.has_calibration:
+                metadata.setdefault(
+                    "base_navigation",
+                    {
+                        "camera": camera.name,
+                        "base_radius_m": 0.28,
+                        "self_filter_radius_m": 0.50,
+                        "floor_z_base_m": 0.0,
+                        "min_obstacle_height_m": 0.06,
+                        "max_obstacle_height_m": 0.90,
+                        "default_safety_margin_m": 0.08,
+                        "max_range_m": 4.0,
+                    },
+                )
+                break
+        self.description = self.description.model_copy(update={"metadata": metadata})
+
+    def _chassis_metadata(self) -> tuple[BaseState | None, dict[str, Any]]:
         meta: dict[str, Any] = {}
+        base_state: BaseState | None = None
         try:
             odom, fb, age_s = self.chassis_bus.read_odometry()
             dist = math.hypot(odom.pose[0], odom.pose[1])
-            meta["base_odometry"] = odom.to_dict()
+            base_state = BaseState(x_m=odom.pose[0], y_m=odom.pose[1], yaw_rad=odom.pose[2])
+            meta["base_odometry"] = odom.model_dump()
             meta["chassis_status"] = {
                 "gear": fb.gear,
                 "feedback_age_s": round(age_s, 3),
                 "distance_from_origin_m": round(dist, 4),
                 "max_episode_travel_m": self.chassis_config.max_episode_travel_m,
             }
+            if hasattr(self.chassis_bus, "read_wheel_angles_deg"):
+                angles = self.chassis_bus.read_wheel_angles_deg()
+                if angles is not None:
+                    meta["chassis_status"]["wheel_angles_deg"] = {
+                        "fl": round(angles[0], 2),
+                        "fr": round(angles[1], 2),
+                        "rl": round(angles[2], 2),
+                        "rr": round(angles[3], 2),
+                    }
         except Exception as exc:  # noqa: BLE001
             meta["chassis_status"] = {"error": str(exc)}
         io_state = self.chassis_bus.read_io_feedback()
@@ -92,12 +139,13 @@ class OpenArmMobileEpisodeAdapter(RobotEpisodeAdapter):
                 "battery_current_a": round(bms.current_a, 2),
                 "soc_pct": soc,
             }
-        return meta
+        return base_state, meta
 
     def _build_state(self, sample=None, poses=None) -> EnvironmentState:
         state = super()._build_state(sample=sample, poses=poses)
-        merged = {**state.metadata, **self._chassis_metadata()}
-        return state.model_copy(update={"metadata": merged})
+        base_state, chassis_meta = self._chassis_metadata()
+        merged = {**state.metadata, **chassis_meta}
+        return state.model_copy(update={"base": base_state, "metadata": merged})
 
     def _require_chassis_stationary(self) -> None:
         odom, _, _ = self.chassis_bus.read_odometry()
@@ -136,6 +184,8 @@ class OpenArmMobileEpisodeAdapter(RobotEpisodeAdapter):
     def check_body_path(self, request: BodyPathCheckRequest) -> BodyPathFailure | None:
         if not isinstance(request.command, BaseCommand):
             return BodyPathFailure(group=request.command.kind, reason="motion_limit", waypoint_index=0)
+        if self.chassis_bus.check_motion_ready() is not None:
+            return BodyPathFailure(group="base", reason="motion_limit", waypoint_index=0)
         odom, _, _ = self.chassis_bus.read_odometry()
         if self._validate_base_command(request.command, odom) is not None:
             return BodyPathFailure(group="base", reason="motion_limit", waypoint_index=0)
@@ -174,6 +224,7 @@ class OpenArmMobileEpisodeAdapter(RobotEpisodeAdapter):
         goal_y = start_y + command.forward_m * math.sin(target_yaw)
 
         failure_reason: str | None = None
+        interlock_error: str | None = None
         try:
             if abs(command.turn_rad) > 0.005:
                 deadline = time.monotonic() + cfg.stall_timeout_s
@@ -217,6 +268,9 @@ class OpenArmMobileEpisodeAdapter(RobotEpisodeAdapter):
                     yaw_err = _wrap_angle(target_yaw - odom.pose[2])
                     wz = max(-0.20, min(0.20, 1.0 * yaw_err))
                     self.chassis_bus.send_velocity_period(vx, 0.0, wz, duration_s=cfg.control_period_s)
+        except RuntimeError as exc:
+            failure_reason = "motion_interlock"
+            interlock_error = str(exc)
         finally:
             self.chassis_bus.park(repeats=5)
 
@@ -229,15 +283,78 @@ class OpenArmMobileEpisodeAdapter(RobotEpisodeAdapter):
         rem_dist = math.hypot(goal_x - final_odom.pose[0], goal_y - final_odom.pose[1])
         rem_yaw = abs(_wrap_angle(target_yaw - final_odom.pose[2]))
         accepted = failure_reason is None and final_odom.stationary
+        diagnostics: dict[str, Any] = {
+            "reason": failure_reason or "targets_reached",
+            "remaining_distance_m": round(rem_dist, 4),
+            "remaining_yaw_rad": round(rem_yaw, 4),
+            "base_odometry": final_odom.to_dict(),
+        }
+        if interlock_error is not None:
+            diagnostics["error"] = interlock_error
+        return StepReceipt(
+            accepted=accepted,
+            state=self.read_state(),
+            stop_confirmed=final_odom.stationary,
+            execution_outcome=None if accepted else "partial",
+            diagnostics=diagnostics,
+        )
+
+    def step_base_velocity(self, command: BaseVelocityCommand) -> StepReceipt:
+        """Execute one control period of omnidirectional FW-mini velocity (4WS or crab gear)."""
+        if not self.allow_motion:
+            raise RequestRejected("Robot service was started without --enable-motion")
+        if self.ended:
+            raise RequestRejected("This robot episode no longer accepts motion")
+
+        cfg = self.chassis_config
+        speed = math.hypot(command.vx_mps, command.vy_mps)
+        if speed > cfg.max_linear_mps + 1e-6 or abs(command.wz_radps) > cfg.max_angular_radps + 1e-6:
+            raise RequestRejected("Base velocity command exceeds configured chassis limits")
+
+        sample, poses = self._require_motion_ready()
+        odom, _, _ = self.chassis_bus.read_odometry()
+        is_braking = speed < 1e-6 and abs(command.wz_radps) < 1e-6
+
+        if not is_braking:
+            rejection = self.chassis_bus.check_motion_ready()
+            if rejection is not None:
+                raise RequestRejected(rejection)
+            cur_x, cur_y, cur_yaw = odom.pose
+            c, s = math.cos(cur_yaw), math.sin(cur_yaw)
+            proj_x = cur_x + (c * command.vx_mps - s * command.vy_mps) * cfg.control_period_s
+            proj_y = cur_y + (s * command.vx_mps + c * command.vy_mps) * cfg.control_period_s
+            cur_dist = math.hypot(cur_x, cur_y)
+            proj_dist = math.hypot(proj_x, proj_y)
+            if proj_dist > cfg.max_episode_travel_m + 1e-9 and proj_dist > cur_dist + 1e-6:
+                raise RequestRejected(
+                    f"Projected distance from origin ({proj_dist:.3f} m) exceeds "
+                    f"max_episode_travel_m ({cfg.max_episode_travel_m:.3f} m); move back toward origin"
+                )
+
+        failure_error: str | None = None
+        try:
+            final_odom = self.chassis_bus.send_velocity_period(
+                command.vx_mps, command.vy_mps, command.wz_radps, duration_s=cfg.control_period_s
+            )
+        except RuntimeError as exc:
+            self.chassis_bus.park(repeats=5)
+            failure_error = str(exc)
+            final_odom, _, _ = self.chassis_bus.read_odometry()
+
+        self.sample = sample
+        self._poses = poses
+        self.steps += 1
+        self.state_version += 1
+
+        accepted = failure_error is None
         return StepReceipt(
             accepted=accepted,
             state=self.read_state(),
             stop_confirmed=final_odom.stationary,
             execution_outcome=None if accepted else "partial",
             diagnostics={
-                "reason": failure_reason or "targets_reached",
-                "remaining_distance_m": round(rem_dist, 4),
-                "remaining_yaw_rad": round(rem_yaw, 4),
+                "reason": "ok" if accepted else "motion_interlock",
+                **({"error": failure_error} if failure_error is not None else {}),
                 "base_odometry": final_odom.to_dict(),
             },
         )

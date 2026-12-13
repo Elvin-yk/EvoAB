@@ -1,9 +1,11 @@
 """Embodiment-independent tool modules for prepared episodes."""
 from evoab.envs.composition import ToolModule
-from evoab.envs.protocol.contracts import LIVE_ROBOT_STATE, EpisodeInfo
+from evoab.envs.protocol.contracts import BASE_VELOCITY, LIVE_ROBOT_STATE, EpisodeInfo
 from evoab.tools import episode
+from evoab.tools.base import provider as base
 from evoab.tools.episode import EpisodeTools
 from evoab.tools.gripper.provider import CHECK_MOVE_FEASIBILITY, supports_move_check
+from evoab.tools.navigation import provider as navigation
 from evoab.tools.scene import provider as scene
 from evoab.tools.scene.provider import SceneTools
 
@@ -14,6 +16,9 @@ def unavailable_sensor_and_motion_tools(info: EpisodeInfo) -> list[str]:
     optional = {"capture_scene": bool(info.environment.cameras),
                 "move": not info.environment.metadata.get("read_only", False),
                 "get_robot_status": LIVE_ROBOT_STATE in info.capabilities,
+                base.NAME: BASE_VELOCITY in info.capabilities,
+                navigation.GET_BASE_CLEARANCE: navigation.supports_navigation(info),
+                navigation.NAVIGATE_TO: navigation.supports_navigation(info),
                 "locate": any(spec.name == "locate" for spec in specs),
                 CHECK_MOVE_FEASIBILITY: supports_move_check(info.capabilities)}
     return [name for name, available in optional.items() if not available]
@@ -31,6 +36,15 @@ SCENE_MODULE = ToolModule("scene", configure_scene, scene.tool_policies(),
     label="Scene perception", description="Measured state, calibrated multi-view capture and 2D segmentation.")
 EPISODE_MODULE = ToolModule("episode", lambda session: EpisodeTools(session.episode),
     episode.tool_policies(), label="Episode", description="Submit a completion claim; the environment decides success.")
+BASE_MODULE = ToolModule("base", lambda session: base.BaseTools(session.episode),
+    {base.NAME: base.POLICY}, label="Mobile base", description="Relative planar chassis motion with odometry feedback.")
+NAVIGATION_MODULE = ToolModule(
+    "navigation",
+    lambda session: navigation.NavigationTools(session.episode),
+    navigation.tool_policies(),
+    label="Base navigation",
+    description="Depth-backed base clearance sensing and obstacle-aware relative navigation.",
+)
 
 
 def configure_user_tools(session):

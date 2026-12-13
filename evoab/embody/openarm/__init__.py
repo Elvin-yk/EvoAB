@@ -3,8 +3,11 @@
 from evoab.embody.backend import RobotBackend
 
 GAZEBO = RobotBackend("openarm", "gazebo", "openarm_gazebo", __name__, False)
+MOBILE_MUJOCO = RobotBackend(
+    "openarm_mobile", "mujoco", "openarm_mobile_mujoco", __name__ + ".mobile_simulation", False
+)
 HARDWARE = RobotBackend("openarm", "hardware", "openarm", __name__ + ".hardware", True)
-BACKENDS = (GAZEBO, HARDWARE)
+BACKENDS = (MOBILE_MUJOCO, GAZEBO, HARDWARE)
 
 
 def reach_instruction(side: str) -> str:
