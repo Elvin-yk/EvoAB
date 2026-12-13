@@ -92,7 +92,7 @@ class OpenArmDoraDriver:
                 ArmTopology(
                     name=side,
                     control_frame=self.config.control_frame,
-                    grasp_site_description=f"openarm_{side}_ee_base_link (wrist)",
+                    grasp_site_description="Between the fingertip pads (TCP, 0.13 m along -Z from ee_base_link)",
                     rotation_radius_m=radius,
                     joint_names=arm_joints(side),
                     control=ArmControlCapabilities(commands=["pose", "joints"]),
@@ -121,10 +121,12 @@ class OpenArmDoraDriver:
                 "normalized_opening_tolerance": 0.05,
                 "finish_statuses": ["success", "failure", "give_up"],
                 "robot_prompt": (
-                    f"You control a PHYSICAL OpenArm 2.0 robot in {self.config.control_frame}. "
-                    f"Command small bounded steps (<= {self.config.max_step_m:g} m, <= {self.config.max_step_rad:g} rad) "
-                    "and inspect feedback.stop_reason and actual_pose after each move."
-                ),
+  "OpenArm 2.0 TCP (no flange offset). NEGATIVE pitch (-0.85..-1.1); positive fails IK. "
+  "Only scene has 3D depth (left_wrist RGB-only, no calib). Locate 1-2x then move. "
+  "Never pass open/close with pose. Keep default tol; if stalled <=0.03m around obj, close. "
+  "On close, opening_stalled with gripper>=0.12 means gripped; lift 0.07m. "
+  "Once Z rises >=0.05m with gripper>=0.12, lift is verified—do NOT lift higher; immediately lower to grasp pose and open."
+),
             },
         )
 

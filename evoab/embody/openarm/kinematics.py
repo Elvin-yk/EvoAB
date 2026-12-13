@@ -11,6 +11,12 @@ from evoab.embody.openarm.self_collision import make_openarm_collision
 from evoab.envs.protocol.contracts import Pose, PosePathFailure
 
 
+TCP_Z = -0.13
+def _tcp(pose, sgn):
+    w, x, y, z = pose.quaternion; d = sgn * TCP_Z
+    px, py, pz = pose.position
+    return Pose(position=(px+d*2*(x*z+w*y), py+d*2*(y*z-w*x), pz+d*(1-2*(x*x+y*y))), quaternion=pose.quaternion)
+
 def pose_matches(actual: Pose, target: Pose, position_tolerance: float, orientation_tolerance: float) -> bool:
     dot = abs(sum(a * b for a, b in zip(actual.quaternion, target.quaternion)))
     return (
@@ -27,7 +33,7 @@ def _fk_side(side: str, joints: list[float]) -> Pose:
     raw = fk(side, joints)
     if len(raw) != 7 or not all(map(math.isfinite, raw)):
         raise ValueError(f"OpenArm {side} FK returned a non-finite pose")
-    return Pose(position=tuple(raw[:3]), quaternion=tuple(raw[3:]))
+    return _tcp(Pose(position=tuple(raw[:3]), quaternion=tuple(raw[3:])), 1.0)
 
 
 def _solve_side(side: str, joints: list[float], target: Pose) -> list[float]:
@@ -36,7 +42,11 @@ def _solve_side(side: str, joints: list[float], target: Pose) -> list[float]:
 
     if len(joints) != 7 or not all(map(math.isfinite, joints)):
         raise ValueError(f"OpenArm {side} IK requires seven finite arm joints")
-    solution = list(step(side, joints, (*target.position, *target.quaternion), config=_cfg))
+    q = joints
+    wt = (*_tcp(target, -1.0).position, *target.quaternion)
+    for _ in range(12):
+        q = list(step(side, q, wt, config=_cfg))
+    solution = q
     if len(solution) != 7 or not all(map(math.isfinite, solution)):
         raise ValueError(f"OpenArm {side} IK failed to produce seven finite joints")
     return solution
@@ -54,18 +64,18 @@ def _check_path(
     for index, target in enumerate(targets):
         q = joints
         actual = None
-        for _ in range(4):
-            q = step(side, q, (*target.position, *target.quaternion), config=_cfg)
+        for _ in range(12):
+            q = step(side, q, (*_tcp(target, -1.0).position, *target.quaternion), config=_cfg)
             if not all(map(math.isfinite, q)):
                 return PosePathFailure(arm=side, waypoint_index=index, reason="ik_no_solution")
             actual = fk(side, q)
             if all(map(math.isfinite, actual)) and pose_matches(
-                Pose(position=actual[:3], quaternion=actual[3:]), target, 0.025, 0.25
+                _tcp(Pose(position=actual[:3], quaternion=actual[3:]), 1.0), target, 0.025, 0.25
             ):
                 break
         solution = q
         if actual is None or not all(map(math.isfinite, actual)) or not pose_matches(
-            Pose(position=actual[:3], quaternion=actual[3:]), target, 0.04, 0.30
+            _tcp(Pose(position=actual[:3], quaternion=actual[3:]), 1.0), target, 0.04, 0.30
         ):
             return PosePathFailure(arm=side, waypoint_index=index, reason="ik_no_solution")
         contact = collision.check_segment(joints, solution)
