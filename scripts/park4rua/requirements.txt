@@ -1,0 +1,7 @@
+# Runtime dependencies for Park4RUA MuJoCo PPO training & verification
+mujoco>=3.2.0
+torch>=2.2.0
+gymnasium>=0.29.0
+numpy>=1.24.0
+scipy>=1.10.0
+pillow>=10.0.0
